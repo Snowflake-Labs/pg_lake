@@ -31,9 +31,13 @@ def read_new_log_lines(offset):
 
 
 def test_server_start(superuser_conn):
-    result = get_pg_extension_workers(superuser_conn)
-    assert result[0]["datname"] == None
-    assert result[0]["application_name"] == "pg base extension server starter"
+    # Look at the server starter alone.  It starts a database starter in every
+    # database, and one in a database without pg_extension_base is listed under
+    # that database with no application_name until it exits, so the first row of
+    # a query over all the launcher's workers depends on timing.
+    expected = [(None, "pg base extension server starter")]
+    starter = wait_until_equal(lambda: get_server_starter(superuser_conn), expected)
+    assert starter == expected
 
 
 def test_create_drop_pg_extension_base_test_scheduler(superuser_conn):
@@ -724,9 +728,13 @@ def test_get_worker_pid_not_found(superuser_conn):
     superuser_conn.rollback()
 
 
-def get_pg_extension_workers(conn):
-    query = "SELECT datname, application_name FROM pg_stat_activity WHERE backend_type LIKE 'pg_base_extension server %' OR backend_type LIKE 'pg base extension%' ORDER BY application_name"
-    result = run_query(query, conn)
+def get_server_starter(conn):
+    query = "SELECT datname, application_name FROM pg_stat_activity WHERE backend_type = 'pg_base_extension server starter'"
+    result = [
+        (row["datname"], row["application_name"]) for row in run_query(query, conn)
+    ]
+    # pg_stat_activity is read once per transaction, so end it for the next poll
+    conn.rollback()
     return result
 
 
