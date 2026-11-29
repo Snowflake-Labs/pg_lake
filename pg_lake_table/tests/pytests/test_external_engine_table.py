@@ -1744,8 +1744,7 @@ def test_engine_gets_session_timezone(superuser_conn, pg_conn, pg_engine, app_us
     superuser_conn.commit()
 
     try:
-        # a zone that means the same as the engine's default is not sent
-        for zone in ["America/New_York", "Etc/GMT-3"]:
+        for zone in ["America/New_York", "Etc/GMT-3", "UTC"]:
             run_command(f"SET TimeZone TO '{zone}'", pg_conn)
             assert run_query("SELECT name FROM ext_engine.zone", pg_conn) == [[zone]]
             pg_conn.rollback()
@@ -1761,45 +1760,61 @@ def test_engine_gets_session_timezone(superuser_conn, pg_conn, pg_engine, app_us
         superuser_conn.commit()
 
 
-def test_engine_timezone_is_learned_per_engine(
-    superuser_conn, engine_server, pg_engine, app_user
+def test_engine_timezone_for_remote_users_with_other_defaults(
+    superuser_conn, pg_engine, app_user
 ):
-    # sessions of the remote user default to another zone than the test
-    # pgduck_server, which ext_engine reaches
+    # the remote users default to different zones, and the view, which belongs
+    # to another user, is read as the remote owner
+    password = quote_literal(PG_ENGINE_PASSWORD)
     run_command(
         f"""
         ALTER ROLE {PG_ENGINE_READER} SET TimeZone = 'America/Los_Angeles';
+        ALTER ROLE {PG_ENGINE_OWNER} SET TimeZone = 'UTC';
         CREATE VIEW {PG_ENGINE_SCHEMA}.zone AS
             SELECT current_setting('TimeZone') AS name;
-        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone TO {PG_ENGINE_READER};
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone TO {PG_ENGINE_READER}, {PG_ENGINE_OWNER};
         CREATE FOREIGN TABLE ext_engine.zone (name text)
             SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone');
-        GRANT SELECT ON ext_engine.zone TO {app_user};
+
+        CREATE ROLE ext_engine_pg_zone_owner;
+        GRANT USAGE ON SCHEMA ext_engine TO ext_engine_pg_zone_owner;
+        GRANT SELECT ON ext_engine.zone TO ext_engine_pg_zone_owner, {app_user};
+        CREATE USER MAPPING FOR ext_engine_pg_zone_owner SERVER ext_engine_pg
+            OPTIONS (user '{PG_ENGINE_OWNER}', password {password});
+        CREATE VIEW ext_engine.zone_owner AS SELECT name FROM ext_engine.zone;
+        ALTER VIEW ext_engine.zone_owner OWNER TO ext_engine_pg_zone_owner;
+        GRANT SELECT ON ext_engine.zone_owner TO {app_user};
     """,
         superuser_conn,
     )
     superuser_conn.commit()
 
-    # a new backend, which has learned nothing of either engine yet
+    # a new backend, which has learned nothing of the engine yet
     conn = open_pg_conn(app_user)
 
     try:
-        run_command("SET TimeZone TO 'UTC'", conn)
+        run_command("SET TimeZone TO 'America/Los_Angeles'", conn)
 
-        # UTC means the same as the default of pgduck_server, so it is not sent
-        run_query("SELECT count(*) FROM ext_engine.events", conn)
+        # the session's zone is the reader's default
+        result = run_query("SELECT name FROM ext_engine.zone", conn)
+        assert result == [["America/Los_Angeles"]]
 
-        # but that does not hold for the other engine, which still gets it
-        assert run_query("SELECT name FROM ext_engine.zone", conn) == [["UTC"]]
+        # but not the owner's, who still gets the session's zone
+        result = run_query("SELECT name FROM ext_engine.zone_owner", conn)
+        assert result == [["America/Los_Angeles"]]
         conn.rollback()
     finally:
         conn.close()
         rollback(superuser_conn)
         run_command(
             f"""
+            DROP VIEW ext_engine.zone_owner;
             DROP FOREIGN TABLE ext_engine.zone;
             DROP VIEW {PG_ENGINE_SCHEMA}.zone;
+            DROP OWNED BY ext_engine_pg_zone_owner;
+            DROP ROLE ext_engine_pg_zone_owner;
             ALTER ROLE {PG_ENGINE_READER} RESET TimeZone;
+            ALTER ROLE {PG_ENGINE_OWNER} RESET TimeZone;
         """,
             superuser_conn,
         )
