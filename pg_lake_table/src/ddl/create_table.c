@@ -1668,10 +1668,15 @@ ProcessCreateExternalEngineTable(ProcessUtilityParams * params)
 		createStmt->base.inhRelations != NIL)
 		return false;
 
-	/* let PostgreSQL skip a table that already exists */
-	if (createStmt->base.if_not_exists &&
-		OidIsValid(RangeVarGetRelid(createStmt->base.relation, NoLock, true)))
-		return false;
+	/* let PostgreSQL skip a table that exists in the schema to create it in */
+	if (createStmt->base.if_not_exists)
+	{
+		RangeVar   *relation = createStmt->base.relation;
+		Oid			namespaceId = RangeVarGetCreationNamespace(relation);
+
+		if (OidIsValid(get_relname_relid(relation->relname, namespaceId)))
+			return false;
+	}
 
 	ForeignServer *server = GetForeignServerByName(createStmt->servername, false);
 	ForeignDataWrapper *foreignDataWrapper = GetForeignDataWrapper(server->fdwid);

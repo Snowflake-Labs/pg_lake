@@ -630,7 +630,9 @@ GetOrCreatePGTypeForDuckDBTypeName(const char *name, int *typeMod)
 		 * We are going to create a Postgres composite type for the MAP type.
 		 * We skip creating a new type if it already exists.
 		 */
-		return GetOrCreatePGMapType(name);
+		Oid			mapTypeId = GetOrCreatePGMapType(name);
+
+		return IsArrayType(name) ? get_array_type(mapTypeId) : mapTypeId;
 	}
 	else
 		return GetPGTypeForDuckDBTypeNameBuiltin(name, typeMod, IsArrayType(name));
@@ -759,12 +761,42 @@ IsStructType(const char *typeName)
 
 /*
 * IsArrayType looks at the DuckDB type name and returns whether it is an array
-* type.
+* type: a list, such as INTEGER[], or a fixed-size array, such as INTEGER[3].
 */
 bool
 IsArrayType(const char *typeName)
 {
-	return pg_str_endswith(typeName, "[]");
+	const char *suffix = strrchr(typeName, '[');
+
+	if (suffix == NULL)
+		return false;
+
+	const char *afterSuffix = SkipArrayTypeSuffix(suffix);
+
+	return afterSuffix != NULL && *afterSuffix == '\0';
+}
+
+
+/*
+ * SkipArrayTypeSuffix returns the position after the "[]" of a DuckDB list or
+ * the "[n]" of a fixed-size array at the start of the given string, or NULL
+ * if there is none. PostgreSQL arrays have no fixed size, so both become one.
+ */
+const char *
+SkipArrayTypeSuffix(const char *typeName)
+{
+	if (typeName[0] != '[')
+		return NULL;
+
+	const char *position = typeName + 1;
+
+	while (isdigit((unsigned char) *position))
+		position++;
+
+	if (*position != ']')
+		return NULL;
+
+	return position + 1;
 }
 
 

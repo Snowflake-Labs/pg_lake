@@ -62,7 +62,9 @@ SERVER analytics
 OPTIONS (schema_name 'main', table_name 'hits');
 ```
 
-Partitions and tables created with `INHERITS` take their columns from their parent instead.
+A DuckDB fixed-size array, such as `INTEGER[3]`, is declared as a PostgreSQL array, such as
+`integer[]`, which has no fixed size. Partitions and tables created with `INHERITS` take their
+columns from their parent instead.
 
 ## Privileges
 

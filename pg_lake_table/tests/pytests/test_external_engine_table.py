@@ -4,6 +4,7 @@ import socket
 import subprocess
 import threading
 import time
+from decimal import Decimal
 
 import psycopg2
 import pytest
@@ -585,6 +586,73 @@ def test_create_without_column_list(
         pgduck_conn.commit()
 
 
+def test_create_without_column_list_fixed_size_arrays(
+    superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
+):
+    run_command(
+        f"""
+        CREATE TABLE {ENGINE_SCHEMA}.fixed_arrays (
+            ints INTEGER[3], prices DECIMAL(10,2)[2], lists INTEGER[2][],
+            s STRUCT(x INTEGER[2]), structs STRUCT(x INTEGER)[2],
+            m MAP(VARCHAR, INTEGER[2]), maps MAP(VARCHAR, INTEGER)[2]);
+        INSERT INTO {ENGINE_SCHEMA}.fixed_arrays VALUES (
+            [1, 2, 3], [1.50, 2.25], [[1, 2], [3, 4]],
+            {{'x': [5, 6]}}, [{{'x': 7}}, {{'x': 8}}],
+            MAP {{'k': [9, 10]}}, [MAP {{'k': 1}}, MAP {{'j': 2}}]);
+    """,
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE ext_engine.fixed_arrays ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_arrays');
+        GRANT SELECT ON ext_engine.fixed_arrays TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        columns = run_query(
+            """SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+               WHERE attrelid = 'ext_engine.fixed_arrays'::regclass AND attnum > 0
+               ORDER BY attnum""",
+            superuser_conn,
+        )
+        types = dict(columns)
+        assert types["ints"] == "integer[]"
+        assert types["prices"] == "numeric(10,2)[]"
+        assert types["lists"] == "integer[]"
+        assert types["structs"].endswith("[]") and types["maps"].endswith("[]")
+        assert not types["s"].endswith("[]") and not types["m"].endswith("[]")
+
+        for full_pushdown in [True, False]:
+            set_full_pushdown(full_pushdown, pg_conn)
+
+            query = "SELECT ints, prices, lists, s, structs, m, maps FROM ext_engine.fixed_arrays"
+            assert run_query(query, pg_conn) == [
+                [
+                    [1, 2, 3],
+                    [Decimal("1.50"), Decimal("2.25")],
+                    [[1, 2], [3, 4]],
+                    '("{5,6}")',
+                    "{(7),(8)}",
+                    r'{"(k,\"{9,10}\")"}',
+                    r'{"{\"(k,1)\"}","{\"(j,2)\"}"}',
+                ]
+            ], full_pushdown
+
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command("DROP FOREIGN TABLE ext_engine.fixed_arrays", superuser_conn)
+        superuser_conn.commit()
+        run_command(f"DROP TABLE {ENGINE_SCHEMA}.fixed_arrays", pgduck_conn)
+        pgduck_conn.commit()
+
+
 def test_create_without_column_list_checks_first(
     superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
 ):
@@ -594,6 +662,28 @@ def test_create_without_column_list_checks_first(
                 SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'missing')""",
         superuser_conn,
     )
+    superuser_conn.rollback()
+
+    # but only one in the schema that the table would be created in
+    run_command(
+        f"""
+        CREATE SCHEMA ext_engine_first;
+        CREATE SCHEMA ext_engine_second;
+        CREATE FOREIGN TABLE ext_engine_second.events (id int)
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'events');
+        SET LOCAL search_path TO ext_engine_first, ext_engine_second;
+        CREATE FOREIGN TABLE IF NOT EXISTS events ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'events');
+    """,
+        superuser_conn,
+    )
+    columns = run_query(
+        """SELECT attname FROM pg_attribute
+           WHERE attrelid = 'ext_engine_first.events'::regclass AND attnum > 0
+           ORDER BY attnum""",
+        superuser_conn,
+    )
+    assert columns == [["label"], ["id"], ["amount"]]
     superuser_conn.rollback()
 
     error = run_command(
