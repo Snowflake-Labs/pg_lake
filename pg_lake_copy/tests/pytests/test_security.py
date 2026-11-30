@@ -128,6 +128,30 @@ def test_copy_to_local_path_is_rejected(noaccess_conn):
         ), f"Expected a 'permission denied' or 'not supported' error for local path, got: {error}"
 
 
+@pytest.mark.parametrize("fmt", ["parquet", "json", "csv"])
+def test_copy_select_into_is_rejected(noaccess_conn, fmt):
+    """
+    COPY (SELECT .. INTO ..) TO used to crash the backend. The query rewrites
+    to a utility statement, so the planner returned no plan and the executor
+    dereferenced NULL. Core COPY rejects it, so pg_lake must too.
+    """
+    noaccess_conn.rollback()
+
+    error = run_command(
+        f"COPY (SELECT 1 INTO pg_temp.sec_into) TO STDOUT WITH (format '{fmt}')",
+        noaccess_conn,
+        raise_error=False,
+    )
+    noaccess_conn.rollback()
+
+    assert error is not None
+    assert "COPY (SELECT INTO) is not supported" in error
+
+    # the backend must still be alive
+    assert run_query("SELECT 1 AS one", noaccess_conn)[0]["one"] == 1
+    noaccess_conn.rollback()
+
+
 def test_duplicate_format_option_is_rejected(pg_conn, s3):
     """
     Regression test for the duplicate-format bypass: WITH (format 'json', format 'csv')
