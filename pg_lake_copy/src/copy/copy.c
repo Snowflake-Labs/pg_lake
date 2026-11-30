@@ -1103,6 +1103,20 @@ ProcessPgLakeCopyTo(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 	}
 
 	Query	   *query = linitial_node(Query, rewritten);
+
+	/* same checks as BeginCopyTo, utility queries produce no plan */
+	if (query->commandType == CMD_UTILITY &&
+		IsA(query->utilityStmt, CreateTableAsStmt))
+	{
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("COPY (SELECT INTO) is not supported")));
+	}
+	else if (query->commandType == CMD_UTILITY)
+	{
+		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("COPY query must not be a utility command")));
+	}
+
 	List	   *targetList = query->targetList;
 
 	/*
