@@ -47,6 +47,7 @@ extern PGDLLEXPORT void AppendNewManifestEntriesToSnapshot(const char *metadataL
 														   List *removedEntries, bool removeAllEntries);
 
 void		SetExistingStatusForOldSnapshotAddedEntries(List *manifestEntries, int64_t currentSnapshotId);
+extern PGDLLEXPORT void InheritManifestSequenceNumbers(IcebergManifest * manifest, List *manifestEntries);
 void		UpdateManifestEntryStateToDeleted(IcebergManifest * manifest, IcebergManifestEntry * dataManifestEntry, int64_t snapshotId);
 List	   *FindAndAdjustDeletedManifestEntries(IcebergManifest * manifest, List *manifestEntryList,
 												List *removeManifestEntryList, int64_t snapshotId,

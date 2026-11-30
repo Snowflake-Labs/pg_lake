@@ -1344,6 +1344,8 @@ RewriteManifestForRemoval(IcebergManifest * manifest,
 
 	List	   *manifestEntries = ReadManifestEntries(manifest->manifest_path, true);
 
+	InheritManifestSequenceNumbers(manifest, manifestEntries);
+
 	List	   *deletedManifestEntries =
 		FindAndAdjustDeletedManifestEntries(manifest, manifestEntries, removedEntries,
 											snapshotId, removeAllEntries);
