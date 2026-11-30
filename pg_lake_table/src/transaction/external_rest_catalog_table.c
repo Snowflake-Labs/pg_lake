@@ -124,6 +124,24 @@ static char *XactCatalogName = NULL;
 static List *XactWrittenRelationIds = NIL;
 static const char *XactPostgresDDLCommand = NULL;
 
+/* a data file of the snapshot of an external table, by path */
+typedef struct ExternalTableFile
+{
+	char		path[MAXPGPATH];
+	int32		partitionSpecId;
+	Partition  *partition;
+}			ExternalTableFile;
+
+/* the data files of the snapshot of an external table the transaction reads */
+typedef struct ExternalTableFiles
+{
+	Oid			relationId;
+	HTAB	   *dataFiles;
+}			ExternalTableFiles;
+
+/* list of ExternalTableFiles, in TopTransactionContext */
+static List *ExternalTableFileLists = NIL;
+
 /* entry of a hash keyed by file path */
 typedef struct PathHashEntry
 {
@@ -134,8 +152,9 @@ typedef struct PathHashEntry
 }			PathHashEntry;
 
 static IcebergTableMetadata * ReadExternalTableMetadata(Oid relationId);
-static void ErrorIfPartitionedExternalTable(Oid relationId,
-											IcebergTableMetadata * metadata);
+static void ErrorIfUnsupportedPartitioning(Oid relationId,
+										   IcebergTableMetadata * metadata);
+static struct ExternalTableFiles *GetExternalTableFiles(Oid relationId);
 static void ErrorIfOtherCatalog(Oid relationId);
 static bool IsPostgresTableWrite(Oid relationId);
 static void ErrorIfXactWrotePostgresTables(Oid relationId);
@@ -262,7 +281,7 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 
 	/* as a scan would, so that we write the files with the right field ids */
 	ErrorIfSchemasDoNotMatch(relationId, metadata);
-	ErrorIfPartitionedExternalTable(relationId, metadata);
+	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
 
@@ -500,7 +519,7 @@ CommitExternalRestCatalogTableChanges(void)
 		/* the snapshot the transaction read and wrote its files for */
 		IcebergTableMetadata *metadata = ReadExternalTableMetadata(relationId);
 
-		ErrorIfPartitionedExternalTable(relationId, metadata);
+		ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 		List	   *updates =
 			BuildSnapshotOnExternalTableMetadata(relationId, metadata, pendingOperations,
@@ -587,6 +606,7 @@ ResetExternalRestCatalogTableChanges(void)
 	XactCatalogName = NULL;
 	XactWrittenRelationIds = NIL;
 	XactPostgresDDLCommand = NULL;
+	ExternalTableFileLists = NIL;
 }
 
 
@@ -795,27 +815,147 @@ ReadExternalTableMetadata(Oid relationId)
 
 
 /*
- * ErrorIfPartitionedExternalTable errors for a table with a partition spec
- * that has fields. New files go into spec 0, and the partition values of a
- * file come from our catalogs, which hold nothing for this table.
+ * ErrorIfUnsupportedPartitioning errors for a table with a partition field we
+ * cannot compute or summarize: one with a void or unknown transform, or whose
+ * source is not a column of the current schema. New files take the default
+ * spec, and deletion files and rewritten manifests the spec of their data
+ * file, so every spec of the table counts.
  */
 static void
-ErrorIfPartitionedExternalTable(Oid relationId, IcebergTableMetadata * metadata)
+ErrorIfUnsupportedPartitioning(Oid relationId, IcebergTableMetadata * metadata)
 {
-	bool		unpartitioned = metadata->default_spec_id == DEFAULT_SPEC_ID;
+	IcebergTableSchema *schema = GetCurrentIcebergTableSchema(metadata);
 
-	/* a file of an earlier partitioned spec would also need its partition */
 	for (size_t specIndex = 0; specIndex < metadata->partition_specs_length; specIndex++)
 	{
-		if (metadata->partition_specs[specIndex].fields_length > 0)
-			unpartitioned = false;
+		IcebergPartitionSpec *spec = &metadata->partition_specs[specIndex];
+
+		for (size_t fieldIndex = 0; fieldIndex < spec->fields_length; fieldIndex++)
+		{
+			IcebergPartitionSpecField *specField = &spec->fields[fieldIndex];
+			bool		hasSourceColumn = false;
+
+			for (size_t schemaIndex = 0; schemaIndex < schema->fields_length; schemaIndex++)
+			{
+				if (schema->fields[schemaIndex].id == specField->source_id)
+					hasSourceColumn = true;
+			}
+
+			if (!PartitionTransformCanPrune(specField->transform) || !hasSourceColumn)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("writing to external REST catalog table \"%s\" is not supported",
+								get_rel_name(relationId)),
+						 errdetail("Partition field \"%s\" of partition spec %d %s.",
+								   specField->name, spec->spec_id,
+								   !hasSourceColumn ?
+								   "is not on a top-level column of the current schema" :
+								   psprintf("has transform \"%s\"", specField->transform))));
+		}
+	}
+}
+
+
+/*
+ * GetExternalTableDefaultSpec returns the default partition spec of an
+ * external REST catalog table, as of the snapshot the transaction reads.
+ */
+IcebergPartitionSpec *
+GetExternalTableDefaultSpec(Oid relationId)
+{
+	IcebergTableMetadata *metadata = ReadExternalTableMetadata(relationId);
+
+	for (size_t specIndex = 0; specIndex < metadata->partition_specs_length; specIndex++)
+	{
+		if (metadata->partition_specs[specIndex].spec_id == metadata->default_spec_id)
+			return &metadata->partition_specs[specIndex];
 	}
 
-	if (!unpartitioned)
+	ereport(ERROR,
+			(errcode(ERRCODE_DATA_CORRUPTED),
+			 errmsg("table \"%s\" has no partition spec %d",
+					get_rel_name(relationId), metadata->default_spec_id)));
+}
+
+
+/*
+ * GetExternalTableDataFilePartition returns the partition and spec of a data
+ * file of an external table: one the transaction added, or one in the
+ * snapshot it read. Deletion files go into the partition of their data file.
+ */
+Partition *
+GetExternalTableDataFilePartition(Oid relationId, const char *path, int32 *partitionSpecId)
+{
+	foreach_ptr(ExternalTableChange, change, ExternalTableChanges)
+	{
+		if (change->relationId != relationId)
+			continue;
+
+		foreach_ptr(TableMetadataOperation, operation, change->operations)
+		{
+			if (operation->type == DATA_FILE_ADD && operation->content == CONTENT_DATA &&
+				strcmp(operation->path, path) == 0)
+			{
+				*partitionSpecId = operation->partitionSpecId;
+				return operation->partition;
+			}
+		}
+	}
+
+	ExternalTableFiles *tableFiles = GetExternalTableFiles(relationId);
+	ExternalTableFile *file = hash_search(tableFiles->dataFiles, path, HASH_FIND, NULL);
+
+	if (file == NULL)
 		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("writing to partitioned external REST catalog table \"%s\" is not supported",
-						get_rel_name(relationId))));
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("could not find data file %s of table \"%s\"",
+						path, get_rel_name(relationId))));
+
+	*partitionSpecId = file->partitionSpecId;
+	return file->partition;
+}
+
+
+/*
+ * GetExternalTableFiles returns the data files of the snapshot of an external
+ * table that the transaction reads, by path, reading them from the manifests
+ * once per transaction.
+ */
+static ExternalTableFiles *
+GetExternalTableFiles(Oid relationId)
+{
+	foreach_ptr(ExternalTableFiles, tableFiles, ExternalTableFileLists)
+	{
+		if (tableFiles->relationId == relationId)
+			return tableFiles;
+	}
+
+	IcebergTableMetadata *metadata = ReadExternalTableMetadata(relationId);
+	List	   *dataFiles = NIL;
+	List	   *deleteFiles = NIL;
+
+	FetchAllDataAndDeleteFilesFromCurrentSnapshot(metadata, &dataFiles, &deleteFiles);
+
+	MemoryContext oldContext = MemoryContextSwitchTo(TopTransactionContext);
+	ExternalTableFiles *tableFiles = palloc0(sizeof(ExternalTableFiles));
+
+	tableFiles->relationId = relationId;
+	tableFiles->dataFiles = CreatePathHash(sizeof(ExternalTableFile));
+
+	foreach_ptr(DataFile, dataFile, dataFiles)
+	{
+		ExternalTableFile *file =
+			hash_search(tableFiles->dataFiles, dataFile->file_path, HASH_ENTER, NULL);
+
+		file->partitionSpecId = dataFile->partition_spec_id;
+		file->partition = CopyPartition(&dataFile->partition);
+	}
+
+	ExternalTableFileLists = lappend(ExternalTableFileLists, tableFiles);
+
+	MemoryContextSwitchTo(oldContext);
+
+	return tableFiles;
 }
 
 

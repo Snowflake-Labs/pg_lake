@@ -640,18 +640,164 @@ def test_schema_change_by_other_engine(pg_conn, shared_table):
     assert res == [[1, "spark-1", None], [2, "spark-2", None], [70, "pg-70", "x"]]
 
 
-def test_partitioned_table_writes_rejected(pg_conn, shared_table):
-    table, pg_name = shared_table
+def test_partitioned_table_writes(
+    pg_conn, rest_catalog, set_polaris_gucs, installcheck
+):
+    """
+    New files go into the catalog's default partition spec, deletion files
+    into the partition and spec of their data file, also after another engine
+    changed the spec.
+    """
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
 
-    with table.update_spec() as update:
-        update.add_identity("id")
+    import datetime
 
-    conn = autocommit_conn()
-    error = run_command(
-        f"INSERT INTO {pg_name} VALUES (80, 'pg-80')", conn, raise_error=False
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import BucketTransform, IdentityTransform, MonthTransform
+    from pyiceberg.types import DateType
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "val", StringType(), required=False),
+        NestedField(3, "day", DateType(), required=False),
     )
-    conn.close()
-    assert "partitioned external REST catalog table" in str(error)
+    spec = PartitionSpec(PartitionField(2, 1000, IdentityTransform(), "val"))
+    table = rest_catalog.create_table(
+        f"{NAMESPACE}.partitioned", schema=schema, partition_spec=spec
+    )
+
+    # pyiceberg writes identity partitions without pyiceberg-core
+    table.append(
+        pyarrow.Table.from_pylist(
+            [
+                {
+                    "id": id,
+                    "val": "a" if id % 2 else "b",
+                    "day": datetime.date(2026, id % 3 + 1, 15),
+                }
+                for id in range(1, 9)
+            ],
+            schema=table.schema().as_arrow(),
+        )
+    )
+
+    pg_name = f'"{NAMESPACE}".partitioned'
+    conn = autocommit_conn()
+
+    def catalog_ids(row_filter="True"):
+        table.refresh()
+        rows = table.scan(row_filter=row_filter).to_arrow()
+        return sorted(rows.column("id").to_pylist())
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+
+        # rows of several partitions in one statement, and INSERT..SELECT
+        run_command(
+            f"""INSERT INTO {pg_name} VALUES
+                    (10, 'a', '2026-01-02'), (11, 'b', '2026-02-03'), (12, 'c', '2026-05-06')""",
+            conn,
+        )
+        run_command(
+            f"INSERT INTO {pg_name} SELECT id + 100, val, day FROM {pg_name} WHERE id < 3",
+            conn,
+        )
+        assert catalog_ids("val == 'c'") == [12]
+        assert catalog_ids("val == 'a'") == [1, 3, 5, 7, 10, 101]
+
+        # another engine moves the table to a spec with month and bucket
+        # fields, which pyiceberg prunes by when it reads
+        with table.update_spec() as update:
+            update.add_field("day", MonthTransform(), "day_month")
+            update.add_field("id", BucketTransform(4), "id_bucket")
+
+        run_command(
+            f"""BEGIN;
+                INSERT INTO {pg_name} VALUES (20, 'a', '2026-01-01'), (21, 'b', '2026-07-01');
+                DELETE FROM {pg_name} WHERE id IN (1, 2, 10, 21);
+                UPDATE {pg_name} SET val = 'c', day = '2026-05-01' WHERE id = 3;
+                COMMIT""",
+            conn,
+        )
+
+        expected = [3, 4, 5, 6, 7, 8, 11, 12, 20, 101, 102]
+        assert catalog_ids() == expected
+        assert catalog_ids("val == 'a'") == [5, 7, 20, 101]
+        assert catalog_ids("val == 'c'") == [3, 12]
+        assert catalog_ids("day >= '2026-05-01'") == [3, 12]
+        for id in expected:
+            assert catalog_ids(f"id == {id}") == [id]
+
+        # new data files are in the new spec, and the deletion files for the
+        # files written before it in the old one
+        files = table.inspect.files().to_pylist()
+        specs_by_content = {}
+        for file in files:
+            specs_by_content.setdefault(file["content"], set()).add(file["spec_id"])
+        assert specs_by_content[0] == {0, 1}
+        assert specs_by_content[1] == {0}
+
+        res = run_query(f"SELECT array_agg(id ORDER BY id) FROM {pg_name}", conn)
+        assert res == [[expected]]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.partitioned")
+
+
+def test_rewrite_other_engine_manifests(rest_catalog, set_polaris_gucs, installcheck):
+    """
+    Merging and rewriting manifests copies their entries into new ones. The
+    entries of manifests pyiceberg wrote leave their sequence numbers to
+    inheritance, and the copies have to carry them.
+    """
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "val", StringType(), required=False),
+    )
+    table = rest_catalog.create_table(f"{NAMESPACE}.inherited", schema=schema)
+
+    # two manifests of one file each, and a manifest of two files
+    for ids in [[1], [2], [3, 4]]:
+        table.append(
+            pyarrow.Table.from_pylist(
+                [{"id": id, "val": f"spark-{id}"} for id in ids],
+                schema=table.schema().as_arrow(),
+            )
+        )
+
+    pg_name = f'"{NAMESPACE}".inherited'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+
+        # merges the single-file manifests into ours, then rewrites them to
+        # remove a file
+        run_command("SET pg_lake_iceberg.manifest_min_count_to_merge TO 2", conn)
+        run_command(f"INSERT INTO {pg_name} VALUES (5, 'pg-5')", conn)
+        run_command(f"DELETE FROM {pg_name} WHERE id = 1", conn)
+        run_command("RESET pg_lake_iceberg.manifest_min_count_to_merge", conn)
+
+        assert run_query(f"SELECT array_agg(id ORDER BY id) FROM {pg_name}", conn) == [
+            [[2, 3, 4, 5]]
+        ]
+        table.refresh()
+        assert sorted(table.scan().to_arrow().column("id").to_pylist()) == [2, 3, 4, 5]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.inherited")
 
 
 def test_external_option_cannot_change(pg_conn, shared_table, with_default_location):

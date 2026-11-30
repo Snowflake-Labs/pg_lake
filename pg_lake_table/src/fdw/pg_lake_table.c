@@ -3056,8 +3056,7 @@ FinishForeignModify(PgLakeModifyState * fmstate)
 		 */
 		fmstate->insertDest->rShutdown(fmstate->insertDest);
 
-		bool		partitionedTable =
-			GetIcebergTablePartitionByOption(RelationGetRelid(fmstate->rel)) != NULL;
+		bool		partitionedTable = IsPartitionedForWrites(RelationGetRelid(fmstate->rel));
 
 		List	   *insertModifications =
 			partitionedTable ? GetPartitionedDestReceiverModifications(fmstate->insertDest) :
@@ -3657,7 +3656,7 @@ create_foreign_modify(Relation rel,
 	/* pg_lake_table additions */
 	if (operation == CMD_INSERT || operation == CMD_UPDATE)
 	{
-		const char *partitionBy = GetIcebergTablePartitionByOption(relationId);
+		bool		partitionedTable = IsPartitionedForWrites(relationId);
 
 		/*
 		 * We ingesting data into a partitioned table, and new data files are
@@ -3667,7 +3666,7 @@ create_foreign_modify(Relation rel,
 		 */
 		int			specId = GetCurrentSpecId(relationId);
 
-		if (partitionBy != NULL)
+		if (partitionedTable)
 		{
 			fmstate->insertDest =
 				CreatePartitionedDestReceiver(relationId, foreignTableFormat, specId);

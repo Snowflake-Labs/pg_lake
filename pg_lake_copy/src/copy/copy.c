@@ -849,12 +849,12 @@ IsCopyFromPushdownable(Relation relation, List *columnNameList,
 	 * Partitioned tables can be pushed down if all transforms are supported
 	 * by DuckDB PARTITION_BY (identity, year, month, day, hour).
 	 */
-	const char *partitionBy = GetIcebergTablePartitionByOption(relationId);
+	bool		partitionedTable = IsPartitionedForWrites(relationId);
 
-	if (partitionBy != NULL && !EnablePartitionedWritePushdown)
+	if (partitionedTable && !EnablePartitionedWritePushdown)
 		return false;
 
-	if (partitionBy != NULL &&
+	if (partitionedTable &&
 		GetPartitionByExpressionsForRelation(relationId) == NIL)
 		return false;
 

@@ -356,10 +356,11 @@ The catalog commits the changes before PostgreSQL does, so:
 
 Other limits:
 
-- Only Iceberg format version 2 tables can be written. Tables with a partitioned spec cannot
-  be written yet, and neither `row_ids` nor schema and partitioning changes are supported. If
-  another engine changes the schema, queries and writes fail until the table is attached
-  again.
+- Only Iceberg format version 2 tables can be written. New files go into the catalog's default
+  partition spec. Writes fail if a partition field of any spec has a `void` transform or a
+  source that is not a top-level column. Neither `row_ids` nor schema and partitioning changes
+  from pg_lake are supported. If another engine changes the schema, queries and writes fail
+  until the table is attached again.
 - Deletes and updates add position delete files rather than rewrite data files.
 
 Files written for a commit that did not happen, because the catalog rejected it or the

@@ -27,6 +27,10 @@ extern void RecordExternalRestCatalogTableChanges(Oid relationId, List *metadata
 extern void CommitExternalRestCatalogTableChanges(void);
 extern void ResetExternalRestCatalogTableChanges(void);
 extern PGDLLEXPORT List *GetPendingExternalTableOperations(Oid relationId);
+extern PGDLLEXPORT struct IcebergPartitionSpec *GetExternalTableDefaultSpec(Oid relationId);
+extern PGDLLEXPORT struct Partition *GetExternalTableDataFilePartition(Oid relationId,
+																	   const char *path,
+																	   int32 *partitionSpecId);
 extern void ErrorIfPrepareWithExternalTableChanges(void);
 extern void ExternalRestCatalogTableSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 													SubTransactionId parentSubid, void *arg);

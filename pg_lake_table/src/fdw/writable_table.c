@@ -708,9 +708,15 @@ ApplyDeleteFile(Relation rel, char *sourcePath, int64 sourceRowCount, int64 live
 			 * partition spec. So, pass AllPartitionTransformList.
 			 */
 			int32		partitionSpecId = DEFAULT_SPEC_ID;
-			List	   *transforms = AllPartitionTransformList(relationId);
-			Partition  *partition =
-				GetDataFilePartition(relationId, transforms, sourcePath, &partitionSpecId);
+			Partition  *partition = NULL;
+
+			/* the catalog holds the partition of an external table's file */
+			if (IsWritableExternalRestCatalogTable(relationId))
+				partition = GetExternalTableDataFilePartition(relationId, sourcePath,
+															  &partitionSpecId);
+			else
+				partition = GetDataFilePartition(relationId, AllPartitionTransformList(relationId),
+												 sourcePath, &partitionSpecId);
 
 			/* store the deletion file in the metadata */
 			TableMetadataOperation *addDeletionFileOperation =
