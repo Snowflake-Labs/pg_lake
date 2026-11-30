@@ -363,6 +363,12 @@ Other limits:
   until the table is attached again.
 - Deletes and updates add position delete files rather than rewrite data files.
 
+When the catalog server has `enable_vended_credentials`, pg_lake reads and writes the files of
+an external table with the credentials the catalog vends for it, before the first write of each
+statement and again at commit, so the catalog has to vend credentials that allow writing to
+the table's location. In Polaris, that takes the `TABLE_WRITE_DATA` privilege on the table.
+pgduck_server then needs no credentials of its own for the table's storage.
+
 Files written for a commit that did not happen, because the catalog rejected it or the
 transaction failed, stay in object storage, as they do for other Iceberg writers. pg_lake does
 not remove orphan files, expire snapshots or compact these tables yet.

@@ -2277,8 +2277,10 @@ RemoveVendedCredentialsCacheEntry(VendedCredentialsCacheEntry * entry)
  *    vended different credentials for the same table get distinct secrets
  *    rather than clobbering one another.
  *
- * Only read-only REST tables are served.  pg_lake owns the files of a
- * writable table, and owning files means deleting them: a DROP only
+ * Only tables whose state the catalog holds are served: read-only and
+ * external REST tables, which pg_lake reads and writes but never deletes
+ * files of.  pg_lake owns the files of an internal writable table, and
+ * owning files means deleting them: a DROP only
  * queues its files, and the queue holds them for
  * pg_lake_engine.orphaned_file_retention_period (10 days by default),
  * long after any vended credential has expired and the table has left
@@ -2286,7 +2288,7 @@ RemoveVendedCredentialsCacheEntry(VendedCredentialsCacheEntry * entry)
  * answer, writable tables keep reaching storage the way they do without
  * vending, and are no worse off than before.
  *
- * Returns NIL for non-REST tables, writable REST tables, or when vending
+ * Returns NIL for non-REST tables, internal writable REST tables, or when vending
  * is disabled.  When the catalog answers with no credentials, it returns
  * a single withdrawn entry scoped to the table root, for the resolver to
  * drop every secret under it.

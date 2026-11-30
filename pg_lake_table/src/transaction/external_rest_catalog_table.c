@@ -44,15 +44,14 @@
  *   that failed, stay in object storage. Cleaning them up means listing the
  *   table location and keeping what a retained snapshot references.
  * - Snapshot expiration and compaction, which VACUUM skips for these tables.
- * - Partitioned tables. New files go into spec 0, and the partition values
- *   of an existing file come from our catalogs, which hold nothing here.
+ * - Partition fields with a void transform or a source that is not a
+ *   top-level column, which we cannot compute or summarize.
  * - Schema changes and row_ids.
  * - Partitioning or a location for a table created from pg_lake, and making
  *   that create atomic: the catalog has the table as soon as CREATE asks for
  *   it, so a later error in the same statement leaves it there.
  * - Copy-on-write deletes, since the rewrite would have to apply position
  *   deletes other engines added. Deletes are merge-on-read.
- * - Vended credentials for writing.
  * - Retrying a 409 or a 5xx with an unknown outcome. Both raise an error.
  */
 #include "postgres.h"
@@ -83,6 +82,7 @@
 #include "pg_lake/iceberg/partitioning/partition.h"
 #include "pg_lake/iceberg/partitioning/spec_generation.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
+#include "pg_lake/storage/storage_credentials.h"
 #include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/injection_points.h"
@@ -284,6 +284,13 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
+
+	/*
+	 * The files the statement writes go to the table's storage with the
+	 * credentials the catalog vends for it, if it vends any, like the files a
+	 * scan reads.
+	 */
+	EnsureStorageCredentialsForRelation(relationId);
 
 	if (!XactWritesExternalTables)
 	{
@@ -510,6 +517,13 @@ CommitExternalRestCatalogTableChanges(void)
 		/* dropped later in the transaction */
 		if (!SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relationId)))
 			continue;
+
+		/*
+		 * The commit reads manifests and uploads the transaction's files,
+		 * also those it removed again, so it needs the vended credentials,
+		 * which may have expired since the statements ran.
+		 */
+		EnsureStorageCredentialsForRelation(relationId);
 
 		List	   *pendingOperations = GetPendingExternalTableOperations(relationId);
 
