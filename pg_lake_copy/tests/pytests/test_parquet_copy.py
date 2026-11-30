@@ -1617,3 +1617,47 @@ def test_copy_include_generated_columns_guc(pg_conn, duckdb_conn, tmp_path):
     assert rows == [(10, 30), (20, 60)]
 
     pg_conn.rollback()
+
+
+def test_copy_dml_returning(pg_conn, duckdb_conn, tmp_path):
+    """
+    COPY (DML .. RETURNING ..) writes the RETURNING columns, not the
+    target list of the DML statement.
+    """
+    parquet_path = tmp_path / "dml_returning.parquet"
+
+    run_command("CREATE TEMP TABLE dml_returning (x int, y text)", pg_conn)
+
+    copy_to_file(
+        "COPY (INSERT INTO dml_returning VALUES (1, 'a'), (2, 'b') RETURNING y, x * 10 AS z) "
+        "TO STDOUT WITH (format 'parquet')",
+        parquet_path,
+        pg_conn,
+    )
+    result = duckdb_conn.execute(
+        "SELECT * FROM read_parquet($1) ORDER BY z", [str(parquet_path)]
+    ).fetchall()
+    assert result == [("a", 10), ("b", 20)]
+
+    copy_to_file(
+        "COPY (UPDATE dml_returning SET x = x + 1 WHERE x = 2 RETURNING x) "
+        "TO STDOUT WITH (format 'parquet')",
+        parquet_path,
+        pg_conn,
+    )
+    result = duckdb_conn.execute(
+        "SELECT * FROM read_parquet($1)", [str(parquet_path)]
+    ).fetchall()
+    assert result == [(3,)]
+
+    copy_to_file(
+        "COPY (DELETE FROM dml_returning RETURNING *) TO STDOUT WITH (format 'parquet')",
+        parquet_path,
+        pg_conn,
+    )
+    result = duckdb_conn.execute(
+        "SELECT * FROM read_parquet($1) ORDER BY x", [str(parquet_path)]
+    ).fetchall()
+    assert result == [(1, "a"), (3, "b")]
+
+    pg_conn.rollback()

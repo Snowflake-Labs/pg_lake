@@ -649,3 +649,50 @@ def test_azure_host_suffix_setting_rejects_a_malformed_list(extension):
         ), f"A rejected SET must leave the previous list in place, got: {remaining}"
     finally:
         admin.close()
+
+
+@pytest.mark.parametrize("format", ["parquet", "json"])
+def test_copy_select_into_to_stdout_is_rejected(noaccess_conn, tmp_path, format):
+    """
+    COPY (SELECT .. INTO ..) TO STDOUT used to crash the backend, because the
+    planner returns no plan for the SELECT INTO utility statement. Core COPY
+    rejects it, and so should pg_lake_copy.
+    """
+    noaccess_conn.rollback()
+
+    error = copy_to_file(
+        f"COPY (SELECT 1 INTO pg_temp.sec_select_into) TO STDOUT WITH (format '{format}')",
+        tmp_path / f"select_into.{format}",
+        noaccess_conn,
+        raise_error=False,
+    )
+    noaccess_conn.rollback()
+
+    assert "COPY (SELECT INTO) is not supported" in error
+
+    # the backend is still alive
+    assert run_query("SELECT 1 AS one", noaccess_conn)[0]["one"] == 1
+    noaccess_conn.rollback()
+
+
+def test_copy_dml_without_returning_is_rejected(noaccess_conn, tmp_path):
+    noaccess_conn.rollback()
+    run_command("CREATE TEMP TABLE sec_dml (x int)", noaccess_conn)
+
+    for dml in (
+        "INSERT INTO sec_dml VALUES (1)",
+        "UPDATE sec_dml SET x = 2",
+        "DELETE FROM sec_dml",
+    ):
+        error = copy_to_file(
+            f"COPY ({dml}) TO STDOUT WITH (format 'parquet')",
+            tmp_path / "dml.parquet",
+            noaccess_conn,
+            raise_error=False,
+        )
+        noaccess_conn.rollback()
+        run_command("CREATE TEMP TABLE IF NOT EXISTS sec_dml (x int)", noaccess_conn)
+
+        assert "COPY query must have a RETURNING clause" in error
+
+    noaccess_conn.rollback()

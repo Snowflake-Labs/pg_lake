@@ -1103,7 +1103,31 @@ ProcessPgLakeCopyTo(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 	}
 
 	Query	   *query = linitial_node(Query, rewritten);
-	List	   *targetList = query->targetList;
+
+	/*
+	 * Apply the same checks as BeginCopyTo, since the grammar allows queries
+	 * that we cannot plan into a result set (e.g. SELECT INTO).
+	 */
+	if (query->utilityStmt != NULL &&
+		IsA(query->utilityStmt, CreateTableAsStmt))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("COPY (SELECT INTO) is not supported")));
+
+	/* The only other utility command we could see is NOTIFY */
+	if (query->utilityStmt != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("COPY query must not be a utility command")));
+
+	if (query->commandType != CMD_SELECT && query->returningList == NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("COPY query must have a RETURNING clause")));
+
+	/* for DML .. RETURNING, the output is the RETURNING list */
+	List	   *targetList = query->commandType == CMD_SELECT ?
+		query->targetList : query->returningList;
 
 	/*
 	 * Construct a clean TupleDesc that we can use the pass the order of
