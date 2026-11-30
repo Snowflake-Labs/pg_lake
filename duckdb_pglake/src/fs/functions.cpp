@@ -26,6 +26,9 @@
 #include "pg_lake/fs/functions.hpp"
 #include "pg_lake/fs/region_aware_s3fs.hpp"
 
+#include "httpfs.hpp"
+#include "s3fs.hpp"
+
 #include "azure_blob_filesystem.hpp"
 #include "azure_dfs_filesystem.hpp"
 #include "azure_storage_account_client.hpp"
@@ -577,6 +580,15 @@ struct ReadRangeFunctionData : public TableFunctionData
 
 	/* whether content is returned as VARCHAR (read_text) or BLOB (read_blob) */
 	bool isText = false;
+
+	/*
+	 * Optional: the size of the object (or at least offset + length), and the
+	 * ETag or version id that pins the read. With size and an ETag, or size
+	 * and a version id, httpfs sends no HEAD.
+	 */
+	int64_t size = -1;
+	string etag;
+	string versionId;
 };
 
 
@@ -620,6 +632,22 @@ ReadRangeBind(ClientContext &context, TableFunctionBindInput &input,
 
 	if (functionData->length < 0)
 		throw InvalidInputException("length of a ranged read cannot be negative");
+
+	for (auto &parameter : input.named_parameters)
+	{
+		if (parameter.second.IsNull())
+			continue;
+		if (parameter.first == "size")
+			functionData->size = parameter.second.GetValue<int64_t>();
+		else if (parameter.first == "etag")
+			functionData->etag = parameter.second.ToString();
+		else if (parameter.first == "version_id")
+			functionData->versionId = parameter.second.ToString();
+	}
+
+	if (functionData->size >= 0 &&
+		functionData->size < functionData->offset + functionData->length)
+		throw InvalidInputException("size of a ranged read cannot be less than offset + length");
 
 	return_types.emplace_back(LogicalType::VARCHAR);
 	return_types.emplace_back(isText ? LogicalType::VARCHAR : LogicalType::BLOB);
@@ -673,6 +701,97 @@ RangeReadPath(ClientContext &context, const string &url)
 
 
 /*
+ * OpenPinnedRange opens url for a ranged read pinned to an ETag or a version
+ * id. The cache is bypassed, since it cannot tell which version it holds.
+ * Given the size, the handle is opened without a HEAD. httpfs then checks the
+ * ETag of the range response itself, and an S3 handle sends the version id
+ * as versionId.
+ */
+static unique_ptr<FileHandle>
+OpenPinnedRange(ClientContext &context, const ReadRangeFunctionData &functionData,
+				FileOpenFlags flags)
+{
+	FileSystem &fs = FileSystem::GetFileSystem(context);
+	OpenFileInfo file(NO_CACHE_PREFIX + functionData.url);
+
+	if (!FileSystem::IsRemoteFile(functionData.url))
+		throw InvalidInputException("pinned ranged reads need a remote URL, not '%s'",
+									functionData.url);
+
+	if (functionData.size >= 0)
+	{
+		file.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
+		auto &options = file.extended_info->options;
+
+		options["file_size"] = Value::UBIGINT(NumericCast<uint64_t>(functionData.size));
+		options["etag"] = Value(functionData.etag);
+		/* unknown, and only reported back */
+		options["last_modified"] = Value::TIMESTAMP(timestamp_t(0));
+	}
+
+	unique_ptr<FileHandle> fileHandle = fs.OpenFile(file, flags);
+	HTTPFileHandle *httpHandle = dynamic_cast<HTTPFileHandle *>(fileHandle.get());
+
+	if (httpHandle == nullptr)
+		throw NotImplementedException("pinned ranged reads are not supported for '%s'",
+									  functionData.url);
+
+	/* a pinned read must not turn into a download of the whole object */
+	httpHandle->http_params.auto_fallback_to_full_download = false;
+	httpHandle->auto_fallback_to_full_file_download = false;
+
+	/* checked against the ETag of the range response */
+	if (!functionData.etag.empty())
+	{
+		lock_guard<mutex> lock(httpHandle->mu);
+		httpHandle->etag = functionData.etag;
+	}
+
+	if (!functionData.versionId.empty())
+	{
+		lock_guard<mutex> lock(httpHandle->mu);
+
+		if (dynamic_cast<S3FileHandle *>(httpHandle) != nullptr)
+			httpHandle->version_id = functionData.versionId;
+		else
+			/* record the version of the response, checked after the read */
+			httpHandle->http_params.s3_version_id_pinning = true;
+	}
+
+	return fileHandle;
+}
+
+
+/*
+ * CheckPinnedVersion fails a read whose response carried another version id
+ * than the pinned one. S3 handles sent it as versionId, which S3 honors; for
+ * other URLs the response's x-amz-version-id is checked here.
+ */
+static void
+CheckPinnedVersion(FileHandle &fileHandle, const ReadRangeFunctionData &functionData)
+{
+	HTTPFileHandle &httpHandle = fileHandle.Cast<HTTPFileHandle>();
+	string versionId;
+
+	if (functionData.versionId.empty())
+		return;
+
+	{
+		lock_guard<mutex> lock(httpHandle.mu);
+		versionId = httpHandle.version_id;
+	}
+
+	if (versionId.empty())
+		throw IOException("pinned read of '%s' returned no x-amz-version-id, not version '%s'",
+						  functionData.url, functionData.versionId);
+
+	if (versionId != functionData.versionId)
+		throw IOException("pinned read of '%s' returned version '%s', not version '%s'",
+						  functionData.url, versionId, functionData.versionId);
+}
+
+
+/*
  * ReadRangeExec implements the execution for pg_lake_read_blob_range and
  * pg_lake_read_text_range.
  *
@@ -696,7 +815,13 @@ ReadRangeExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &out
 	if (FileSystem::IsRemoteFile(url))
 		flags |= FileFlags::FILE_FLAGS_DIRECT_IO;
 
-	unique_ptr<FileHandle> fileHandle = fs.OpenFile(RangeReadPath(context, url), flags);
+	bool pinned = !functionData.etag.empty() || !functionData.versionId.empty();
+	unique_ptr<FileHandle> fileHandle;
+
+	if (pinned)
+		fileHandle = OpenPinnedRange(context, functionData, flags);
+	else
+		fileHandle = fs.OpenFile(RangeReadPath(context, url), flags);
 
 	int64_t fileSize = NumericCast<int64_t>(fileHandle->GetFileSize());
 	int64_t readLength = 0;
@@ -717,6 +842,9 @@ ReadRangeExec(ClientContext &context, TableFunctionInput &data_p, DataChunk &out
 						 NumericCast<idx_t>(functionData.offset));
 
 	content.Finalize();
+
+	if (pinned && readLength > 0)
+		CheckPinnedVersion(*fileHandle, functionData);
 
 	/* a range can split a multi-byte character, which is then invalid too */
 	if (functionData.isText &&
@@ -1059,6 +1187,10 @@ PgLakeFileSystemFunctions::RegisterFunctions(ExtensionLoader &loader)
 											  {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT},
 											  ReadRangeExec, ReadBlobRangeBind, ReadRangeInitGlobal);
 
+		pg_lake_read_blob_range.named_parameters["size"] = LogicalType::BIGINT;
+		pg_lake_read_blob_range.named_parameters["etag"] = LogicalType::VARCHAR;
+		pg_lake_read_blob_range.named_parameters["version_id"] = LogicalType::VARCHAR;
+
 		loader.RegisterFunction(pg_lake_read_blob_range);
 	}
 
@@ -1067,6 +1199,10 @@ PgLakeFileSystemFunctions::RegisterFunctions(ExtensionLoader &loader)
 		TableFunction pg_lake_read_text_range("pg_lake_read_text_range",
 											  {LogicalType::VARCHAR, LogicalType::BIGINT, LogicalType::BIGINT},
 											  ReadRangeExec, ReadTextRangeBind, ReadRangeInitGlobal);
+
+		pg_lake_read_text_range.named_parameters["size"] = LogicalType::BIGINT;
+		pg_lake_read_text_range.named_parameters["etag"] = LogicalType::VARCHAR;
+		pg_lake_read_text_range.named_parameters["version_id"] = LogicalType::VARCHAR;
 
 		loader.RegisterFunction(pg_lake_read_text_range);
 	}
