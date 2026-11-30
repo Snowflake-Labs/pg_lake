@@ -342,14 +342,16 @@ def test_unbounded_numeric_params_casts_and_constants(s3, pg_conn, extension):
 
     run_command(
         f"""
-        create table unbounded_numeric_heap (id int, n numeric(38,20), i8 bigint, p numeric(10,2));
+        create table unbounded_numeric_heap (
+            id int, n numeric(38,20), i8 bigint, p numeric(10,2), na numeric(38,20)[], ta text[]);
         insert into unbounded_numeric_heap values
-            (1, 1.5, 100000000000000000, 1.50),
-            (2, 7.07, 200000000000000000, 7.07),
-            (3, 0.00000000000000000001, 3, 0.00),
-            (4, 123456789012345678.5, 4, 1.51);
+            (1, 1.5, 100000000000000000, 1.50, '{{1.5}}', '{{1.5001}}'),
+            (2, 7.07, 200000000000000000, 7.07, '{{7.07}}', '{{7.07}}'),
+            (3, 0.00000000000000000001, 3, 0.00, '{{0.00000000000000000001}}', '{{0.00000000000000000001}}'),
+            (4, 123456789012345678.5, 4, 1.51, '{{123456789012345678.5}}', '{{4}}');
         copy unbounded_numeric_heap to '{uri}';
-        create foreign table unbounded_numeric_lake (id int, n numeric(38,20), i8 bigint, p numeric(10,2))
+        create foreign table unbounded_numeric_lake (
+            id int, n numeric(38,20), i8 bigint, p numeric(10,2), na numeric(38,20)[], ta text[])
             server pg_lake options (path '{uri}');
     """,
         pg_conn,
@@ -372,6 +374,16 @@ def test_unbounded_numeric_params_casts_and_constants(s3, pg_conn, extension):
         "greatest": "SELECT greatest(n, $1) FROM {t} WHERE id = 3",
         "least": "SELECT least(n, $1) FROM {t} WHERE id = 3",
         "nullif": "SELECT nullif(n, $1) FROM {t} WHERE id = 3",
+        "any": "SELECT array_agg(id ORDER BY id) FROM {t} WHERE n = ANY ($1)",
+        "coalesce_array": "SELECT coalesce(na, $1) FROM {t} WHERE id = 3",
+        "case_array": "SELECT CASE WHEN id = 3 THEN na ELSE $1 END FROM {t} WHERE id = 3",
+        "greatest_array": "SELECT greatest(na, $1) FROM {t} WHERE id = 3",
+    }
+    param_types = {
+        "any": "numeric[]",
+        "coalesce_array": "numeric[]",
+        "case_array": "numeric[]",
+        "greatest_array": "numeric[]",
     }
     values = {
         "greater": ["1.4999", "7.0699"],
@@ -386,11 +398,23 @@ def test_unbounded_numeric_params_casts_and_constants(s3, pg_conn, extension):
         "greatest": ["0"],
         "least": ["1"],
         "nullif": ["1"],
+        "any": ["'{0.00000000000000000001,7.07}'", "'{1.5001,123456789012345678.5}'"],
+        "coalesce_array": ["'{1}'"],
+        "case_array": ["'{1}'"],
+        "greatest_array": ["'{0}'"],
     }
     queries = [
         "SELECT array_agg(id ORDER BY id) FROM {t} WHERE n > ('1.4999'::text)::numeric",
         "SELECT n::numeric FROM {t} WHERE id = 3",
         "SELECT coalesce(n, ('1'::text)::numeric) FROM {t} WHERE id = 3",
+        # a numeric[] constant, which a folded IN list also becomes
+        "SELECT array_agg(id ORDER BY id) FROM {t} WHERE n IN (1.5001, 7.07)",
+        "SELECT array_agg(id ORDER BY id) FROM {t} "
+        "WHERE n = ANY ('{{0.00000000000000000001,7.07}}'::numeric[])",
+        "SELECT array_agg(id ORDER BY id) FROM {t} WHERE p = ANY ('{{1.505}}'::numeric[])",
+        "SELECT array_agg(id ORDER BY id) FROM {t} WHERE n = ANY (ta::numeric[])",
+        "SELECT coalesce(na, '{{1}}'::numeric[]) FROM {t} WHERE id = 3",
+        "SELECT greatest(na, '{{0}}'::numeric[]) FROM {t} WHERE id = 3",
         "SELECT sum(i8::numeric) FROM {t}",
         "SELECT round(i8::numeric, 2) FROM {t} WHERE id = 2",
         "SELECT count(*) FROM {t} WHERE n < 100000000000000000",
@@ -413,18 +437,9 @@ def test_unbounded_numeric_params_casts_and_constants(s3, pg_conn, extension):
             run_command(f"SET plan_cache_mode TO {plan_cache_mode}", pg_conn)
 
             for name, query in statements.items():
-                # a custom plan folds the IN list into a numeric[] constant,
-                # which DuckDB still reads as DECIMAL(18,3)[] without pushdown
-                if (
-                    name == "in"
-                    and pushdown == "false"
-                    and plan_cache_mode == "force_custom_plan"
-                ):
-                    continue
-
                 for table in ["heap", "lake"]:
                     run_command(
-                        f"PREPARE {name}_{table}(numeric) AS "
+                        f"PREPARE {name}_{table}({param_types.get(name, 'numeric')}) AS "
                         + query.format(t=f"unbounded_numeric_{table}"),
                         pg_conn,
                     )
