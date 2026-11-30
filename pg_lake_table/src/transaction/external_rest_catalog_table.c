@@ -116,10 +116,21 @@ static Oid	XactCatalogServerId = InvalidOid;
 static char *XactCatalogName = NULL;
 
 /*
- * Relations the transaction wrote to, checked once it writes an external
- * table. Not undone by ROLLBACK TO SAVEPOINT.
+ * Relations the transaction wrote to, and the first command that changed the
+ * PostgreSQL catalogs, checked once it writes an external table. Not undone
+ * by ROLLBACK TO SAVEPOINT.
  */
 static List *XactWrittenRelationIds = NIL;
+static const char *XactPostgresDDLCommand = NULL;
+
+/* entry of a hash keyed by file path */
+typedef struct PathHashEntry
+{
+	char		path[MAXPGPATH];
+
+	/* for a deletion file, the data file it deletes from */
+	const char *deletedFrom;
+}			PathHashEntry;
 
 static IcebergTableMetadata * ReadExternalTableMetadata(Oid relationId);
 static void ErrorIfPartitionedExternalTable(Oid relationId,
@@ -128,8 +139,8 @@ static void ErrorIfOtherCatalog(Oid relationId);
 static bool IsPostgresTableWrite(Oid relationId);
 static void ErrorIfXactWrotePostgresTables(Oid relationId);
 static TableMetadataOperation * CopyExternalTableOperation(TableMetadataOperation * operation,
-														   List *metadataOperations);
-static bool ForgetPendingDataFile(List **pendingOperations, const char *path);
+														   HTAB *deletedFromPaths);
+static HTAB *CreatePathHash(Size entrySize);
 static char *TableChangeJson(Oid relationId, IcebergTableMetadata * metadata,
 							 List *updates);
 
@@ -236,6 +247,18 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 
 	IcebergTableMetadata *metadata = ReadExternalTableMetadata(relationId);
 
+	/*
+	 * v3 snapshots need row lineage fields, and v3 does not allow new
+	 * position delete files, neither of which we write.
+	 */
+	if (metadata->format_version != 2)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("writing to external REST catalog table \"%s\" with Iceberg format "
+						"version %d is not supported", get_rel_name(relationId),
+						metadata->format_version),
+				 errdetail("Only format version 2 tables can be written.")));
+
 	/* as a scan would, so that we write the files with the right field ids */
 	ErrorIfSchemasDoNotMatch(relationId, metadata);
 	ErrorIfPartitionedExternalTable(relationId, metadata);
@@ -265,13 +288,26 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 void
 RecordExternalRestCatalogTableChanges(Oid relationId, List *metadataOperations)
 {
+	/* the data file each new deletion file deletes from */
+	HTAB	   *deletedFromPaths = CreatePathHash(sizeof(PathHashEntry));
+
+	foreach_ptr(TableMetadataOperation, mapping, metadataOperations)
+	{
+		if (mapping->type != DATA_FILE_ADD_DELETE_MAPPING)
+			continue;
+
+		PathHashEntry *entry = hash_search(deletedFromPaths, mapping->path, HASH_ENTER, NULL);
+
+		entry->deletedFrom = mapping->deletedFrom;
+	}
+
 	List	   *operations = NIL;
 	MemoryContext oldContext = MemoryContextSwitchTo(TopTransactionContext);
 
 	foreach_ptr(TableMetadataOperation, operation, metadataOperations)
 	{
 		TableMetadataOperation *copy =
-			CopyExternalTableOperation(operation, metadataOperations);
+			CopyExternalTableOperation(operation, deletedFromPaths);
 
 		if (copy != NULL)
 			operations = lappend(operations, copy);
@@ -298,7 +334,7 @@ RecordExternalRestCatalogTableChanges(Oid relationId, List *metadataOperations)
  * that only concerns our own catalogs.
  */
 static TableMetadataOperation *
-CopyExternalTableOperation(TableMetadataOperation * operation, List *metadataOperations)
+CopyExternalTableOperation(TableMetadataOperation * operation, HTAB *deletedFromPaths)
 {
 	switch (operation->type)
 	{
@@ -312,12 +348,11 @@ CopyExternalTableOperation(TableMetadataOperation * operation, List *metadataOpe
 										 operation->partitionSpecId);
 
 				/* for forgetting a deletion file along with its data file */
-				foreach_ptr(TableMetadataOperation, mapping, metadataOperations)
-				{
-					if (mapping->type == DATA_FILE_ADD_DELETE_MAPPING &&
-						strcmp(mapping->path, operation->path) == 0)
-						copy->deletedFrom = pstrdup(mapping->deletedFrom);
-				}
+				PathHashEntry *mapping =
+					hash_search(deletedFromPaths, operation->path, HASH_FIND, NULL);
+
+				if (mapping != NULL)
+					copy->deletedFrom = pstrdup(mapping->deletedFrom);
 
 				return copy;
 			}
@@ -351,13 +386,16 @@ CopyExternalTableOperation(TableMetadataOperation * operation, List *metadataOpe
  * GetPendingExternalTableOperations returns the changes the transaction made
  * to the files of an external table so far, relative to the snapshot it read:
  * removing all files, removing files of that snapshot, and adding files.
- * Files the transaction added and removed again are left out.
+ * Files the transaction added and removed again are left out, along with the
+ * deletion files for removed files.
  */
 List *
 GetPendingExternalTableOperations(Oid relationId)
 {
-	List	   *pendingOperations = NIL;
+	TableMetadataOperation *removeAllOperation = NULL;
+	List	   *operations = NIL;
 
+	/* only the operations after the last TRUNCATE matter */
 	foreach_ptr(ExternalTableChange, change, ExternalTableChanges)
 	{
 		if (change->relationId != relationId)
@@ -366,12 +404,47 @@ GetPendingExternalTableOperations(Oid relationId)
 		foreach_ptr(TableMetadataOperation, operation, change->operations)
 		{
 			if (operation->type == DATA_FILE_REMOVE_ALL)
-				pendingOperations = list_make1(operation);
-			else if (operation->type == DATA_FILE_ADD)
-				pendingOperations = lappend(pendingOperations, operation);
-			else if (!ForgetPendingDataFile(&pendingOperations, operation->path))
-				pendingOperations = lappend(pendingOperations, operation);
+			{
+				removeAllOperation = operation;
+				operations = NIL;
+			}
+			else
+				operations = lappend(operations, operation);
 		}
+	}
+
+	List	   *pendingOperations =
+		removeAllOperation != NULL ? list_make1(removeAllOperation) : NIL;
+
+	if (operations == NIL)
+		return pendingOperations;
+
+	HTAB	   *addedPaths = CreatePathHash(sizeof(PathHashEntry));
+	HTAB	   *removedPaths = CreatePathHash(sizeof(PathHashEntry));
+
+	foreach_ptr(TableMetadataOperation, operation, operations)
+	{
+		if (operation->type == DATA_FILE_ADD && operation->content == CONTENT_DATA)
+			hash_search(addedPaths, operation->path, HASH_ENTER, NULL);
+		else if (operation->type == DATA_FILE_REMOVE)
+			hash_search(removedPaths, operation->path, HASH_ENTER, NULL);
+	}
+
+	foreach_ptr(TableMetadataOperation, operation, operations)
+	{
+		bool		keep = false;
+
+		/* a file the transaction added never reaches the catalog */
+		if (operation->type == DATA_FILE_REMOVE)
+			keep = !hash_search(addedPaths, operation->path, HASH_FIND, NULL);
+		else if (operation->content == CONTENT_DATA)
+			keep = !hash_search(removedPaths, operation->path, HASH_FIND, NULL);
+		else
+			keep = operation->deletedFrom == NULL ||
+				!hash_search(removedPaths, operation->deletedFrom, HASH_FIND, NULL);
+
+		if (keep)
+			pendingOperations = lappend(pendingOperations, operation);
 	}
 
 	return pendingOperations;
@@ -379,38 +452,20 @@ GetPendingExternalTableOperations(Oid relationId)
 
 
 /*
- * ForgetPendingDataFile removes the deletion files for a data file that is
- * removed from the pending operations, and the data file itself if the
- * transaction added it, in which case it returns true.
+ * CreatePathHash creates a hash keyed by file path in the current memory
+ * context.
  */
-static bool
-ForgetPendingDataFile(List **pendingOperations, const char *path)
+static HTAB *
+CreatePathHash(Size entrySize)
 {
-	List	   *remainingOperations = NIL;
-	bool		forgotDataFile = false;
+	HASHCTL		hashInfo = {0};
 
-	foreach_ptr(TableMetadataOperation, operation, *pendingOperations)
-	{
-		if (operation->type == DATA_FILE_ADD &&
-			operation->content == CONTENT_DATA &&
-			strcmp(operation->path, path) == 0)
-		{
-			forgotDataFile = true;
-			continue;
-		}
+	hashInfo.keysize = MAXPGPATH;
+	hashInfo.entrysize = entrySize;
+	hashInfo.hcxt = CurrentMemoryContext;
 
-		if (operation->type == DATA_FILE_ADD &&
-			operation->content == CONTENT_POSITION_DELETES &&
-			operation->deletedFrom != NULL &&
-			strcmp(operation->deletedFrom, path) == 0)
-			continue;
-
-		remainingOperations = lappend(remainingOperations, operation);
-	}
-
-	*pendingOperations = remainingOperations;
-
-	return forgotDataFile;
+	return hash_create("external table file paths", 32, &hashInfo,
+					   HASH_ELEM | HASH_STRINGS | HASH_CONTEXT);
 }
 
 
@@ -530,6 +585,7 @@ ResetExternalRestCatalogTableChanges(void)
 	XactCatalogServerId = InvalidOid;
 	XactCatalogName = NULL;
 	XactWrittenRelationIds = NIL;
+	XactPostgresDDLCommand = NULL;
 }
 
 
@@ -613,6 +669,29 @@ RecordTableWriteInTx(Oid relationId)
 
 
 /*
+ * RecordPostgresDDLInTx records that the transaction ran a command that
+ * changes the PostgreSQL catalogs, and errors if it also writes external
+ * tables, for the same reason as RecordTableWriteInTx.
+ */
+void
+RecordPostgresDDLInTx(const char *commandName)
+{
+	if (XactWritesExternalTables)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot run %s in a transaction that modifies external REST "
+						"catalog tables", commandName),
+				 errdetail("The REST catalog commits the changes to external tables, so "
+						   "the transaction cannot include changes that commit through "
+						   "PostgreSQL."),
+				 errhint("Run %s in a separate transaction.", commandName)));
+
+	if (XactPostgresDDLCommand == NULL)
+		XactPostgresDDLCommand = commandName;
+}
+
+
+/*
  * IsPostgresTableWrite returns whether a write to the given relation commits
  * through PostgreSQL, as opposed to through the REST catalog.
  */
@@ -642,6 +721,17 @@ IsPostgresTableWrite(Oid relationId)
 static void
 ErrorIfXactWrotePostgresTables(Oid relationId)
 {
+	if (XactPostgresDDLCommand != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("cannot modify external REST catalog table \"%s\" after running %s "
+						"in the same transaction",
+						get_rel_name(relationId), XactPostgresDDLCommand),
+				 errdetail("The REST catalog commits the changes to external tables, so "
+						   "the transaction cannot include changes that commit through "
+						   "PostgreSQL."),
+				 errhint("Run %s in a separate transaction.", XactPostgresDDLCommand)));
+
 	foreach_oid(writtenRelationId, XactWrittenRelationIds)
 	{
 		/* dropped again later in the transaction */

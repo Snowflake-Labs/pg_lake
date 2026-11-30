@@ -546,10 +546,49 @@ def test_writes_with_postgres_tables_rejected(
             )
         pg_conn.rollback()
 
-        # temporary tables are fine
+        # and neither can it change the PostgreSQL catalogs or TRUNCATE
+        for statement, command in [
+            (f'CREATE TABLE "{NAMESPACE}".heap2 (a int)', "CREATE TABLE"),
+            (f'CREATE INDEX ON "{NAMESPACE}".heap (a)', "CREATE INDEX"),
+            (f'TRUNCATE "{NAMESPACE}".heap', None),
+        ]:
+            run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
+            error = run_command(statement, pg_conn, raise_error=False)
+            expected = (
+                f"cannot run {command} in a transaction that modifies external"
+                if command
+                else "in a transaction that modifies external REST catalog tables"
+            )
+            assert expected in str(error), statement
+            pg_conn.rollback()
+
+        run_command(f'CREATE INDEX ON "{NAMESPACE}".heap (a)', pg_conn)
+        error = run_command(
+            f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn, raise_error=False
+        )
+        assert "after running CREATE INDEX in the same transaction" in str(error)
+        pg_conn.rollback()
+
+        # attaching an external table is fine
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".attached_twice () USING iceberg
+                WITH (catalog='rest', external='true',
+                      catalog_table_name='{table.name()[-1]}')""",
+            pg_conn,
+        )
+        run_command(
+            f"""INSERT INTO "{NAMESPACE}".attached_twice VALUES (20, 'attached')""",
+            pg_conn,
+        )
+        pg_conn.rollback()
+
+        # temporary tables are fine, including their DDL
         run_command("CREATE TEMP TABLE scratch AS SELECT 11 AS a", pg_conn)
         run_command(f"INSERT INTO {pg_name} SELECT a, 'tmp' FROM scratch", pg_conn)
         run_command("INSERT INTO scratch VALUES (12)", pg_conn)
+        run_command("CREATE INDEX ON scratch (a)", pg_conn)
+        run_command("CREATE TEMP TABLE scratch2 (b int)", pg_conn)
+        run_command("DROP TABLE scratch, scratch2", pg_conn)
         pg_conn.commit()
 
         assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2"), (11, "tmp")]
@@ -685,6 +724,146 @@ def test_create_table_in_catalog(pg_conn, rest_catalog, set_polaris_gucs, instal
     conn.close()
     assert catalog_rows(table) == [(1, "pg-1"), (2, "spark-2")]
     rest_catalog.drop_table(f"{NAMESPACE}.created_by_pg")
+
+
+def test_more_write_paths(pg_conn, rest_catalog, set_polaris_gucs, installcheck):
+    """CREATE TABLE AS, COPY from object storage, a PL/pgSQL exception block,
+    and two external tables in one transaction."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    first_name = f'"{NAMESPACE}".more_first'
+    second_name = f'"{NAMESPACE}".more_second'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"""CREATE TABLE {first_name} USING iceberg
+                WITH (catalog='rest', external='true')
+                AS SELECT s::bigint AS id, 'ctas-' || s AS val FROM generate_series(1, 3) s""",
+            conn,
+        )
+        run_command(
+            f"""CREATE TABLE {second_name} (id bigint, val text)
+                USING iceberg WITH (catalog='rest', external='true')""",
+            conn,
+        )
+        first = rest_catalog.load_table(f"{NAMESPACE}.more_first")
+        second = rest_catalog.load_table(f"{NAMESPACE}.more_second")
+        assert catalog_rows(first) == [(1, "ctas-1"), (2, "ctas-2"), (3, "ctas-3")]
+
+        run_command(
+            f"""COPY (SELECT s::bigint AS id, 'copy-' || s AS val FROM generate_series(4, 5) s)
+                TO 's3://{TEST_BUCKET}/external_writable/more.parquet'""",
+            conn,
+        )
+        run_command(
+            f"COPY {first_name} FROM 's3://{TEST_BUCKET}/external_writable/more.parquet'",
+            conn,
+        )
+
+        # the inner block's insert is rolled back with its subtransaction
+        run_command(
+            f"""DO $$ BEGIN
+                    INSERT INTO {second_name} VALUES (1, 'outer');
+                    BEGIN
+                        INSERT INTO {second_name} VALUES (2, 'inner');
+                        RAISE EXCEPTION 'undo';
+                    EXCEPTION WHEN others THEN NULL;
+                    END;
+                END $$""",
+            conn,
+        )
+
+        # both tables commit together
+        run_command(
+            f"""BEGIN;
+                DELETE FROM {first_name} WHERE id = 1;
+                INSERT INTO {second_name} SELECT id, val FROM {first_name} WHERE id = 5;
+                COMMIT""",
+            conn,
+        )
+
+        assert catalog_rows(first) == [
+            (2, "ctas-2"),
+            (3, "ctas-3"),
+            (4, "copy-4"),
+            (5, "copy-5"),
+        ]
+        assert catalog_rows(second) == [(1, "outer"), (5, "copy-5")]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {first_name}, {second_name}", conn)
+        conn.close()
+        for table_name in ["more_first", "more_second"]:
+            rest_catalog.drop_table(f"{NAMESPACE}.{table_name}")
+
+
+def test_concurrent_postgres_writers(shared_table):
+    """Two sessions that write the same table conflict like any two writers:
+    the second to commit fails, and can retry."""
+    table, pg_name = shared_table
+    first_conn = open_pg_conn()
+    second_conn = open_pg_conn()
+
+    try:
+        run_command(f"INSERT INTO {pg_name} VALUES (10, 'first')", first_conn)
+        run_command(f"INSERT INTO {pg_name} VALUES (11, 'second')", second_conn)
+        first_conn.commit()
+
+        with pytest.raises(psycopg2.errors.SerializationFailure):
+            second_conn.commit()
+        second_conn.rollback()
+
+        run_command(f"INSERT INTO {pg_name} VALUES (11, 'second')", second_conn)
+        second_conn.commit()
+    finally:
+        first_conn.close()
+        second_conn.close()
+
+    assert catalog_rows(table) == [
+        (1, "spark-1"),
+        (2, "spark-2"),
+        (10, "first"),
+        (11, "second"),
+    ]
+
+
+def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, installcheck):
+    """v3 tables need row lineage and deletion vectors, which pg_lake does not
+    write, so writes stop before any file is written."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = rest_catalog.create_table(
+        f"{NAMESPACE}.format_v3", schema=schema, properties={"format-version": "3"}
+    )
+    pg_name = f'"{NAMESPACE}".format_v3'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+        for statement in [
+            f"INSERT INTO {pg_name} VALUES (1)",
+            f"DELETE FROM {pg_name}",
+            f"TRUNCATE {pg_name}",
+        ]:
+            error = run_command(statement, conn, raise_error=False)
+            assert "with Iceberg format version 3 is not supported" in str(
+                error
+            ), statement
+
+        # reads still work, and nothing reached the catalog
+        assert run_query(f"SELECT count(*) FROM {pg_name}", conn) == [[0]]
+        table.refresh()
+        assert table.current_snapshot() is None
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
 
 
 def test_create_table_in_catalog_rejected(

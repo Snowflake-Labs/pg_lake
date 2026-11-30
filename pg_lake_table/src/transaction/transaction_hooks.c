@@ -102,14 +102,15 @@ IcebergXactCallback(XactEvent event, void *arg)
 				Assert(!ActiveSnapshotSet());
 				PushActiveSnapshot(GetTransactionSnapshot());
 
+				ConsumeTrackedIcebergMetadataChanges(false);
+
 				/*
 				 * The catalog decides on the changes to external tables, so
 				 * send them while a rejection can still abort the
-				 * transaction.
+				 * transaction, and as late as we can, since nothing undoes
+				 * them once the catalog accepts.
 				 */
 				CommitExternalRestCatalogTableChanges();
-
-				ConsumeTrackedIcebergMetadataChanges(false);
 
 				PopActiveSnapshot();
 

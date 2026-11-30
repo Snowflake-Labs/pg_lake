@@ -349,16 +349,17 @@ Run it again to apply it to the new snapshot.
 The catalog commits the changes before PostgreSQL does, so:
 
 - A transaction that modifies external tables cannot also write tables that commit through
-  PostgreSQL, such as regular tables and Iceberg tables pg_lake owns. Temporary tables are
-  allowed. All external tables a transaction modifies must be in the same catalog, and commit
-  together.
+  PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
+  attaching an external table. Temporary tables and their DDL are allowed. All external tables
+  a transaction modifies must be in the same catalog, and commit together.
 - `PREPARE TRANSACTION` is not supported for such a transaction.
 
 Other limits:
 
-- Tables with a partitioned spec cannot be written yet, and neither `row_ids` nor schema and
-  partitioning changes are supported. If another engine changes the schema, queries and writes
-  fail until the table is attached again.
+- Only Iceberg format version 2 tables can be written. Tables with a partitioned spec cannot
+  be written yet, and neither `row_ids` nor schema and partitioning changes are supported. If
+  another engine changes the schema, queries and writes fail until the table is attached
+  again.
 - Deletes and updates add position delete files rather than rewrite data files.
 
 Files written for a commit that did not happen, because the catalog rejected it or the

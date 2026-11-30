@@ -31,3 +31,4 @@ extern void ErrorIfPrepareWithExternalTableChanges(void);
 extern void ExternalRestCatalogTableSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 													SubTransactionId parentSubid, void *arg);
 extern PGDLLEXPORT void RecordTableWriteInTx(Oid relationId);
+extern PGDLLEXPORT void RecordPostgresDDLInTx(const char *commandName);
