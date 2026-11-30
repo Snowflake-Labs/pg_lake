@@ -121,6 +121,11 @@ RUN if [ "$BASE_IMAGE_OS" = "debian" ]; then \
         && apt-get clean && rm -rf /var/lib/apt/lists/*; \
     fi
 
+# Retry downloads on transient server errors, e.g. a 502 from download.osgeo.org;
+# wget does not retry HTTP errors by default
+RUN printf '%s\n' 'tries = 5' 'waitretry = 10' 'retry_connrefused = on' \
+        'retry_on_http_error = 429,500,502,503,504' >> /etc/wgetrc
+
 # Install jdk21 for debian (Temurin; Oracle no longer serves a "latest" JDK 21)
 RUN if [ "$BASE_IMAGE_OS" = "debian" ]; then \
         if [ "$(dpkg --print-architecture)" = "arm64" ]; then \
