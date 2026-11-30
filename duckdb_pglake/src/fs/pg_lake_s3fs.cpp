@@ -170,7 +170,7 @@ unique_ptr<HTTPFileHandle> PgLakeS3FileSystem::CreateHandle(const OpenFileInfo &
 	auto &http_util = HTTPFSUtil::GetHTTPUtil(opener);
 	auto params = http_util.InitializeParameters(opener, info);
 
-	auto handle = duckdb::make_uniq<PgLakeS3FileHandle>(*this, fileInfo.path, flags, context,
+	auto handle = duckdb::make_uniq<PgLakeS3FileHandle>(*this, fileInfo, flags, context,
 	                                                     params,
 	                                                     auth_params,
 	                                                     S3ConfigParams::ReadFrom(opener));

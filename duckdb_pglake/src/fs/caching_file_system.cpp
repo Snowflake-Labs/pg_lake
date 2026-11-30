@@ -40,6 +40,28 @@
 namespace duckdb {
 
 /*
+ * OpenFileExtended passes the extended info of a nocache path, such as the
+ * size and ETag that let httpfs skip its HEAD, to the remote file system.
+ * Other paths go through OpenFile, which drops the extended info as before.
+ */
+unique_ptr<FileHandle>
+PGLakeCachingFileSystem::OpenFileExtended(const OpenFileInfo &file,
+										  FileOpenFlags openFlags,
+										  optional_ptr<FileOpener> opener)
+{
+	if (file.extended_info && StringUtil::StartsWith(file.path, NO_CACHE_PREFIX))
+	{
+		OpenFileInfo remoteFile(file.path.substr(NO_CACHE_PREFIX.length()));
+
+		remoteFile.extended_info = file.extended_info;
+		return remoteFs->OpenFile(remoteFile, openFlags, opener);
+	}
+
+	return OpenFile(file.path, openFlags, opener);
+}
+
+
+/*
  * OpenFile opens a file handle that wraps around an remote FileHandle or a local
  * FileHandle, depending on whether the file is cached.
  *

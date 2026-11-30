@@ -218,6 +218,28 @@ RegionAwareS3FileSystem::OpenFile(const string &url,
 
 
 /*
+ * OpenFileExtended is OpenFile with the extended info of file, such as the
+ * size and ETag that let httpfs skip its HEAD, passed on to the S3 handle.
+ */
+unique_ptr<FileHandle>
+RegionAwareS3FileSystem::OpenFileExtended(const OpenFileInfo &file,
+										  FileOpenFlags openFlags,
+										  optional_ptr<FileOpener> opener)
+{
+	unique_ptr<FileHandle> handle;
+	WithResolvedRegion(file.path, opener,
+		[&](const string &resolvedUrl)
+		{
+			OpenFileInfo resolvedFile(resolvedUrl);
+
+			resolvedFile.extended_info = file.extended_info;
+			handle = s3fs.OpenFile(resolvedFile, openFlags, opener);
+		});
+	return handle;
+}
+
+
+/*
  * WithResolvedRegion runs s3Operation against an S3 URL, picking the region
  * from cache when available and falling back to TryGetBucketRegionFromS3 on a
  * 400/301.

@@ -180,6 +180,11 @@ public:
 	/* Custom overrides */
 	duckdb::unique_ptr<FileHandle> OpenFile(const string &path, FileOpenFlags openFlags,
 	                                        optional_ptr<FileOpener> opener = nullptr) override;
+	duckdb::unique_ptr<FileHandle> OpenFileExtended(const OpenFileInfo &file, FileOpenFlags openFlags,
+	                                                optional_ptr<FileOpener> opener) override;
+	bool SupportsOpenFileExtended() const override {
+		return true;
+	}
 	vector<OpenFileInfo> Glob(const string &path, FileOpener *opener = nullptr) override;
 
 	bool ListFiles(const string &directory, const std::function<void(const string &, bool)> &callback,
