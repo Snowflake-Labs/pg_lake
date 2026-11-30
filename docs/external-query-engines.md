@@ -141,9 +141,14 @@ DuckDB does not have. The engine has to return these columns in the declared typ
   `uuid_extract_version_pg`, and the macros `lake_regexp_matches`, `generate_series_int`,
   `generate_series_int_step` and `jsonb`. It also uses DuckDB's `json` and `icu` extensions,
   and `spatial` for geospatial queries.
-- `SET TimeZone = '<zone>'` for IANA zone names and `Etc/GMT` offsets, so that the engine
-  computes with the session's `TimeZone`. pg_lake sends it on every connection that runs a
-  query. The first time a backend uses a zone on an engine, it follows the `SET` with
+- The session's `TimeZone`, as an IANA zone name or an `Etc/GMT` offset, so that the engine
+  computes with it. pg_lake adds `-c TimeZone=<zone>` to the `options` of every connection
+  that runs a query, after the `options` of the server's `conninfo`, and sends
+  `SET TimeZone = '<zone>'` if the engine does not report that zone when the connection
+  starts, as PostgreSQL does. An engine, or a connection pooler in front of it, has to accept
+  `options` or ignore it. If the `conninfo` names a `service` but no `options`, pg_lake only
+  sends the `SET`, so as not to replace the options of the service file. The first time a
+  backend uses a zone on an engine, it follows the `SET` with
   `SELECT current_setting('TimeZone')`, which has to answer with the zone, to check that the
   engine took it, and falls back to `UTC` with a warning if it did not. An engine has to
   accept a `SET TimeZone` of a zone that it does not support without an error, as

@@ -1822,6 +1822,61 @@ def test_engine_timezone_for_remote_users_with_other_defaults(
 
 
 @pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_gets_timezone_when_connecting(
+    superuser_conn, pg_conn, pg_engine, app_user, full_pushdown
+):
+    # the source of a zone from the options of a connection is "client", and
+    # "session" after a SET; the options of the server's conninfo still apply
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone_source AS
+            SELECT setting AS zone, source, current_setting('work_mem') AS work_mem
+            FROM pg_settings WHERE name = 'TimeZone';
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone_source TO {PG_ENGINE_READER};
+
+        CREATE SERVER ext_engine_pg_options FOREIGN DATA WRAPPER pg_lake_remote
+            OPTIONS (conninfo 'host=127.0.0.1 port={server_params.PG_PORT} dbname={server_params.PG_DATABASE} options=''-c work_mem=12MB''');
+        CREATE USER MAPPING FOR {app_user} SERVER ext_engine_pg_options
+            OPTIONS (user '{PG_ENGINE_READER}', password {password});
+
+        CREATE FOREIGN TABLE ext_engine.zone_source (zone text, source text, work_mem text)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        CREATE FOREIGN TABLE ext_engine.zone_source_options (zone text, source text, work_mem text)
+            SERVER ext_engine_pg_options OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        GRANT SELECT ON ext_engine.zone_source, ext_engine.zone_source_options TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        set_full_pushdown(full_pushdown, pg_conn)
+        run_command("SET TimeZone TO 'America/New_York'", pg_conn)
+
+        result = run_query("SELECT zone, source FROM ext_engine.zone_source", pg_conn)
+        assert result == [["America/New_York", "client"]]
+
+        result = run_query(
+            "SELECT zone, source, work_mem FROM ext_engine.zone_source_options",
+            pg_conn,
+        )
+        assert result == [["America/New_York", "client", "12MB"]]
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command(
+            f"""
+            DROP SERVER ext_engine_pg_options CASCADE;
+            DROP FOREIGN TABLE ext_engine.zone_source;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
 def test_cancellation_reaches_the_engine(
     superuser_conn, pg_conn, pg_engine, full_pushdown
 ):

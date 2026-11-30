@@ -294,6 +294,26 @@ SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
 
 
 /*
+ * GetQueryEngineTimeZoneName returns the TimeZone that SetQueryEngineTimeZone
+ * would set on the external query engine of the given foreign server, for a
+ * new connection to ask for, or NULL if the engine cannot represent the
+ * session's TimeZone and SetQueryEngineTimeZone has not fallen back to UTC
+ * yet.
+ */
+const char *
+GetQueryEngineTimeZoneName(Oid serverId)
+{
+	PGDuckTimeZoneEntry *remembered =
+		FindRememberedPGDuckTimeZone(serverId, pg_get_timezone_name(session_timezone));
+
+	if (remembered != NULL)
+		return remembered->engineZoneName;
+
+	return GetPGDuckTimeZoneName();
+}
+
+
+/*
  * TrackPGDuckConnection adds a new connection to the hash, so that it is
  * closed when the (sub)transaction that opened it ends.
  */
@@ -329,10 +349,9 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
  *
  * pgduck_server's default TimeZone is read once per backend so connections in
  * a matching session TimeZone (such as UTC against Etc/UTC) skip the SET.
- * An external query engine, of the given server, always gets the SET: it is
- * reached as the remote user of a user mapping, whose default zone can differ
- * from another's, and its connections already cost a connect and an
- * authentication.
+ * An external query engine, of the given server, does not skip the SET for
+ * a matching default: it is reached as the remote user of a user mapping,
+ * whose default zone can differ from another's.
  * Because pgduck_server ignores failed SET commands, non-matching zones read
  * the setting back the first time this backend uses them on an engine and
  * send only the SET on later connections. Both caches assume an engine's
