@@ -63,8 +63,8 @@ without a precision in a query, such as a query parameter or a cast to `numeric`
 `numeric(38,9)` by default, so it is rounded to 9 decimal places. The elements of a `numeric[]`
 without a precision are too.
 
-Only where it meets a `numeric` whose scale PostgreSQL knows, such as a `numeric(38,20)`
-column, directly in a comparison (including `IS DISTINCT FROM`, `IN` and `= ANY`) or as
+Only where it meets a `numeric` whose scale PostgreSQL knows, such as a `numeric(38,20)` or
+`numeric(38,20)[]` column, directly in a comparison (including `IS DISTINCT FROM`, `IN` and `= ANY`) or as
 another choice of `COALESCE`, `CASE`, `GREATEST`, `LEAST` or `NULLIF`, does it take that
 larger scale, so that neither is rounded. Anywhere else, DuckDB brings the decimals to one
 type of at most 38 digits by keeping the digits before the point, which can round a value

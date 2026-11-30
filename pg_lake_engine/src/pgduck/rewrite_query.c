@@ -152,7 +152,6 @@ static Node *RewriteUnboundedNumericCast(Node *node);
 static Const *RewriteIntegralNumericConst(Const *constExpr);
 static void RaiseUnboundedNumericScaleToSiblings(Node *node);
 static void RaiseUnboundedNumericScale(List *expressions);
-static void RaiseUnboundedNumericArrayScale(Node *scalar, Node *array);
 static bool IsUnboundedNumericDefaultCast(Node *node);
 static bool IsNumericComparison(Oid operatorId);
 
@@ -1145,6 +1144,7 @@ static Node *
 RewriteUnboundedNumericCast(Node *node)
 {
 	int32		typmod = NumericTypmodForDuckDB(NUMERICOID, -1);
+	Oid			resultType = NUMERICOID;
 
 	if (IsA(node, RelabelType))
 	{
@@ -1216,13 +1216,25 @@ RewriteUnboundedNumericCast(Node *node)
 
 		coerceExpr->coerceformat = COERCE_IMPLICIT_CAST;
 	}
+	else if (IsA(node, ArrayCoerceExpr))
+	{
+		ArrayCoerceExpr *arrayCoerceExpr = (ArrayCoerceExpr *) node;
+
+		if (arrayCoerceExpr->coerceformat == COERCE_EXPLICIT_CALL ||
+			arrayCoerceExpr->resulttype != NUMERICARRAYOID ||
+			arrayCoerceExpr->resulttypmod != -1)
+			return node;
+
+		resultType = NUMERICARRAYOID;
+		arrayCoerceExpr->coerceformat = COERCE_IMPLICIT_CAST;
+	}
 	else
 		return node;
 
 	RelabelType *castExpr = makeNode(RelabelType);
 
 	castExpr->arg = (Expr *) node;
-	castExpr->resulttype = NUMERICOID;
+	castExpr->resulttype = resultType;
 	castExpr->resulttypmod = typmod;
 	castExpr->resultcollid = InvalidOid;
 	castExpr->relabelformat = COERCE_EXPLICIT_CAST;
@@ -1307,7 +1319,7 @@ RaiseUnboundedNumericScaleToSiblings(Node *node)
 			RaiseUnboundedNumericScale(lcons(linitial(arrayOpExpr->args),
 											 list_copy(((ArrayExpr *) arrayArg)->elements)));
 		else
-			RaiseUnboundedNumericArrayScale(linitial(arrayOpExpr->args), arrayArg);
+			RaiseUnboundedNumericScale(list_make2(linitial(arrayOpExpr->args), arrayArg));
 	}
 	else if (IsA(node, CoalesceExpr))
 	{
@@ -1335,9 +1347,10 @@ RaiseUnboundedNumericScaleToSiblings(Node *node)
 
 
 /*
- * RaiseUnboundedNumericScale gives the unconstrained numerics among the given
- * expressions the largest scale of the others, if it is larger than the scale
- * of unbounded numeric columns.
+ * RaiseUnboundedNumericScale gives the unconstrained numerics and numeric[]
+ * among the given expressions the largest scale of the others, if it is
+ * larger than the scale of unbounded numeric columns. The scale of a
+ * numeric[] is that of its elements.
  */
 static void
 RaiseUnboundedNumericScale(List *expressions)
@@ -1350,7 +1363,8 @@ RaiseUnboundedNumericScale(List *expressions)
 		Node	   *expression = lfirst(expressionCell);
 		int32		typmod = exprTypmod(expression);
 
-		if (exprType(expression) != NUMERICOID || typmod < 0 ||
+		if ((exprType(expression) != NUMERICOID &&
+			 exprType(expression) != NUMERICARRAYOID) || typmod < 0 ||
 			IsUnboundedNumericDefaultCast(expression) ||
 			numeric_typmod_precision(typmod) > DUCKDB_MAX_NUMERIC_PRECISION)
 			continue;
@@ -1374,49 +1388,11 @@ RaiseUnboundedNumericScale(List *expressions)
 
 
 /*
- * RaiseUnboundedNumericArrayScale gives an unconstrained numeric[] that a
- * numeric of a larger scale is compared with, such as the array of
- * n = ANY($1) or of a folded n IN (...) list, that scale, as
- * RaiseUnboundedNumericScale does for single values.
- */
-static void
-RaiseUnboundedNumericArrayScale(Node *scalar, Node *array)
-{
-	int32		typmod = exprTypmod(scalar);
-	int32		defaultTypmod = NumericTypmodForDuckDB(NUMERICOID, -1);
-
-	if (exprType(scalar) != NUMERICOID || typmod < 0 ||
-		numeric_typmod_precision(typmod) > DUCKDB_MAX_NUMERIC_PRECISION)
-		return;
-
-	int			scale = numeric_typmod_scale(typmod);
-
-	if (scale <= UnboundedNumericDefaultScale || scale > DUCKDB_MAX_NUMERIC_PRECISION)
-		return;
-
-	int32		raisedTypmod = make_numeric_typmod(DUCKDB_MAX_NUMERIC_PRECISION, scale);
-
-	/*
-	 * A parameter is cast by RewriteParam, and a constant array reaches us
-	 * serialized by RewriteConst, as a cast of text
-	 */
-	if (!IsA(array, RelabelType))
-		return;
-
-	RelabelType *relabelExpr = (RelabelType *) array;
-
-	if (relabelExpr->resulttype == NUMERICARRAYOID &&
-		relabelExpr->relabelformat == COERCE_EXPLICIT_CAST &&
-		relabelExpr->resulttypmod == defaultTypmod &&
-		(IsA(relabelExpr->arg, Param) || IsA(relabelExpr->arg, Const)))
-		relabelExpr->resulttypmod = raisedTypmod;
-}
-
-
-/*
  * IsUnboundedNumericDefaultCast returns whether the node is the cast that
- * RewriteParam or RewriteUnboundedNumericCast gave an unconstrained numeric,
- * with the precision and scale of unbounded numeric columns.
+ * RewriteParam, RewriteUnboundedNumericCast or RewriteConst gave an
+ * unconstrained numeric or numeric[], with the precision and scale of
+ * unbounded numeric columns. The type modifier of numeric[] is that of its
+ * elements.
  */
 static bool
 IsUnboundedNumericDefaultCast(Node *node)
@@ -1427,15 +1403,20 @@ IsUnboundedNumericDefaultCast(Node *node)
 	RelabelType *relabelExpr = (RelabelType *) node;
 	Node	   *arg = (Node *) relabelExpr->arg;
 
-	if (relabelExpr->resulttype != NUMERICOID ||
+	if ((relabelExpr->resulttype != NUMERICOID &&
+		 relabelExpr->resulttype != NUMERICARRAYOID) ||
 		relabelExpr->relabelformat != COERCE_EXPLICIT_CAST ||
 		relabelExpr->resulttypmod != NumericTypmodForDuckDB(NUMERICOID, -1))
 		return false;
 
+	/* RewriteConst serializes an array constant as a cast of text */
 	return IsA(arg, Param) ||
+		(IsA(arg, Const) && relabelExpr->resulttype == NUMERICARRAYOID) ||
 		(IsA(arg, FuncExpr) && ((FuncExpr *) arg)->funcformat == COERCE_IMPLICIT_CAST) ||
 		(IsA(arg, CoerceViaIO) &&
-		 ((CoerceViaIO *) arg)->coerceformat == COERCE_IMPLICIT_CAST);
+		 ((CoerceViaIO *) arg)->coerceformat == COERCE_IMPLICIT_CAST) ||
+		(IsA(arg, ArrayCoerceExpr) &&
+		 ((ArrayCoerceExpr *) arg)->coerceformat == COERCE_IMPLICIT_CAST);
 }
 
 
