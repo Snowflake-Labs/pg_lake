@@ -421,8 +421,13 @@ def cleanup_test_servers():
     _pgduck_servers[:] = _pgduck_servers[:before]
 
 
-def is_server_listening(socket_path, timeout=5, interval=0.01):
-    """Check if the server is listening on the specified UNIX socket, looping for a maximum of 'timeout' seconds."""
+def is_server_listening(socket_path, timeout=60, interval=0.01):
+    """Check if the server is listening on the specified UNIX socket, looping for a maximum of 'timeout' seconds.
+
+    pgduck_server creates its socket only after DuckDB has started up, which on
+    a loaded CI runner has taken over 5 seconds.  Every caller expects the
+    server to come up, so a generous timeout costs nothing unless it does not.
+    """
     end_time = time.time() + timeout
     socket_path_str = str(socket_path)
 
