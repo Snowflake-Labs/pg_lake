@@ -225,7 +225,8 @@ public:
 	bool TryGetCacheFilePath(string cacheDir, string url, string &cache_path);
 	bool IsCacheableURL(string cacheDir, string url);
 	int64_t CacheFile(ClientContext &context, string url, bool force, bool waitForLock);
-	CacheRemoveStatus RemoveCacheFile(ClientContext &context, string url, bool waitForLock);
+	CacheRemoveStatus RemoveCacheFile(ClientContext &context, string url, bool waitForLock,
+									  int64_t *prunedDirectories = nullptr);
 	CacheRemoveStatus RemoveCacheFileInternal(FileSystem& file_system, string filePath, string finalCacheFilePath, bool waitForLock);
 	vector<CacheAction> ManageCache(ClientContext &context, int64_t maxCacheSize);
 	vector<CacheItem> ListCache(ClientContext &context);
