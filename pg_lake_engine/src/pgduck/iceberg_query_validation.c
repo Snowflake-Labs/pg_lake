@@ -1496,11 +1496,24 @@ IcebergWrapQueryWithRewrites(char *query, TupleDesc tupleDesc,
 
 		initStringInfo(&exprBuf);
 
-		bool		rewritten = AppendRewriteExpression(&exprBuf, quotedName,
-														attr->atttypid,
-														attr->atttypmod, 0,
-														rewriteKinds,
-														colStorage);
+		bool		rewritten = false;
+
+		/*
+		 * Geography arrives as the hex EWKB string, so decode it when the
+		 * column is stored as binary.
+		 */
+		if ((rewriteKinds & ICEBERG_REWRITE_STORAGE_CAST) &&
+			GeographyStoredAsBinary(colStorage, attr->atttypid))
+		{
+			appendStringInfo(&exprBuf, "from_hex(%s)", quotedName);
+			rewritten = true;
+		}
+		else
+			rewritten = AppendRewriteExpression(&exprBuf, quotedName,
+												attr->atttypid,
+												attr->atttypmod, 0,
+												rewriteKinds,
+												colStorage);
 
 		if (rewritten)
 		{
