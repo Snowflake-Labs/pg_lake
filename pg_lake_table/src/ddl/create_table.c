@@ -69,6 +69,7 @@
 #include "pg_lake/util/rel_utils.h"
 #include "pg_lake/util/url_encode.h"
 #include "pg_lake/parsetree/options.h"
+#include "pg_lake/permissions/roles.h"
 #include "pg_lake/partitioning/partition_spec_catalog.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/map.h"
@@ -718,6 +719,23 @@ ProcessCreateLakeTable(ProcessUtilityParams * params)
 	 */
 	if (createStmt->base.tableElts == NIL)
 	{
+		/*
+		 * Inferring the columns reads the file, which happens before
+		 * CreateForeignTable checks USAGE on the server and before the FDW
+		 * validator checks read access to the URL. Do both checks first.
+		 */
+		ForeignServer *server = GetForeignServerByName(createStmt->servername, false);
+		AclResult	aclresult = object_aclcheck(ForeignServerRelationId,
+												server->serverid,
+												GetUserId(),
+												ACL_USAGE);
+
+		if (aclresult != ACLCHECK_OK)
+			aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, server->servername);
+
+		CheckURLReadAccess(pathOption != NULL ?
+						   S3URLFromHadoopScheme(defGetString(pathOption)) : NULL);
+
 		AddLakeTableColumnDefinitions(createStmt);
 
 		/*
