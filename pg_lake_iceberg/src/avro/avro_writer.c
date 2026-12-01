@@ -162,10 +162,8 @@ GetSchemaFromJson(const char *schemaJson)
 
 
 /*
- * AvroFileWriterClose closes the Avro file writer, and returns whether it
- * managed to. It is also called via a MemoryContextCallback to make sure we
- * close the writer. Even though we use a custom allocator, it does not
- * propagate to some the libraries that libavro calls (e.g. libz).
+ * AvroFileWriterClose flushes and closes the Avro file writer, and returns
+ * whether it managed to.
  */
 static bool
 AvroFileWriterClose(AvroWriter * writer)
@@ -194,16 +192,26 @@ AvroFileWriterClose(AvroWriter * writer)
 
 
 /*
- * AvroFileWriterCloseCallback closes the writer from a memory context reset.
+ * AvroFileWriterCloseCallback releases the writer from a memory context reset.
  *
- * The result is ignored: a reset callback must not throw, and this only runs
- * ahead of AvroWriterClose() when the transaction is failing anyway, in which
- * case the file is discarded with it.
+ * This only runs ahead of AvroWriterClose() when the transaction is failing,
+ * and AtEOXact_Files() may already have closed the FILE we got from
+ * AllocateFile(). Flushing would then write into the freed FILE and corrupt
+ * the heap, so discard the writer without touching the file; the file is
+ * thrown away with the transaction anyway. Even though we use a custom
+ * allocator, it does not propagate to some of the libraries that libavro
+ * calls (e.g. libz), so the writer must still be released here.
  */
 static void
 AvroFileWriterCloseCallback(void *arg)
 {
-	(void) AvroFileWriterClose((AvroWriter *) arg);
+	AvroWriter *writer = (AvroWriter *) arg;
+
+	if (writer->initializedDataWriter)
+	{
+		writer->initializedDataWriter = false;
+		avro_file_writer_discard(writer->dataWriter);
+	}
 }
 
 
