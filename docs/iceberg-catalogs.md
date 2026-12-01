@@ -351,14 +351,21 @@ The catalog commits the changes before PostgreSQL does, so:
 - A transaction that modifies external tables cannot also write tables that commit through
   PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
   attaching an external table. Temporary tables and their DDL are allowed. All external tables
-  a transaction modifies must be in the same catalog, and commit together.
+  a transaction modifies must be in the same catalog, and commit together. Writes that go
+  around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
+  and are lost if PostgreSQL fails to commit after the catalog did.
+- An external table cannot be dropped in a transaction that modified it.
 - `PREPARE TRANSACTION` is not supported for such a transaction.
+- If the catalog answers the commit with a server error, or not at all, the changes may or may
+  not be in the catalog, and the transaction fails with `SQLSTATE 08007`. Check the table's
+  current snapshot before running it again.
 
 Other limits:
 
 - Only Iceberg format version 2 tables can be written. New files go into the catalog's default
-  partition spec. Writes fail if a partition field of any spec has a `void` transform or a
-  source that is not a top-level column. Neither `row_ids` nor schema and partitioning changes
+  partition spec. Writes fail if a partition field of the default spec, or of a spec the
+  current snapshot's manifests still use, has a `void` transform or a source that is not a
+  top-level column. Neither `row_ids` nor schema and partitioning changes
   from pg_lake are supported. If another engine changes the schema, queries and writes fail
   until the table is attached again.
 - Deletes and updates add position delete files rather than rewrite data files.

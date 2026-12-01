@@ -108,7 +108,9 @@ IcebergXactCallback(XactEvent event, void *arg)
 				 * The catalog decides on the changes to external tables, so
 				 * send them while a rejection can still abort the
 				 * transaction, and as late as we can, since nothing undoes
-				 * them once the catalog accepts.
+				 * them once the catalog accepts. A later pre-commit callback
+				 * of another extension can still abort the transaction, which
+				 * is safe since it writes nothing that PostgreSQL commits.
 				 */
 				CommitExternalRestCatalogTableChanges();
 

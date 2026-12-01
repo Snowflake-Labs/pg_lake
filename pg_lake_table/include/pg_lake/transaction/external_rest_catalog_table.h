@@ -32,6 +32,7 @@ extern PGDLLEXPORT struct Partition *GetExternalTableDataFilePartition(Oid relat
 																	   const char *path,
 																	   int32 *partitionSpecId);
 extern void ErrorIfPrepareWithExternalTableChanges(void);
+extern void ErrorIfDropWithExternalTableChanges(Oid relationId);
 extern void ExternalRestCatalogTableSubXactCallback(SubXactEvent event, SubTransactionId mySubid,
 													SubTransactionId parentSubid, void *arg);
 extern PGDLLEXPORT void RecordTableWriteInTx(Oid relationId);

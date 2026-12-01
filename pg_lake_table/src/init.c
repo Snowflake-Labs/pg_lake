@@ -612,6 +612,17 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 
 				foreach_ptr(List, name, dropStmt->objects)
 				{
+					if (dropStmt->removeType == OBJECT_TABLE ||
+						dropStmt->removeType == OBJECT_FOREIGN_TABLE)
+					{
+						Oid			relationId =
+							RangeVarGetRelid(makeRangeVarFromNameList(name), NoLock, true);
+
+						if (OidIsValid(relationId) &&
+							IsWritableExternalRestCatalogTable(relationId))
+							ErrorIfDropWithExternalTableChanges(relationId);
+					}
+
 					if (onlyTemporaryOrExternal &&
 						!IsTemporaryOrExternalTable(makeRangeVarFromNameList(name)))
 						onlyTemporaryOrExternal = false;

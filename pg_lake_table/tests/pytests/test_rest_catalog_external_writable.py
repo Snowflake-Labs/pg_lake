@@ -613,6 +613,28 @@ def test_drop_table_leaves_catalog_table(pg_conn, rest_catalog, shared_table):
     assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2"), (60, "pg-60")]
 
 
+def test_drop_after_write_rejected(pg_conn, shared_table):
+    table, pg_name = shared_table
+
+    conn = autocommit_conn()
+    run_command("BEGIN", conn)
+    run_command(f"INSERT INTO {pg_name} VALUES (61, 'pg-61')", conn)
+    error = run_command(f"DROP TABLE {pg_name}", conn, raise_error=False)
+    assert "in a transaction that modified it" in str(error)
+    run_command("ROLLBACK", conn)
+
+    # changes rolled back to a savepoint do not stop the drop
+    run_command("BEGIN", conn)
+    run_command("SAVEPOINT s", conn)
+    run_command(f"INSERT INTO {pg_name} VALUES (62, 'pg-62')", conn)
+    run_command("ROLLBACK TO SAVEPOINT s", conn)
+    run_command(f"DROP TABLE {pg_name}", conn)
+    run_command("ROLLBACK", conn)
+    conn.close()
+
+    assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2")]
+
+
 def test_schema_change_by_other_engine(pg_conn, shared_table):
     table, pg_name = shared_table
 
@@ -747,6 +769,69 @@ def test_partitioned_table_writes(
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
         rest_catalog.drop_table(f"{NAMESPACE}.partitioned")
+
+
+def test_unused_partition_spec_does_not_block_writes(
+    rest_catalog, set_polaris_gucs, installcheck
+):
+    """
+    A spec whose source column was dropped cannot be computed, but once no
+    manifest of the snapshot uses it, writes do not need it.
+    """
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "val", StringType(), required=False),
+        NestedField(3, "region", StringType(), required=False),
+    )
+    spec = PartitionSpec(PartitionField(3, 1000, IdentityTransform(), "region"))
+    table = rest_catalog.create_table(
+        f"{NAMESPACE}.unused_spec", schema=schema, partition_spec=spec
+    )
+    table.append(
+        pyarrow.Table.from_pylist(
+            [{"id": 1, "val": "old", "region": "eu"}], schema=table.schema().as_arrow()
+        )
+    )
+
+    # move off the region spec, replace every file, then drop the column
+    with table.update_spec() as update:
+        update.remove_field("region")
+    table.refresh()
+    table.overwrite(
+        pyarrow.Table.from_pylist(
+            [{"id": 2, "val": "new", "region": None}], schema=table.schema().as_arrow()
+        )
+    )
+    with table.update_schema() as update:
+        update.delete_column("region")
+
+    pg_name = f'"{NAMESPACE}".unused_spec'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+        run_command(f"INSERT INTO {pg_name} VALUES (3, 'pg')", conn)
+        run_command(f"DELETE FROM {pg_name} WHERE id = 2", conn)
+
+        res = run_query(f"SELECT id, val FROM {pg_name} ORDER BY id", conn)
+        assert res == [[3, "pg"]]
+
+        table.refresh()
+        rows = table.scan().to_arrow().to_pylist()
+        assert [(row["id"], row["val"]) for row in rows] == [(3, "pg")]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.unused_spec")
 
 
 def test_rewrite_other_engine_manifests(rest_catalog, set_polaris_gucs, installcheck):

@@ -161,6 +161,10 @@ static void ErrorIfXactWrotePostgresTables(Oid relationId);
 static TableMetadataOperation * CopyExternalTableOperation(TableMetadataOperation * operation,
 														   HTAB *deletedFromPaths);
 static HTAB *CreatePathHash(Size entrySize);
+static void ErrorIfPathTooLong(const char *path);
+static List *UsedPartitionSpecs(IcebergTableMetadata * metadata);
+static List *UsedPartitionTransformList(Oid relationId,
+										IcebergTableMetadata * metadata);
 static char *TableChangeJson(Oid relationId, IcebergTableMetadata * metadata,
 							 List *updates);
 
@@ -323,6 +327,8 @@ RecordExternalRestCatalogTableChanges(Oid relationId, List *metadataOperations)
 		if (mapping->type != DATA_FILE_ADD_DELETE_MAPPING)
 			continue;
 
+		ErrorIfPathTooLong(mapping->path);
+
 		PathHashEntry *entry = hash_search(deletedFromPaths, mapping->path, HASH_ENTER, NULL);
 
 		entry->deletedFrom = mapping->deletedFrom;
@@ -333,6 +339,9 @@ RecordExternalRestCatalogTableChanges(Oid relationId, List *metadataOperations)
 
 	foreach_ptr(TableMetadataOperation, operation, metadataOperations)
 	{
+		if (operation->path != NULL)
+			ErrorIfPathTooLong(operation->path);
+
 		TableMetadataOperation *copy =
 			CopyExternalTableOperation(operation, deletedFromPaths);
 
@@ -479,6 +488,19 @@ GetPendingExternalTableOperations(Oid relationId)
 
 
 /*
+ * ErrorIfPathTooLong errors for a path the path hash would cut short.
+ */
+static void
+ErrorIfPathTooLong(const char *path)
+{
+	if (strlen(path) >= MAXPGPATH)
+		ereport(ERROR,
+				(errcode(ERRCODE_NAME_TOO_LONG),
+				 errmsg("file path of external REST catalog table is too long: %s", path)));
+}
+
+
+/*
  * CreatePathHash creates a hash keyed by file path in the current memory
  * context.
  */
@@ -537,7 +559,7 @@ CommitExternalRestCatalogTableChanges(void)
 
 		List	   *updates =
 			BuildSnapshotOnExternalTableMetadata(relationId, metadata, pendingOperations,
-												 AllPartitionTransformList(relationId));
+												 UsedPartitionTransformList(relationId, metadata));
 
 		if (updates == NIL)
 			continue;
@@ -601,6 +623,24 @@ CommitExternalRestCatalogTableChanges(void)
 				 errdetail("Another writer changed the table after this transaction read it."),
 				 errhint("Retry the transaction.")));
 
+	/* the catalog may have applied it, so a blind retry could apply it twice */
+	if (httpResult.status == 0 || httpResult.status >= 500)
+	{
+		ReportHTTPError(httpResult, WARNING, REST_CATALOG_OP_PUBLISH_COMMIT,
+						XactCatalogName, NULL, NULL);
+
+		ereport(ERROR,
+				(errcode(ERRCODE_TRANSACTION_RESOLUTION_UNKNOWN),
+				 multipleTables ?
+				 errmsg("the commit to external REST catalog tables may or may not "
+						"have been applied") :
+				 errmsg("the commit to external REST catalog table \"%s\" may or may "
+						"not have been applied", tableName),
+				 errdetail("The REST catalog did not confirm or reject the commit."),
+				 errhint("Check the current snapshot of the table in the catalog "
+						 "before running the transaction again.")));
+	}
+
 	ReportHTTPError(httpResult, ERROR, REST_CATALOG_OP_PUBLISH_COMMIT,
 					XactCatalogName, NULL, NULL);
 }
@@ -636,6 +676,29 @@ ErrorIfPrepareWithExternalTableChanges(void)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot prepare a transaction that modified external REST "
 						"catalog tables")));
+}
+
+
+/*
+ * ErrorIfDropWithExternalTableChanges errors if the transaction drops an
+ * external table it changed, whose changes would silently go nowhere.
+ */
+void
+ErrorIfDropWithExternalTableChanges(Oid relationId)
+{
+	foreach_ptr(ExternalTableChange, change, ExternalTableChanges)
+	{
+		if (change->relationId != relationId)
+			continue;
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot drop external REST catalog table \"%s\" in a transaction "
+						"that modified it", get_rel_name(relationId)),
+				 errdetail("The changes are committed to the REST catalog at the end of "
+						   "the transaction, which needs the table."),
+				 errhint("Drop the table in a separate transaction.")));
+	}
 }
 
 
@@ -811,7 +874,12 @@ ErrorIfOtherCatalog(Oid relationId)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot modify external REST catalog tables of different catalogs "
-						"in one transaction")));
+						"in one transaction"),
+				 errdetail("The transaction modifies tables of catalog \"%s\" of server "
+						   "\"%s\", and table \"%s\" is in catalog \"%s\" of server \"%s\".",
+						   XactCatalogName, GetForeignServer(XactCatalogServerId)->servername,
+						   get_rel_name(relationId), catalogName,
+						   GetForeignServer(serverId)->servername)));
 }
 
 
@@ -831,19 +899,15 @@ ReadExternalTableMetadata(Oid relationId)
 /*
  * ErrorIfUnsupportedPartitioning errors for a table with a partition field we
  * cannot compute or summarize: one with a void or unknown transform, or whose
- * source is not a column of the current schema. New files take the default
- * spec, and deletion files and rewritten manifests the spec of their data
- * file, so every spec of the table counts.
+ * source is not a column of the current schema, in a spec a write can touch.
  */
 static void
 ErrorIfUnsupportedPartitioning(Oid relationId, IcebergTableMetadata * metadata)
 {
 	IcebergTableSchema *schema = GetCurrentIcebergTableSchema(metadata);
 
-	for (size_t specIndex = 0; specIndex < metadata->partition_specs_length; specIndex++)
+	foreach_ptr(IcebergPartitionSpec, spec, UsedPartitionSpecs(metadata))
 	{
-		IcebergPartitionSpec *spec = &metadata->partition_specs[specIndex];
-
 		for (size_t fieldIndex = 0; fieldIndex < spec->fields_length; fieldIndex++)
 		{
 			IcebergPartitionSpecField *specField = &spec->fields[fieldIndex];
@@ -867,6 +931,64 @@ ErrorIfUnsupportedPartitioning(Oid relationId, IcebergTableMetadata * metadata)
 								   psprintf("has transform \"%s\"", specField->transform))));
 		}
 	}
+}
+
+
+/*
+ * UsedPartitionSpecs returns the partition specs a write can touch: the
+ * default spec, which new files take, and the specs of the manifests of the
+ * snapshot that list live files, which deletion files and rewritten
+ * manifests take.
+ */
+static List *
+UsedPartitionSpecs(IcebergTableMetadata * metadata)
+{
+	List	   *usedSpecIds = list_make1_int(metadata->default_spec_id);
+	bool		missingOk = true;
+	IcebergSnapshot *snapshot = GetCurrentSnapshot(metadata, missingOk);
+
+	if (snapshot != NULL)
+	{
+		foreach_ptr(IcebergManifest, manifest, FetchManifestsFromSnapshot(snapshot, NULL))
+		{
+			/* a manifest of only deleted entries lists no file we touch */
+			if (manifest->added_files_count + manifest->existing_files_count == 0)
+				continue;
+
+			usedSpecIds = list_append_unique_int(usedSpecIds, manifest->partition_spec_id);
+		}
+	}
+
+	List	   *usedSpecs = NIL;
+
+	for (size_t specIndex = 0; specIndex < metadata->partition_specs_length; specIndex++)
+	{
+		IcebergPartitionSpec *spec = &metadata->partition_specs[specIndex];
+
+		if (list_member_int(usedSpecIds, spec->spec_id))
+			usedSpecs = lappend(usedSpecs, spec);
+	}
+
+	return usedSpecs;
+}
+
+
+/*
+ * UsedPartitionTransformList returns the partition transforms of the specs a
+ * write can touch. Other specs may be on dropped columns.
+ */
+static List *
+UsedPartitionTransformList(Oid relationId, IcebergTableMetadata * metadata)
+{
+	List	   *partitionFields = NIL;
+
+	foreach_ptr(IcebergPartitionSpec, spec, UsedPartitionSpecs(metadata))
+	{
+		for (size_t fieldIndex = 0; fieldIndex < spec->fields_length; fieldIndex++)
+			partitionFields = lappend(partitionFields, &spec->fields[fieldIndex]);
+	}
+
+	return GetPartitionTransformsFromSpecFields(relationId, partitionFields);
 }
 
 
@@ -958,6 +1080,8 @@ GetExternalTableFiles(Oid relationId)
 
 	foreach_ptr(DataFile, dataFile, dataFiles)
 	{
+		ErrorIfPathTooLong(dataFile->file_path);
+
 		ExternalTableFile *file =
 			hash_search(tableFiles->dataFiles, dataFile->file_path, HASH_ENTER, NULL);
 
