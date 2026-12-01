@@ -262,6 +262,15 @@ PGTypeRequiresConversionToIcebergString(Field * field, PGType pgType)
 		return true;
 	}
 
+	/*
+	 * Geography is stored either as the hex EWKB string its output function
+	 * produces, or as the EWKB bytes. Either way we only ever see it as text.
+	 */
+	if (IsGeographyTypeId(pgType.postgresTypeOid))
+	{
+		return true;
+	}
+
 	return strcmp(field->field.scalar.typeName, "string") == 0 && pgType.postgresTypeOid != TEXTOID;
 }
 
@@ -392,6 +401,27 @@ StorageFieldForColumn(DataFileSchema * storageSchema, const char *name)
 
 
 /*
+ * GeographyStoredAsBinary returns true when a column of the given type is a
+ * geography whose persisted storage field is binary, meaning the data files
+ * hold its EWKB bytes rather than the hex string. Tables created before
+ * geography was stored as binary keep the string representation.
+ */
+bool
+GeographyStoredAsBinary(Field * storageField, Oid typeOid)
+{
+	if (storageField == NULL ||
+		storageField->type != FIELD_TYPE_SCALAR ||
+		storageField->field.scalar.typeName == NULL)
+		return false;
+
+	if (!IsGeographyTypeId(getBaseType(typeOid)))
+		return false;
+
+	return strcmp(storageField->field.scalar.typeName, "binary") == 0;
+}
+
+
+/*
  * StorageStructFieldByName returns the child storage field of a struct storage
  * field whose name matches, or NULL. Navigation is by name so dropped
  * attributes (absent from the storage struct) are skipped in lockstep.
@@ -431,6 +461,14 @@ ScalarLeafStorageDiverges(Field * storageField, Oid surfaceOid, int32 surfaceTyp
 	if (storageField == NULL ||
 		storageField->type != FIELD_TYPE_SCALAR ||
 		storageField->field.scalar.typeName == NULL)
+		return false;
+
+	/*
+	 * A top-level geography column is stored as binary, and as string in
+	 * older tables or when nested. Both are intrinsic representations, read
+	 * and written via GeographyStoredAsBinary, not a cast.
+	 */
+	if (IsGeographyTypeId(getBaseType(surfaceOid)))
 		return false;
 
 	char	   *surfaceName =

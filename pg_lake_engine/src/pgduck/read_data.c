@@ -1706,6 +1706,26 @@ TupleDescToProjectionList(TupleDesc tupleDesc, CopyDataFormat sourceFormat,
 															   preferVarchar);
 
 		/*
+		 * Geography stored as EWKB bytes is turned back into the hex string
+		 * the geography input function expects. Older tables store the hex
+		 * string itself and are read as is.
+		 */
+		if (sourceFormat == DATA_FORMAT_ICEBERG &&
+			GeographyStoredAsBinary(StorageFieldForColumn(storageSchema, realName),
+									columnTypeId))
+		{
+			if (hasColumns)
+				appendStringInfoString(&projection, ", ");
+
+			appendStringInfo(&projection, "hex(%s) AS %s",
+							 duckdb_quote_identifier(sourceName),
+							 duckdb_quote_identifier(outputName));
+
+			hasColumns = true;
+			continue;
+		}
+
+		/*
 		 * Columns whose physical storage diverges from the surface type (e.g.
 		 * a nested uuid stored as iceberg string under compatibility_mode)
 		 * are cast back to the surface type by
