@@ -89,6 +89,62 @@ def test_create_permissions_infer_columns(
     superuser_conn.commit()
 
 
+def test_create_permissions_infer_columns_before_read(
+    pg_conn, s3, extension, superuser_conn, app_user
+):
+    prefix = f"s3://{TEST_BUCKET}/test_create_permissions_before_read"
+    url = f"{prefix}/data.parquet"
+
+    run_command(
+        f"""
+        CREATE ROLE user1;
+        GRANT ALL ON SCHEMA public TO user1;
+        COPY (SELECT s FROM generate_series(1,10) s) TO '{url}';
+        GRANT user1 TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    # Without privileges, an existing and a missing file give the same error
+    for path in [url, f"{prefix}/missing.parquet"]:
+        error = run_command(
+            f"""
+            SET ROLE user1;
+            CREATE FOREIGN TABLE test_perms () SERVER pg_lake OPTIONS (path '{path}');
+        """,
+            pg_conn,
+            raise_error=False,
+        )
+        assert "permission denied for foreign server pg_lake" in error
+        pg_conn.rollback()
+
+    run_command("GRANT lake_read TO user1", superuser_conn)
+    superuser_conn.commit()
+
+    # The URL is validated before the file is read
+    error = run_command(
+        f"""
+        SET ROLE user1;
+        CREATE FOREIGN TABLE test_perms () SERVER pg_lake
+        OPTIONS (path '{url}?s3_endpoint=127.0.0.1:1');
+    """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert 'query parameter "s3_endpoint" is not permitted' in error
+    pg_conn.rollback()
+
+    run_command(
+        """
+        DROP OWNED BY user1;
+        DROP ROLE user1;
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+
 def test_create_permissions_with_columns(
     pg_conn, s3, extension, superuser_conn, app_user
 ):
