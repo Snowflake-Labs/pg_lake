@@ -925,6 +925,143 @@ def test_min_free_cache_inodes_setting(pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_pg_lake_manage_cache_space_pressure(s3, pgduck_conn):
+    """Cache management must also evict when the cache file system is low on
+    space, not only when the cache exceeds its byte budget.
+
+    The byte budget only counts finalized cache files, while the file system
+    also holds files being staged, the cache directories, and blocks reserved
+    for root, so a byte budget close to the size of the file system lets the
+    file system fill up first, after which every write to the cache fails.
+
+    The space to keep available is normally derived from the cache file system,
+    but pg_lake_min_free_cache_space can name it, so that this test can ask for
+    a floor that the cache itself can reach.
+    """
+    # Start from an empty cache, so the files under test are all that is in it
+    run_query("CALL pg_lake_manage_cache(0)", pgduck_conn)
+
+    prefix = f"s3://{TEST_BUCKET}/test_manage_cache_space"
+    cache_prefix = Path(
+        f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_manage_cache_space"
+    )
+    url1 = f"{prefix}/data1.csv"
+    url2 = f"{prefix}/data2.csv"
+    cached_path1 = cache_prefix / f"{CACHE_FILE_PREFIX}data1.csv"
+    cached_path2 = cache_prefix / f"{CACHE_FILE_PREFIX}data2.csv"
+
+    # A byte budget the cache never comes close to
+    cache_size = 20 * 1024 * 1024 * 1024
+
+    # Two files of the same size. Cache-on-write adds them, and data1 is the
+    # older one, or sorts first when their access times are the same.
+    for url in [url1, url2]:
+        run_command(
+            f"COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,500000) as g(s)) TO '{url}';",
+            pgduck_conn,
+        )
+
+    assert cached_path1.exists()
+    assert cached_path2.exists()
+    file_size = cached_path1.stat().st_size
+    assert cached_path2.stat().st_size == file_size
+
+    # Without a free space floor, the files stay in the cache
+    run_command("SET pg_lake_min_free_cache_space TO 0;", pgduck_conn)
+    results = run_query(f"FROM pg_lake_manage_cache({cache_size})", pgduck_conn)
+    assert len(results) == 0
+
+    # A floor half a file above what is available, which evicting one file
+    # reaches. The slack is there because other processes share the file
+    # system, so the available space can move between here and the call.
+    stats = os.statvfs(server_params.PGDUCK_CACHE_DIR)
+    reachable_floor = stats.f_bavail * stats.f_frsize + file_size // 2
+
+    # Low on space, the oldest file is evicted even though it fits in the budget
+    run_command(f"SET pg_lake_min_free_cache_space TO {reachable_floor};", pgduck_conn)
+    results = run_query(f"FROM pg_lake_manage_cache({cache_size})", pgduck_conn)
+    assert len(results) == 1
+    assert results[0][0] == url1
+    assert results[0][2] == "removed"
+    assert not cached_path1.exists()
+    assert cached_path2.exists()
+
+    # A floor the cache cannot reach, which means something other than the
+    # cache is using up the space
+    stats = os.statvfs(server_params.PGDUCK_CACHE_DIR)
+    unreachable_floor = stats.f_blocks * stats.f_frsize + 1
+
+    run_command(
+        f"SET pg_lake_min_free_cache_space TO {unreachable_floor};", pgduck_conn
+    )
+
+    # We do not throw away a cache that cannot get us above the floor anyway,
+    # since we can still read from it
+    results = run_query(f"FROM pg_lake_manage_cache({cache_size})", pgduck_conn)
+    assert len(results) == 0
+    assert cached_path2.exists()
+
+    # but the cache does not grow either: a recently read file only takes the
+    # place of an older one. Access times have a resolution of a second, and a
+    # tie goes to data1 being older, so wait for the next second first.
+    time.sleep(1.1)
+    run_query(f"SELECT count(*) FROM '{url1}'", pgduck_conn)
+    results = run_query(
+        f"SELECT url, action FROM pg_lake_manage_cache({cache_size}) ORDER BY url",
+        pgduck_conn,
+    )
+    assert len(results) == 2
+    assert results[0][0] == url1
+    assert results[0][1] == "added"
+    assert results[1][0] == url2
+    assert results[1][1] == "removed"
+    assert cached_path1.exists()
+    assert not cached_path2.exists()
+
+    # Wipe the cache
+    run_query("CALL pg_lake_manage_cache(0)", pgduck_conn)
+
+    run_command("RESET pg_lake_min_free_cache_space;", pgduck_conn)
+
+    pgduck_conn.rollback()
+
+
+def test_min_free_cache_space_setting(pgduck_conn):
+    """The default derives the floor from the cache file system, so that cache
+    management keeps space available without anybody configuring it.
+
+    Anything other than AUTO or a non-negative number of bytes is rejected,
+    rather than quietly turning free space management off. pgduck_server
+    reports success for a SET it could not apply, so the rejection shows up as
+    an aborted transaction and a setting that kept the value it had.
+    """
+    results = run_query(
+        "SELECT current_setting('pg_lake_min_free_cache_space')", pgduck_conn
+    )
+    assert results[0][0] == "AUTO"
+
+    for rejected in ("-2", "'not a number'"):
+        run_command(f"SET pg_lake_min_free_cache_space TO {rejected};", pgduck_conn)
+        pgduck_conn.rollback()
+
+        results = run_query(
+            "SELECT current_setting('pg_lake_min_free_cache_space')", pgduck_conn
+        )
+        assert results[0][0] == "AUTO"
+
+    # A number of bytes is what an operator would put in the init file
+    run_command("SET pg_lake_min_free_cache_space TO 104857600;", pgduck_conn)
+
+    results = run_query(
+        "SELECT current_setting('pg_lake_min_free_cache_space')", pgduck_conn
+    )
+    assert results[0][0] == "104857600"
+
+    run_command("RESET pg_lake_min_free_cache_space;", pgduck_conn)
+
+    pgduck_conn.rollback()
+
+
 def test_pg_lake_manage_cache_invalid_url(s3, pgduck_conn):
     # Invalid URL should not get cached
     key = "test_pg_lake_manage_cache_invalid_url/data.csv"
