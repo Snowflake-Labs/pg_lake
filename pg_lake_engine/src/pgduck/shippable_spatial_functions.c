@@ -356,7 +356,7 @@ IsPointDistanceSpheroid(Node *node)
 {
 	FuncExpr   *funcExpr = castNode(FuncExpr, node);
 	Node	   *firstArg = linitial(funcExpr->args);
-	Node	   *secondArg = linitial(funcExpr->args);
+	Node	   *secondArg = lsecond(funcExpr->args);
 
 	/* we expect casts of geometry to geography */
 	if (!IsA(firstArg, FuncExpr) || !IsA(secondArg, FuncExpr))
