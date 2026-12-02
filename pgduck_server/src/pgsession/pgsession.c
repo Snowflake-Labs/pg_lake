@@ -106,6 +106,9 @@ static int	pgsession_send_cancellation_key(PGSession * pgSession, int cancellati
 static int	pgsession_send_server_version(PGSession * pgSession, const char *serverVersion);
 static int	pgsession_send_client_encoding(PGSession * pgSession, const char *clientEncoding);
 static int	pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float_digits);
+static int	pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+											const char *value);
+static int	pgsession_report_timezone(PGSession * pgSession);
 static int	pgsession_send_ready_for_query(PGSession * pgSession);
 static int	pgsession_init(PGSession * pgSession, PGClient * pgClient);
 static int	pgsession_destroy(PGSession * pgSession);
@@ -120,6 +123,7 @@ static int	process_bind_message(PGSession * pgSession, StringInfo inputMessage);
 static int	process_execute_message(PGSession * pgSession, StringInfo inputMessage);
 
 static bool is_transmit_query(const char *queryString);
+static bool is_set_or_reset_command(const char *queryString);
 static const char *parse_transmit_prefix(const char *queryString,
 										 ResponseFormat * responseFormat);
 
@@ -185,6 +189,11 @@ pgsession_handle_connection(void *input)
 	/* todo: should be configurable via CLI/configuration file */
 	check(pgsession_send_client_encoding(&pgSession, "UTF8"), pgSession, "failed to send server version");
 	check(pgsession_send_extra_float_digits(&pgSession, "1"), pgSession, "failed to send extra_float_digits");
+
+	if (pgSession.startupTimeZone != NULL)
+		duckdb_session_set_timezone(&pgSession.duckSession, pgSession.startupTimeZone);
+
+	check(pgsession_report_timezone(&pgSession), pgSession, "failed to send TimeZone");
 
 	bool		sendReadyForQuery = true;
 
@@ -415,8 +424,12 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 	{
 		/*
 		 * We have completed query in duckdb_session_run_command() for success
-		 * cases, nothing to do left, wait for the next query.
+		 * cases, nothing to do left but to report a TimeZone that the command
+		 * may have changed, then wait for the next query.
 		 */
+		if (is_set_or_reset_command(queryString) &&
+			!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -1174,6 +1187,55 @@ pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float
 }
 
 /*
+ * pgsession_send_parameter_status sends a ParameterStatus message with the
+ * given name and value to the client.
+ */
+static int
+pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+								const char *value)
+{
+	StringInfoData buf;
+
+	pq_beginmessage(&buf, 'S');
+	pq_sendstring(&buf, name);
+	pq_sendstring(&buf, value);
+
+	if (!IsOK(pq_endmessage(pgSession, &buf)))
+	{
+		return EOF;
+	}
+
+	return OK;
+}
+
+
+/*
+ * pgsession_report_timezone sends the TimeZone of the session's DuckDB
+ * connection in a ParameterStatus message when it starts and whenever it
+ * changed, as PostgreSQL reports its TimeZone.
+ */
+static int
+pgsession_report_timezone(PGSession * pgSession)
+{
+	char	   *timeZoneName = duckdb_session_get_timezone(&pgSession->duckSession);
+
+	if (timeZoneName == NULL)
+		return OK;
+
+	if (pgSession->reportedTimeZone != NULL &&
+		strcmp(pgSession->reportedTimeZone, timeZoneName) == 0)
+	{
+		pfree(timeZoneName);
+		return OK;
+	}
+
+	pg_free(pgSession->reportedTimeZone);
+	pgSession->reportedTimeZone = timeZoneName;
+
+	return pgsession_send_parameter_status(pgSession, "TimeZone", timeZoneName);
+}
+
+/*
  * pgsession_get_client_info is used to log the newly connected
  * client.
  *
@@ -1248,6 +1310,8 @@ static int
 pgsession_destroy(PGSession * pgSession)
 {
 	pg_free(pgSession->pqSendBuffer);
+	pg_free(pgSession->startupTimeZone);
+	pg_free(pgSession->reportedTimeZone);
 
 	/*
 	 * Clear the connection in the thread pool before disconnecting it, so
@@ -1285,6 +1349,30 @@ pgsession_prepared_statement_deallocate(PGSession * pgSession)
 
 		pgSession->pgSessionPreparedStmt.state = PREPARED_STATEMENT_INVALID;
 	}
+}
+
+
+/*
+ * is_set_or_reset_command returns whether the query string starts with a SET
+ * or RESET command.
+ */
+static bool
+is_set_or_reset_command(const char *queryString)
+{
+	while (isspace((unsigned char) *queryString))
+		queryString++;
+
+	for (int keywordIndex = 0; keywordIndex < 2; keywordIndex++)
+	{
+		const char *keyword = keywordIndex == 0 ? "SET" : "RESET";
+		size_t		keywordLength = strlen(keyword);
+
+		if (pg_strncasecmp(queryString, keyword, keywordLength) == 0 &&
+			isspace((unsigned char) queryString[keywordLength]))
+			return true;
+	}
+
+	return false;
 }
 
 

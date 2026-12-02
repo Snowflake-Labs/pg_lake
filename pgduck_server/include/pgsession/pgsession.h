@@ -168,6 +168,12 @@ typedef struct PGSession
 	DuckDBSession duckSession;
 	bool		isCancelSession;
 
+	/* TimeZone that the options of the startup packet set, or NULL */
+	char	   *startupTimeZone;
+
+	/* TimeZone last reported to the client in a ParameterStatus message */
+	char	   *reportedTimeZone;
+
 	/* currently only unnamed prepared statements are supported */
 	PgSessionPreparedStatement pgSessionPreparedStmt;
 

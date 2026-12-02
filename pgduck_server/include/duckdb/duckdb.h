@@ -91,6 +91,9 @@ extern DuckDBStatus duckdb_session_execute_prepared(DuckDBSession * duckSession,
 													char **errorMessage);
 extern void duckdb_session_destroy_prepare(DuckDBSession * duckSession);
 extern void duckdb_session_destroy(DuckDBSession * duckSession);
+extern void duckdb_session_set_timezone(DuckDBSession * duckSession,
+										const char *timeZoneName);
+extern char *duckdb_session_get_timezone(DuckDBSession * duckSession);
 
 
 #endif

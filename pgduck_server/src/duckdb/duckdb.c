@@ -999,6 +999,75 @@ duckdb_vector_to_pg_wire(duckdb_vector vector, duckdb_type duckType,
 
 
 /*
+ * duckdb_session_set_timezone sets the TimeZone of the session's DuckDB
+ * connection. As for a SET command, a zone that DuckDB does not know is
+ * ignored with a warning.
+ */
+void
+duckdb_session_set_timezone(DuckDBSession * duckSession, const char *timeZoneName)
+{
+	StringInfoData command;
+
+	initStringInfo(&command);
+	appendStringInfoString(&command, "SET TimeZone = '");
+
+	for (const char *zoneChar = timeZoneName; *zoneChar != '\0'; zoneChar++)
+	{
+		if (*zoneChar == '\'')
+			appendStringInfoChar(&command, '\'');
+
+		appendStringInfoChar(&command, *zoneChar);
+	}
+
+	appendStringInfoChar(&command, '\'');
+
+	duckdb_result duckResult;
+
+	if (duckdb_query(duckSession->connection, command.data, &duckResult) == DuckDBError)
+		PGDUCK_SERVER_WARN("ignoring failure in %s: %s", command.data,
+						   duckdb_result_error(&duckResult));
+
+	duckdb_destroy_result(&duckResult);
+	pfree(command.data);
+}
+
+
+/*
+ * duckdb_session_get_timezone returns the TimeZone of the session's DuckDB
+ * connection, or NULL if DuckDB cannot tell.
+ */
+char *
+duckdb_session_get_timezone(DuckDBSession * duckSession)
+{
+	duckdb_result duckResult;
+	char	   *timeZoneName = NULL;
+
+	if (duckdb_query(duckSession->connection,
+					 "SELECT current_setting('TimeZone')::VARCHAR",
+					 &duckResult) == DuckDBSuccess)
+	{
+		char		buffer[STACK_ALLOCATED_OUTPUT_BUFFER_SIZE];
+		TextOutputBuffer toTextBuffer = {
+			.buffer = buffer,
+			.needsFree = false
+		};
+
+		if (process_single_result_as_text(&duckResult, &toTextBuffer) == DuckDBSuccess &&
+			toTextBuffer.buffer != NULL)
+		{
+			timeZoneName = pstrdup(toTextBuffer.buffer);
+
+			if (toTextBuffer.needsFree)
+				pg_free(toTextBuffer.buffer);
+		}
+	}
+
+	duckdb_destroy_result(&duckResult);
+	return timeZoneName;
+}
+
+
+/*
  * Main entry point for running a query on duckdb on a given DuckDBSession.
  * On success, it returns the results back to the pg client session.
  * On failure, it sets the errorMessage, and returns the appropriate DuckDBStatus.
