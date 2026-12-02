@@ -907,6 +907,12 @@ def test_batch_delete_does_not_share_one_secret_across_scopes(
         "<Size>lots</Size><ETag>&quot;x&quot;</ETag></Contents>",
         # Contents is never closed
         "<Contents><Key>a.csv</Key>",
+        # NextContinuationToken is never closed
+        "<NextContinuationToken>abc",
+        # CommonPrefixes without a Prefix
+        "<CommonPrefixes></CommonPrefixes>",
+        # CommonPrefixes is never closed
+        "<CommonPrefixes><Prefix>a/</Prefix>",
     ],
 )
 def test_malformed_list_response(pgduck_conn, contents):

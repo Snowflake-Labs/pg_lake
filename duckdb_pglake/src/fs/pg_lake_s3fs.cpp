@@ -1174,6 +1174,53 @@ ParseOpenFileInfo(string &awsResponse, bool isGlob, vector<OpenFileInfo> &result
 
 
 /*
+ * ParseContinuationToken is AWSListObjectV2::ParseContinuationToken, but
+ * raises an IOException on a malformed response.
+ */
+static string
+ParseContinuationToken(string &awsResponse)
+{
+	if (awsResponse.find("<NextContinuationToken>") == string::npos)
+		return "";
+
+	return ParseXmlValue(awsResponse, "NextContinuationToken");
+}
+
+
+/*
+ * ParseCommonPrefixes is AWSListObjectV2::ParseCommonPrefix, but raises an
+ * IOException on a malformed response.
+ */
+static vector<string>
+ParseCommonPrefixes(string &awsResponse)
+{
+	string openTag = "<CommonPrefixes>";
+	string closeTag = "</CommonPrefixes>";
+	vector<string> prefixes;
+	idx_t currentPos = 0;
+
+	while (true) {
+		auto openTagPos = awsResponse.find(openTag, currentPos);
+		if (openTagPos == string::npos)
+			break;
+
+		auto closeTagPos = awsResponse.find(closeTag, openTagPos + openTag.length());
+		if (closeTagPos == string::npos)
+			throw IOException("Failed to parse S3 result: " + closeTag + " not found");
+
+		string xmlFragment =
+			awsResponse.substr(openTagPos + openTag.length(), closeTagPos - openTagPos - openTag.length());
+
+		currentPos = closeTagPos + closeTag.length();
+
+		prefixes.push_back(ParseXmlValue(xmlFragment, "Prefix"));
+	}
+
+	return prefixes;
+}
+
+
+/*
  * List returns a list of file descriptions that match the given glob
  * pattern, including size and last modified time.
  *
@@ -1241,11 +1288,11 @@ PgLakeS3FileSystem::List(const string &glob_pattern, bool is_glob, FileOpener *o
 		if (response_str.empty())
 			throw HTTPException("no list response (most likely the wrong region)");
 
-		main_continuation_token = AWSListObjectV2::ParseContinuationToken(response_str);
+		main_continuation_token = ParseContinuationToken(response_str);
 		ParseOpenFileInfo(response_str, is_glob, s3_file_descs);
 
 		// Repeat requests until the keys of all common prefixes are parsed.
-		auto common_prefixes = AWSListObjectV2::ParseCommonPrefix(response_str);
+		auto common_prefixes = ParseCommonPrefixes(response_str);
 		while (!common_prefixes.empty()) {
 			// ListObjectsV2 is called with encoding-type=url, so the prefixes come back
 			// percent-encoded while AWSListObjectV2::Request encodes the path again.
@@ -1264,9 +1311,9 @@ PgLakeS3FileSystem::List(const string &glob_pattern, bool is_glob, FileOpener *o
 				                                           common_prefix_continuation_token, false, optional_idx(),
 				                                           opener);
 				ParseOpenFileInfo(prefix_res, is_glob, s3_file_descs);
-				auto more_prefixes = AWSListObjectV2::ParseCommonPrefix(prefix_res);
+				auto more_prefixes = ParseCommonPrefixes(prefix_res);
 				common_prefixes.insert(common_prefixes.end(), more_prefixes.begin(), more_prefixes.end());
-				common_prefix_continuation_token = AWSListObjectV2::ParseContinuationToken(prefix_res);
+				common_prefix_continuation_token = ParseContinuationToken(prefix_res);
 			} while (!common_prefix_continuation_token.empty());
 		}
 	} while (!main_continuation_token.empty());
