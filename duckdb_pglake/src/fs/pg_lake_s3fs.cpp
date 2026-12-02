@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include <charconv>
 #include <regex>
 
 #include "crypto.hpp"
@@ -1054,6 +1055,10 @@ Match(vector<string>::const_iterator key, vector<string>::const_iterator key_end
 /*
  * ParseXmlValue is a simple parsing function for extracting a value from an
  * XML field.
+ *
+ * The response comes from a remote endpoint, so a malformed one raises an
+ * IOException that fails the query, not an InternalException, which would
+ * invalidate the database and take the server down.
  */
 static string
 ParseXmlValue(string &xmlFragment, string key)
@@ -1063,13 +1068,32 @@ ParseXmlValue(string &xmlFragment, string key)
 
 	auto openTagPos = xmlFragment.find(openTag);
 	if (openTagPos == string::npos)
-		throw InternalException("Failed to parse S3 result: " + openTag + " not found");
+		throw IOException("Failed to parse S3 result: " + openTag + " not found");
 
-	auto closeTagPos = xmlFragment.find(closeTag, openTag.length());
+	auto closeTagPos = xmlFragment.find(closeTag, openTagPos + openTag.length());
 	if (closeTagPos == string::npos)
-		throw InternalException("Failed to parse S3 result: " + closeTag + " not found");
+		throw IOException("Failed to parse S3 result: " + closeTag + " not found");
 
 	return xmlFragment.substr(openTagPos + openTag.length(), closeTagPos - openTagPos - openTag.length());
+}
+
+
+/*
+ * ParseXmlSize returns the Size field of a ListObjectsV2 entry, raising an
+ * IOException when it is not a non-negative integer.
+ */
+static int64_t
+ParseXmlSize(string &xmlFragment)
+{
+	string sizeStr = ParseXmlValue(xmlFragment, "Size");
+	int64_t size = 0;
+	auto parseResult = std::from_chars(sizeStr.data(), sizeStr.data() + sizeStr.size(), size);
+
+	if (sizeStr.empty() || parseResult.ec != std::errc() ||
+		parseResult.ptr != sizeStr.data() + sizeStr.size() || size < 0)
+		throw IOException("Failed to parse S3 result: invalid Size \"%s\"", sizeStr);
+
+	return size;
 }
 
 
@@ -1110,7 +1134,7 @@ ParseOpenFileInfo(string &awsResponse, bool isGlob, vector<OpenFileInfo> &result
 
 		auto closeTagPos = awsResponse.find(closeTag, openTagPos + openTag.length());
 		if (closeTagPos == string::npos)
-			throw InternalException("Failed to parse S3 result: " + closeTag + " not found");
+			throw IOException("Failed to parse S3 result: " + closeTag + " not found");
 
 		string xmlFragment =
 			awsResponse.substr(openTagPos + openTag.length(), closeTagPos - openTagPos - openTag.length());
@@ -1118,6 +1142,9 @@ ParseOpenFileInfo(string &awsResponse, bool isGlob, vector<OpenFileInfo> &result
 		currentPos = closeTagPos + closeTag.length();
 
 		string path = S3FileSystem::UrlDecode(ParseXmlValue(xmlFragment, "Key"));
+
+		if (path.empty())
+			throw IOException("Failed to parse S3 result: empty Key");
 
 		/* we exclude directories from the result */
 		if (path.back() == '/')
@@ -1129,7 +1156,7 @@ ParseOpenFileInfo(string &awsResponse, bool isGlob, vector<OpenFileInfo> &result
 		fileDesc.extended_info = make_shared_ptr<ExtendedOpenFileInfo>();
 		auto &options = fileDesc.extended_info->options;
 		auto timestampStr = ParseXmlValue(xmlFragment, "LastModified");
-		options.emplace("file_size", Value::BIGINT(std::stol(ParseXmlValue(xmlFragment, "Size"))));
+		options.emplace("file_size", Value::BIGINT(ParseXmlSize(xmlFragment)));
 		options.emplace("last_modified", Value::TIMESTAMP(Timestamp::FromCString(timestampStr.c_str(), timestampStr.length())));
 
 		/* for pg_lake list we also want etag */

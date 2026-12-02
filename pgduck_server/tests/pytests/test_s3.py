@@ -891,3 +891,95 @@ def test_batch_delete_does_not_share_one_secret_across_scopes(
             pgduck_conn,
         )
         pgduck_conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        # missing Key
+        "<Contents><LastModified>2025-01-01T00:00:00.000Z</LastModified>"
+        "<Size>1</Size><ETag>&quot;x&quot;</ETag></Contents>",
+        # empty Key
+        "<Contents><Key></Key><LastModified>2025-01-01T00:00:00.000Z</LastModified>"
+        "<Size>1</Size><ETag>&quot;x&quot;</ETag></Contents>",
+        # Size is not a number
+        "<Contents><Key>a.csv</Key><LastModified>2025-01-01T00:00:00.000Z</LastModified>"
+        "<Size>lots</Size><ETag>&quot;x&quot;</ETag></Contents>",
+        # Contents is never closed
+        "<Contents><Key>a.csv</Key>",
+    ],
+)
+def test_malformed_list_response(pgduck_conn, contents):
+    """A malformed ListObjectsV2 response fails the query and leaves the
+    server usable."""
+    bucket = "malformed-list"
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+        f"<Name>{bucket}</Name><Prefix></Prefix><KeyCount>1</KeyCount>"
+        f"<IsTruncated>false</IsTruncated>{contents}</ListBucketResult>"
+    ).encode()
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_HEAD(self):
+            self.send_response(200)
+            self.send_header("x-amz-bucket-region", "us-east-1")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self):
+            hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/xml")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        run_command(
+            f"""
+            CREATE OR REPLACE SECRET malformed_list_endpoint (
+                TYPE S3,
+                KEY_ID 'AKIAIOSFODNN7EXAMPLE',
+                SECRET 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+                REGION 'us-east-1',
+                SCOPE 's3://{bucket}',
+                ENDPOINT '127.0.0.1:{port}',
+                USE_SSL false,
+                URL_STYLE 'path'
+            );
+            """,
+            pgduck_conn,
+        )
+        pgduck_conn.commit()
+
+        error = run_query(
+            f"SELECT * FROM pg_lake_list_files('s3://{bucket}/*')",
+            pgduck_conn,
+            raise_error=False,
+        )
+        pgduck_conn.rollback()
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    assert hits, "the list request never reached the local endpoint"
+    assert "Failed to parse S3 result" in error, error
+
+    # the server is still up and the connection still works
+    assert run_query("SELECT 1 AS one", pgduck_conn)[0]["one"] == 1
+
+    run_command("DROP SECRET IF EXISTS malformed_list_endpoint", pgduck_conn)
+    pgduck_conn.commit()
