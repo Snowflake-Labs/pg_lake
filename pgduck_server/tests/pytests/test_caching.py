@@ -822,6 +822,73 @@ def test_pg_lake_manage_cache_inode_pressure(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_uncache_prunes_empty_directories(s3, pgduck_conn):
+    """Removing a file from the cache also removes the cache directories it
+    leaves empty, not only when cache management evicts it.
+
+    The cache mirrors the object store layout, so every prefix becomes a
+    directory, and each directory holds an inode and a block. A workload that
+    keeps uncaching files under new prefixes would otherwise fill the cache
+    file system with empty directories.
+    """
+    prefix = f"s3://{TEST_BUCKET}/test_uncache_prunes_empty_directories"
+    cache_prefix = Path(
+        f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_uncache_prunes_empty_directories"
+    )
+
+    url = f"{prefix}/a/b/data.csv"
+    cached_path = cache_prefix / "a" / "b" / f"{CACHE_FILE_PREFIX}data.csv"
+    sibling_url = f"{prefix}/sibling.csv"
+    sibling_path = cache_prefix / f"{CACHE_FILE_PREFIX}sibling.csv"
+
+    for u in [url, sibling_url]:
+        run_command(f"COPY (SELECT 1 AS a) TO '{u}';", pgduck_conn)
+        run_command(f"CALL pg_lake_cache_file('{u}');", pgduck_conn)
+
+    assert cached_path.exists()
+    assert sibling_path.exists()
+
+    results = run_query(f"SELECT * FROM pg_lake_uncache_file('{url}')", pgduck_conn)
+    assert results[0][0] is True
+    assert not cached_path.exists()
+
+    # the directories that only held the removed file are gone
+    assert not (cache_prefix / "a").exists()
+
+    # but not the one that still holds another cache file
+    assert sibling_path.exists()
+
+    results = run_query(
+        f"SELECT * FROM pg_lake_uncache_file('{sibling_url}')", pgduck_conn
+    )
+    assert results[0][0] is True
+    assert not cache_prefix.exists()
+
+    # pruning never goes past the cache directory itself
+    assert Path(server_params.PGDUCK_CACHE_DIR).is_dir()
+
+    pgduck_conn.rollback()
+
+
+def test_staging_sweep_prunes_empty_directories(pgduck_conn):
+    """Cache management removes staging files orphaned by a crash, and the
+    directories they leave empty."""
+    cache_prefix = Path(
+        f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_staging_sweep_prunes_empty_directories"
+    )
+    stage_path = cache_prefix / "a" / "b" / f"{CACHE_FILE_PREFIX}data.csv.pgl-stage"
+
+    stage_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_path.write_bytes(b"orphan")
+
+    run_command("SELECT count(*) FROM pg_lake_manage_cache(21474836480);", pgduck_conn)
+
+    assert not stage_path.exists()
+    assert not cache_prefix.exists()
+
+    pgduck_conn.rollback()
+
+
 def test_min_free_cache_inodes_setting(pgduck_conn):
     """The default derives the floor from the cache file system, so that cache
     management is inode-aware without anybody configuring it.
