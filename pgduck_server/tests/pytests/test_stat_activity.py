@@ -68,8 +68,10 @@ SECRET_ARGUMENTS = (
         ),
         (
             "/* leading */ -- comments\n"
-            "CREATE SECRET stat_activity_secret " + SECRET_ARGUMENTS,
-            "/* leading */ -- comments\nCREATE SECRET stat_activity_secret (<redacted>)",
+            "CREATE OR REPLACE TEMPORARY SECRET stat_activity_secret "
+            + SECRET_ARGUMENTS,
+            "/* leading */ -- comments\n"
+            "CREATE OR REPLACE TEMPORARY SECRET stat_activity_secret (<redacted>)",
             "DROP SECRET IF EXISTS stat_activity_secret",
         ),
         (
