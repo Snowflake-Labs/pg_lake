@@ -160,9 +160,10 @@ QueryTextForActivity(const string &query)
 	if (word != "secret")
 		return query;
 
+	/* the grammar requires an argument list, but fail closed without one */
 	auto argumentsPos = query.find('(', pos);
 	if (argumentsPos == string::npos)
-		return query;
+		argumentsPos = pos;
 
 	return query.substr(0, argumentsPos) + "(<redacted>)";
 }
