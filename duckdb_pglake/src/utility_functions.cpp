@@ -81,6 +81,40 @@ static unique_ptr<FunctionData> StatActivityBind(ClientContext &context,
 
 
 /*
+ * QueryTextForActivity returns the form of a statement that
+ * pg_lake_stat_activity may show to other sessions.
+ *
+ * CREATE SECRET and ALTER SECRET state credentials in their argument
+ * list, so for those only the text before the argument list is kept,
+ * as pgduck_server does when it logs a statement.
+ */
+static string
+QueryTextForActivity(const string &query)
+{
+	idx_t start = 0;
+
+	while (start < query.size() && StringUtil::CharacterIsSpace(query[start]))
+		start++;
+
+	string statement = StringUtil::Lower(query.substr(start, 6));
+
+	if (!StringUtil::StartsWith(statement, "create") &&
+		!StringUtil::StartsWith(statement, "alter"))
+		return query;
+
+	auto argumentsPos = query.find('(', start);
+	if (argumentsPos == string::npos)
+		return query;
+
+	string head = query.substr(0, argumentsPos);
+	if (StringUtil::Lower(head).find("secret") == string::npos)
+		return query;
+
+	return head + "(<redacted>)";
+}
+
+
+/*
  * StatActivityExecute implements the execution for pg_lake_stat_activity.
  *
  * We are iterating connections from a thread that is not the one running
@@ -131,7 +165,7 @@ static void StatActivityExec(ClientContext &context, TableFunctionInput &data_p,
 			if (queryListener && queryListener->GetActiveQuery(activeQuery, activeStart))
 			{
 				output.SetValue(0, rowsInChunk, Value::BIGINT(queryListener->connectionId));
-				output.SetValue(1, rowsInChunk, Value(activeQuery));
+				output.SetValue(1, rowsInChunk, Value(QueryTextForActivity(activeQuery)));
 				output.SetValue(2, rowsInChunk, Value::TIMESTAMP(activeStart));
 
 				rowsInChunk++;

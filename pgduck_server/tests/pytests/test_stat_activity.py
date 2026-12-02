@@ -52,6 +52,46 @@ def test_stat_activity(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_stat_activity_redacts_secret(s3, pgduck_conn):
+    # A CREATE SECRET running in another session must not show its
+    # arguments. pg_lake_sleep in an argument keeps the statement active
+    # long enough to see it.
+    secret_conn = psycopg2.connect(
+        host=server_params.PGDUCK_UNIX_DOMAIN_PATH,
+        port=server_params.PGDUCK_PORT,
+        async_=1,
+    )
+
+    wait_for_connection(secret_conn)
+
+    secret_cur = secret_conn.cursor()
+    secret_cur.execute(
+        "CREATE OR REPLACE SECRET stat_activity_secret (TYPE S3, "
+        "KEY_ID 'AKIASTATACTIVITY' || pg_lake_sleep(3)::varchar, "
+        "SECRET 'stat-activity-secret-key')"
+    )
+
+    query = None
+    deadline = time.time() + 10
+    while query is None and time.time() < deadline:
+        result = run_query(
+            "SELECT query FROM pg_lake_stat_activity() "
+            f"WHERE connection_id = {secret_conn.get_backend_pid()}",
+            pgduck_conn,
+        )
+        if len(result) == 1:
+            query = result[0][0]
+        else:
+            time.sleep(0.05)
+
+    wait_for_connection(secret_conn)
+    secret_conn.close()
+    run_command("DROP SECRET IF EXISTS stat_activity_secret", pgduck_conn)
+    pgduck_conn.commit()
+
+    assert query == "CREATE OR REPLACE SECRET stat_activity_secret (<redacted>)"
+
+
 def wait_for_connection(conn):
     while True:
         state = conn.poll()
