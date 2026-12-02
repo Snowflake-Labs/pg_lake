@@ -104,6 +104,9 @@ def test_stat_activity_redacts_secret(s3, pgduck_conn, statement, expected, clea
             f"WHERE connection_id = {secret_conn.get_backend_pid()}",
             pgduck_conn,
         )
+        # end the transaction, so it does not hold a catalog snapshot from
+        # before the other session's statement commits
+        pgduck_conn.rollback()
         if len(result) == 1:
             query = result[0][0]
         else:
