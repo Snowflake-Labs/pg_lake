@@ -756,6 +756,10 @@ IsGDALGeometryVar(Var *var, List *rtable)
 const char *
 GetNotShippableDescription(NotShippableReason reason, Oid classId, Oid objectId)
 {
+	/* the object of a text cast is its array or composite type */
+	if (reason == NOT_SHIPPABLE_TEXT_CAST)
+		return psprintf("between text and %s", format_type_be(objectId));
+
 	if (classId != InvalidOid && objectId != InvalidOid)
 		return GetObjectDescription(classId, objectId);
 
@@ -855,6 +859,29 @@ is_non_shippable_udt_context(Node *node)
 	 */
 
 	return (typeId >= FirstNormalObjectId && !IsGeometryTypeId(typeId));
+}
+
+
+/*
+ * GetIOCastNestedType returns the array or composite type of a cast through
+ * the text forms of the types, such as int[] to text or text to int[], or
+ * InvalidOid if neither type is one. DuckDB's text forms of lists and
+ * structs differ from PostgreSQL's, so it would produce and read other text.
+ */
+Oid
+GetIOCastNestedType(CoerceViaIO *coerceExpr)
+{
+	Oid			types[] = {coerceExpr->resulttype, exprType((Node *) coerceExpr->arg)};
+
+	for (int typeIndex = 0; typeIndex < lengthof(types); typeIndex++)
+	{
+		Oid			baseType = getBaseType(types[typeIndex]);
+
+		if (type_is_array(baseType) || type_is_rowtype(baseType))
+			return types[typeIndex];
+	}
+
+	return InvalidOid;
 }
 
 

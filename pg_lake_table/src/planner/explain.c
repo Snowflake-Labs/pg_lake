@@ -163,6 +163,9 @@ NotShippableObjectToString(const NotShippableObject * notShippableObject)
 		case NOT_SHIPPABLE_MIXED_QUERY_ENGINE_USERS:
 			appendStringInfo(message, "\tTable read as another user\n");
 			break;
+		case NOT_SHIPPABLE_TEXT_CAST:
+			appendStringInfo(message, "\tCast\n");
+			break;
 		case NOT_SHIPPABLE_TYPE:
 			appendStringInfo(message, "\tType\n");
 			break;

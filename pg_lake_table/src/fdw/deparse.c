@@ -1033,6 +1033,9 @@ foreign_expr_walker(Node *node,
 			{
 				CoerceViaIO *coerceExpr = (CoerceViaIO *) node;
 
+				if (OidIsValid(GetIOCastNestedType(coerceExpr)))
+					return false;
+
 				/*
 				 * Recurse to input subexpression.
 				 */
