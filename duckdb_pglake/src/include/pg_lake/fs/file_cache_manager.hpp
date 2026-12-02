@@ -284,6 +284,9 @@ private:
 	 */
 	bool wasLowOnInodes = false;
 
+	/* the same as wasLowOnInodes, for the free space on the cache file system */
+	bool wasLowOnSpace = false;
+
 	shared_ptr<FileCacheActivity> GetFileCacheActivity(const string& path);
 	unique_lock<mutex> TryAcquireCachePathLock(const string& path, bool waitForLock, bool &acquired);
 

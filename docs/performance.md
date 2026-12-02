@@ -194,6 +194,9 @@ read them from local disk instead.
   downloads files that queries have recently read, and evicts the least recently used files to
   stay under `pg_lake_engine.max_cache_size` (20 GB by default). Size the cache to your working
   set, and put it on fast local storage such as NVMe.
+- **Free space.** The cache manager also evicts files when the file system of the cache runs low
+  on space, keeping 10% of it (at most 10 GB) available, so that files being written and other
+  data on that file system do not fill it up before the cache reaches its size limit.
 
 You can look at and control the cache from SQL:
 
