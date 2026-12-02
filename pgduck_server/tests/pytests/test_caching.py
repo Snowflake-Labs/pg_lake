@@ -870,6 +870,25 @@ def test_uncache_prunes_empty_directories(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_staging_sweep_prunes_empty_directories(pgduck_conn):
+    """Cache management removes staging files orphaned by a crash, and the
+    directories they leave empty."""
+    cache_prefix = Path(
+        f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_staging_sweep_prunes_empty_directories"
+    )
+    stage_path = cache_prefix / "a" / "b" / f"{CACHE_FILE_PREFIX}data.csv.pgl-stage"
+
+    stage_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_path.write_bytes(b"orphan")
+
+    run_command("SELECT count(*) FROM pg_lake_manage_cache(21474836480);", pgduck_conn)
+
+    assert not stage_path.exists()
+    assert not cache_prefix.exists()
+
+    pgduck_conn.rollback()
+
+
 def test_min_free_cache_inodes_setting(pgduck_conn):
     """The default derives the floor from the cache file system, so that cache
     management is inode-aware without anybody configuring it.

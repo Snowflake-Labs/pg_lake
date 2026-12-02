@@ -349,7 +349,30 @@ FileCacheManager::CacheFileInternal(ClientContext &context, string url, bool for
 	 * and cleaning up here would only duplicate that.
 	 */
 	string stagingCacheFilePath = finalCacheFilePath + STAGING_SUFFIX;
-	int64_t size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	int64_t size;
+
+	try
+	{
+		size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	}
+	catch (std::exception &ex)
+	{
+		/*
+		 * Pruning after a concurrent removal from the same directory can remove
+		 * the directory before CopyFile creates the staging file in it, so
+		 * recreate it and try once more.
+		 */
+		LocalFileSystem localFileSystem;
+
+		if (localFileSystem.DirectoryExists(cacheFileDir) ||
+			!FileUtils::EnsureLocalDirectoryExists(context, cacheFileDir))
+			throw;
+
+		PGDUCK_SERVER_DEBUG("cache directory %s was removed concurrently, retrying",
+							cacheFileDir.c_str());
+
+		size = FileUtils::CopyFile(context, sourceUrl, stagingCacheFilePath);
+	}
 
 	/* completed copy successfully, do an atomic rename */
 	file_system.MoveFile(stagingCacheFilePath, finalCacheFilePath);
@@ -703,6 +726,16 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 					.fileSize = 0,
 					.action = SKIPPED_CONCURRENT_MODIFY
 				});
+			}
+			else
+			{
+				/*
+				 * Staging files orphaned by a crash leave directories behind
+				 * too. We have not measured inode usage yet, so the inodes we
+				 * get back here need no accounting.
+				 */
+				PruneEmptyCacheDirectory(cacheDir,
+										 FileUtils::ExtractDirName(cachedFilePath.path));
 			}
 
 			continue;
