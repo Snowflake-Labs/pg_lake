@@ -1108,6 +1108,13 @@ ExpressionHasNonShippableObject(Node *node, bool srfAllowed, IsShippableContext 
 	else if (IsA(node, CoerceViaIO))
 	{
 		CoerceViaIO *expr = (CoerceViaIO *) node;
+		Oid			nestedType = GetIOCastNestedType(expr);
+
+		if (OidIsValid(nestedType))
+		{
+			TryRecordNotShippableObject(context, nestedType, TypeRelationId, NOT_SHIPPABLE_TYPE);
+			return true;
+		}
 
 		/*
 		 * We already keep track of the shippability of types. As long as both
