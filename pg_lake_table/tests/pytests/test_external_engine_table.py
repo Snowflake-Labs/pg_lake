@@ -2146,7 +2146,7 @@ def test_engine_gets_timezone_when_connecting(
         set_full_pushdown(full_pushdown, conn)
         run_command("SET TimeZone TO 'America/New_York'", conn)
 
-        # the first connection sets the zone, and later ones ask for it
+        # the first connection sets the zone, and new ones ask for it
         for source in ["session", "client"]:
             result = run_query("SELECT zone, source FROM ext_engine.zone_source", conn)
             assert result == [["America/New_York", source]]
@@ -2156,6 +2156,8 @@ def test_engine_gets_timezone_when_connecting(
                 conn,
             )
             assert result == [["America/New_York", source, "12MB"]]
+
+            run_command("SELECT pg_lake_remote_disconnect_all()", conn)
 
         conn.rollback()
     finally:
@@ -2238,12 +2240,14 @@ def test_engine_without_the_session_zone(superuser_conn, pg_engine, app_user):
         run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
 
         # the engine rejects the zone, so the query falls back to UTC with a
-        # warning, and later connections ask for UTC
+        # warning, and new connections ask for UTC
         for source in ["session", "client"]:
             result = run_query(
                 "SELECT zone, source FROM ext_engine.zone_source_proxy", conn
             )
             assert result == [["UTC", source]]
+
+            run_command("SELECT pg_lake_remote_disconnect_all()", conn)
 
         warnings = [n for n in conn.notices if 'TimeZone "Asia/Tokyo", using UTC' in n]
         assert len(warnings) == 1
@@ -2258,6 +2262,271 @@ def test_engine_without_the_session_zone(superuser_conn, pg_engine, app_user):
             DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
         """,
             superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+@pytest.fixture
+def engine_backend(superuser_conn, pg_engine, app_user):
+    """A table of the PostgreSQL engine with the backend that serves a query."""
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.backend AS
+            SELECT pg_backend_pid() AS pid, current_setting('TimeZone') AS zone;
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.backend TO {PG_ENGINE_READER};
+        CREATE FOREIGN TABLE ext_engine.backend (pid int, zone text)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'backend');
+        GRANT SELECT ON ext_engine.backend TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    yield
+
+    rollback(superuser_conn)
+    run_command(
+        f"""
+        DROP FOREIGN TABLE ext_engine.backend;
+        DROP VIEW {PG_ENGINE_SCHEMA}.backend;
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+
+def engine_backend_of(conn):
+    return run_query("SELECT pid, zone FROM ext_engine.backend", conn)[0]
+
+
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_connections_are_reused(engine_backend, app_user, full_pushdown):
+    # a new backend, which keeps no connections yet
+    conn = open_pg_conn(app_user)
+
+    try:
+        set_full_pushdown(full_pushdown, conn)
+        run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
+        pid, zone = engine_backend_of(conn)
+        assert zone == "Asia/Tokyo"
+
+        # within and across transactions, and in another zone
+        assert engine_backend_of(conn) == [pid, "Asia/Tokyo"]
+        conn.commit()
+        assert engine_backend_of(conn) == [pid, "Asia/Tokyo"]
+        run_command("SET TimeZone TO 'America/New_York'", conn)
+        assert engine_backend_of(conn) == [pid, "America/New_York"]
+        run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
+        assert engine_backend_of(conn) == [pid, "Asia/Tokyo"]
+
+        connections = run_query("SELECT * FROM pg_lake_remote_get_connections()", conn)
+        assert connections == [["ext_engine_pg", app_user, True, False]]
+
+        # two scans that run at the same time use two connections
+        if not full_pushdown:
+            pids = list(
+                run_query(
+                    """SELECT a.pid, b.pid FROM ext_engine.backend a,
+                           (SELECT pid FROM ext_engine.backend OFFSET 0) b""",
+                    conn,
+                )[0]
+            )
+            assert pid in pids and pids[0] != pids[1]
+
+            connections = run_query(
+                "SELECT count(*) FROM pg_lake_remote_get_connections() WHERE NOT in_use",
+                conn,
+            )
+            assert connections == [[2]]
+
+        assert run_query("SELECT pg_lake_remote_disconnect('ext_engine_pg')", conn) == [
+            [True]
+        ]
+        assert run_query("SELECT * FROM pg_lake_remote_get_connections()", conn) == []
+        assert run_query("SELECT pg_lake_remote_disconnect_all()", conn) == [[False]]
+        assert engine_backend_of(conn)[0] != pid
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_engine_connections_after_changes(superuser_conn, engine_backend, app_user):
+    error = run_command(
+        "ALTER SERVER ext_engine_pg OPTIONS (ADD keep_connections 'maybe')",
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "requires a Boolean value" in error
+    superuser_conn.rollback()
+
+    conn = open_pg_conn(app_user)
+    password = quote_literal(PG_ENGINE_PASSWORD)
+
+    try:
+        pid = engine_backend_of(conn)[0]
+        conn.commit()
+
+        # a changed server or user mapping is reached with a new connection
+        run_command(
+            "ALTER SERVER ext_engine_pg OPTIONS (ADD keep_connections 'true')",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        new_pid = engine_backend_of(conn)[0]
+        assert new_pid != pid
+        conn.commit()
+
+        run_command(
+            f"""ALTER USER MAPPING FOR {app_user} SERVER ext_engine_pg
+                    OPTIONS (SET password {password})""",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        assert engine_backend_of(conn)[0] != new_pid
+        conn.commit()
+
+        # without keep_connections, every query connects
+        run_command(
+            "ALTER SERVER ext_engine_pg OPTIONS (SET keep_connections 'false')",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        assert engine_backend_of(conn)[0] != engine_backend_of(conn)[0]
+        conn.commit()
+        assert run_query("SELECT * FROM pg_lake_remote_get_connections()", conn) == []
+        conn.rollback()
+    finally:
+        conn.close()
+        rollback(superuser_conn)
+        run_command(
+            "ALTER SERVER ext_engine_pg OPTIONS (DROP keep_connections)", superuser_conn
+        )
+        superuser_conn.commit()
+
+
+def test_engine_connections_that_failed(superuser_conn, engine_backend, app_user):
+    conn = open_pg_conn(app_user)
+
+    try:
+        # the engine ends a connection that this backend keeps
+        pid = engine_backend_of(conn)[0]
+        conn.commit()
+        run_query(f"SELECT pg_terminate_backend({pid})", superuser_conn)
+        superuser_conn.commit()
+        wait_for(
+            lambda: current_count(
+                f"SELECT count(*) FROM pg_stat_activity WHERE pid = {pid}",
+                superuser_conn,
+            )
+            == 0,
+            "the engine to end the connection",
+        )
+
+        new_pid = engine_backend_of(conn)[0]
+        assert new_pid != pid
+        conn.commit()
+
+        # a cancelled query leaves its connection in an unknown state
+        run_command("SET statement_timeout TO '200ms'", conn)
+        error = run_command("SELECT * FROM ext_engine.pg_slow", conn, raise_error=False)
+        assert "statement timeout" in error
+        conn.rollback()
+
+        assert engine_backend_of(conn)[0] != new_pid
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_engine_connection_without_a_password_after_losing_superuser(
+    superuser_conn, engine_backend, app_user
+):
+    # only a superuser may reach a remote user that the engine does not ask
+    # for a password, and a kept connection must not let anyone else use it
+    run_command(
+        f"""
+        CREATE ROLE ext_engine_trusted LOGIN;
+        GRANT USAGE ON SCHEMA {PG_ENGINE_SCHEMA} TO ext_engine_trusted;
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.backend TO ext_engine_trusted;
+
+        CREATE ROLE ext_engine_superuser SUPERUSER LOGIN;
+        GRANT USAGE ON SCHEMA ext_engine TO ext_engine_superuser;
+        GRANT SELECT ON ext_engine.backend TO ext_engine_superuser;
+        CREATE USER MAPPING FOR ext_engine_superuser SERVER ext_engine_pg
+            OPTIONS (user 'ext_engine_trusted', password 'unused');
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    conn = open_pg_conn("ext_engine_superuser")
+
+    try:
+        engine_backend_of(conn)
+        conn.commit()
+        connections = run_query(
+            "SELECT user_name FROM pg_lake_remote_get_connections()", conn
+        )
+        assert connections == [["ext_engine_superuser"]]
+
+        run_command("ALTER ROLE ext_engine_superuser NOSUPERUSER", superuser_conn)
+        superuser_conn.commit()
+
+        error = run_command(
+            "SELECT pid FROM ext_engine.backend", conn, raise_error=False
+        )
+        assert "password is required" in error
+        conn.rollback()
+    finally:
+        conn.close()
+        rollback(superuser_conn)
+        run_command(
+            f"""
+            DROP USER MAPPING FOR ext_engine_superuser SERVER ext_engine_pg;
+            DROP OWNED BY ext_engine_superuser, ext_engine_trusted;
+            DROP ROLE ext_engine_superuser, ext_engine_trusted;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+def test_engine_connections_of_a_dropped_server(superuser_conn, pg_engine, app_user):
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        CREATE SERVER ext_engine_pg_dropped FOREIGN DATA WRAPPER pg_lake_remote
+            OPTIONS (conninfo 'host=127.0.0.1 port={server_params.PG_PORT} dbname={server_params.PG_DATABASE}');
+        CREATE USER MAPPING FOR {app_user} SERVER ext_engine_pg_dropped
+            OPTIONS (user '{PG_ENGINE_READER}', password {password});
+        CREATE FOREIGN TABLE ext_engine.whoami_dropped (name text)
+            SERVER ext_engine_pg_dropped OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'whoami');
+        GRANT SELECT ON ext_engine.whoami_dropped TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    conn = open_pg_conn(app_user)
+
+    try:
+        result = run_query("SELECT name FROM ext_engine.whoami_dropped", conn)
+        assert result == [[PG_ENGINE_READER]]
+        conn.commit()
+
+        run_command("DROP SERVER ext_engine_pg_dropped CASCADE", superuser_conn)
+        superuser_conn.commit()
+
+        # the connection is no longer valid, and closed when the transaction ends
+        connections = run_query("SELECT * FROM pg_lake_remote_get_connections()", conn)
+        assert connections == [[None, app_user, False, False]]
+        conn.commit()
+        assert run_query("SELECT * FROM pg_lake_remote_get_connections()", conn) == []
+    finally:
+        conn.close()
+        rollback(superuser_conn)
+        run_command(
+            "DROP SERVER IF EXISTS ext_engine_pg_dropped CASCADE", superuser_conn
         )
         superuser_conn.commit()
 

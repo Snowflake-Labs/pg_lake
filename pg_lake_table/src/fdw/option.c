@@ -75,6 +75,7 @@ static PgLakeOption * pg_lake_iceberg_options;
  */
 static const PgLakeOption pg_lake_remote_options[] = {
 	{"conninfo", ForeignServerRelationId},
+	{"keep_connections", ForeignServerRelationId},
 	{"user", UserMappingRelationId},
 	{"password_required", UserMappingRelationId},
 	{"sslcert", UserMappingRelationId},
@@ -1112,6 +1113,13 @@ pg_lake_remote_validator(PG_FUNCTION_ARGS)
 					 errhint("Perhaps you meant the option \"%s\".",
 							 closest_match) : 0 :
 					 errhint("There are no valid options in this context.")));
+		}
+
+		if (strcmp(def->defname, "keep_connections") == 0)
+		{
+			/* check that it is a boolean */
+			(void) defGetBoolean(def);
+			continue;
 		}
 
 		if (strcmp(def->defname, "password_required") == 0)
