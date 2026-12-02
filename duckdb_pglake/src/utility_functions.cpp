@@ -81,6 +81,59 @@ static unique_ptr<FunctionData> StatActivityBind(ClientContext &context,
 
 
 /*
+ * NextWord skips the whitespace and comments at pos, then returns the
+ * lowercased word found there and moves pos past it.  Returns an empty
+ * string when pos is not at a word.
+ */
+static string
+NextWord(const string &query, idx_t &pos)
+{
+	while (pos < query.size())
+	{
+		if (StringUtil::CharacterIsSpace(query[pos]))
+			pos++;
+		else if (query.compare(pos, 2, "--") == 0)
+		{
+			pos = query.find('\n', pos);
+			if (pos == string::npos)
+				pos = query.size();
+		}
+		else if (query.compare(pos, 2, "/*") == 0)
+		{
+			/* block comments nest, as in the Postgres scanner */
+			int depth = 0;
+
+			do
+			{
+				if (query.compare(pos, 2, "/*") == 0)
+				{
+					depth++;
+					pos += 2;
+				}
+				else if (query.compare(pos, 2, "*/") == 0)
+				{
+					depth--;
+					pos += 2;
+				}
+				else
+					pos++;
+			} while (depth > 0 && pos < query.size());
+		}
+		else
+			break;
+	}
+
+	idx_t wordStart = pos;
+
+	while (pos < query.size() &&
+		   (StringUtil::CharacterIsAlpha(query[pos]) || query[pos] == '_'))
+		pos++;
+
+	return StringUtil::Lower(query.substr(wordStart, pos - wordStart));
+}
+
+
+/*
  * QueryTextForActivity returns the form of a statement that
  * pg_lake_stat_activity may show to other sessions.
  *
@@ -91,26 +144,27 @@ static unique_ptr<FunctionData> StatActivityBind(ClientContext &context,
 static string
 QueryTextForActivity(const string &query)
 {
-	idx_t start = 0;
+	idx_t pos = 0;
+	string word = NextWord(query, pos);
 
-	while (start < query.size() && StringUtil::CharacterIsSpace(query[start]))
-		start++;
-
-	string statement = StringUtil::Lower(query.substr(start, 6));
-
-	if (!StringUtil::StartsWith(statement, "create") &&
-		!StringUtil::StartsWith(statement, "alter"))
+	if (word != "create" && word != "alter")
 		return query;
 
-	auto argumentsPos = query.find('(', start);
+	/* CREATE [OR REPLACE] [TEMPORARY | PERSISTENT] SECRET */
+	do
+	{
+		word = NextWord(query, pos);
+	} while (word == "or" || word == "replace" || word == "temporary" ||
+			 word == "persistent");
+
+	if (word != "secret")
+		return query;
+
+	auto argumentsPos = query.find('(', pos);
 	if (argumentsPos == string::npos)
 		return query;
 
-	string head = query.substr(0, argumentsPos);
-	if (StringUtil::Lower(head).find("secret") == string::npos)
-		return query;
-
-	return head + "(<redacted>)";
+	return query.substr(0, argumentsPos) + "(<redacted>)";
 }
 
 

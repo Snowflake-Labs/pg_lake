@@ -52,10 +52,37 @@ def test_stat_activity(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
-def test_stat_activity_redacts_secret(s3, pgduck_conn):
+SECRET_ARGUMENTS = (
+    "(TYPE S3, KEY_ID 'AKIASTATACTIVITY' || pg_lake_sleep(3)::varchar, "
+    "SECRET 'stat-activity-secret-key')"
+)
+
+
+@pytest.mark.parametrize(
+    "statement, expected, cleanup",
+    [
+        (
+            "CREATE OR REPLACE SECRET stat_activity_secret " + SECRET_ARGUMENTS,
+            "CREATE OR REPLACE SECRET stat_activity_secret (<redacted>)",
+            "DROP SECRET IF EXISTS stat_activity_secret",
+        ),
+        (
+            "/* leading */ -- comments\n"
+            "CREATE SECRET stat_activity_secret " + SECRET_ARGUMENTS,
+            "/* leading */ -- comments\nCREATE SECRET stat_activity_secret (<redacted>)",
+            "DROP SECRET IF EXISTS stat_activity_secret",
+        ),
+        (
+            "CREATE OR REPLACE TABLE my_secret AS SELECT pg_lake_sleep(3) AS slept",
+            "CREATE OR REPLACE TABLE my_secret AS SELECT pg_lake_sleep(3) AS slept",
+            "DROP TABLE IF EXISTS my_secret",
+        ),
+    ],
+)
+def test_stat_activity_redacts_secret(s3, pgduck_conn, statement, expected, cleanup):
     # A CREATE SECRET running in another session must not show its
-    # arguments. pg_lake_sleep in an argument keeps the statement active
-    # long enough to see it.
+    # arguments, while other statements show as is. pg_lake_sleep keeps
+    # the statement active long enough to see it.
     secret_conn = psycopg2.connect(
         host=server_params.PGDUCK_UNIX_DOMAIN_PATH,
         port=server_params.PGDUCK_PORT,
@@ -65,11 +92,7 @@ def test_stat_activity_redacts_secret(s3, pgduck_conn):
     wait_for_connection(secret_conn)
 
     secret_cur = secret_conn.cursor()
-    secret_cur.execute(
-        "CREATE OR REPLACE SECRET stat_activity_secret (TYPE S3, "
-        "KEY_ID 'AKIASTATACTIVITY' || pg_lake_sleep(3)::varchar, "
-        "SECRET 'stat-activity-secret-key')"
-    )
+    secret_cur.execute(statement)
 
     query = None
     deadline = time.time() + 10
@@ -86,10 +109,10 @@ def test_stat_activity_redacts_secret(s3, pgduck_conn):
 
     wait_for_connection(secret_conn)
     secret_conn.close()
-    run_command("DROP SECRET IF EXISTS stat_activity_secret", pgduck_conn)
+    run_command(cleanup, pgduck_conn)
     pgduck_conn.commit()
 
-    assert query == "CREATE OR REPLACE SECRET stat_activity_secret (<redacted>)"
+    assert query == expected
 
 
 def wait_for_connection(conn):
