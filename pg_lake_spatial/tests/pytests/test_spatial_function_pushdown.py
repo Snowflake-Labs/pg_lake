@@ -252,6 +252,42 @@ def test_spatial_function_pushdown(
     )
 
 
+def test_st_distance_spheroid_not_pushed_down_for_non_point(
+    create_test_spatial_function_pushdown_table, user_conn
+):
+    # st_distance_spheroid only accepts points, so both arguments need a
+    # point typemod for ST_Distance(geography, geography, bool) to be pushed down.
+    for query in [
+        "SELECT * FROM test_spatial_function_pushdown.tbl WHERE ST_Distance(col_point_typemod, col_poly, true) > 0",
+        "SELECT * FROM test_spatial_function_pushdown.tbl WHERE ST_Distance(col_poly, col_point_typemod, true) > 0",
+    ]:
+        assert_remote_query_not_contains_expression(
+            query, "st_distance_spheroid", user_conn
+        )
+        assert_query_results_on_tables(
+            query,
+            user_conn,
+            ["test_spatial_function_pushdown.tbl"],
+            ["test_spatial_function_pushdown.heap_tbl"],
+        )
+
+
+def test_st_distance_spheroid_not_pushed_down_without_typemod(
+    create_test_spatial_function_pushdown_table, user_conn
+):
+    # a column without a typemod is not known to be a point
+    query = "SELECT * FROM test_spatial_function_pushdown.tbl WHERE ST_Distance(col_point, col_point, true) >= 0"
+    assert_remote_query_not_contains_expression(
+        query, "st_distance_spheroid", user_conn
+    )
+    assert_query_results_on_tables(
+        query,
+        user_conn,
+        ["test_spatial_function_pushdown.tbl"],
+        ["test_spatial_function_pushdown.heap_tbl"],
+    )
+
+
 def test_st_srid_not_pushed_down_with_typemod(
     create_test_spatial_function_pushdown_table, user_conn
 ):
