@@ -61,6 +61,7 @@
 #include "commands/explain_format.h"
 #include "commands/explain_state.h"
 #endif
+#include "executor/executor.h"
 #include "executor/tuptable.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/paths.h"
@@ -75,6 +76,7 @@
 #include "nodes/print.h"
 #include "parser/parse_relation.h"
 #include "utils/fmgroids.h"
+#include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/ruleutils.h"
@@ -144,6 +146,9 @@ static void QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 									 struct ExplainState *es);
 static void RemoveUnusedParametersFromList(Query *query, ParamListInfo paramList);
 static bool FindAllParams(Node *node, List **allParams);
+static bool ContainsComputableIOCast(Node *node, void *context);
+static Node *ComputeIOCastsMutator(Node *node, PlanState *planState);
+static Node *ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState);
 static List *CreateInternalCustomScanTargetList(List *existingTargetlist);
 static List *CreateCustomScanOutputTargetList(List *customScanTargetList);
 static void TryRecordNotShippableObject(IsShippableContext * context, Oid objectId,
@@ -182,6 +187,12 @@ typedef struct QueryPushdownScanState
 	Query	   *query;
 	List	   *restrictionsList;
 	char	   *queryString;
+
+	/*
+	 * The query has text casts that we compute when the scan starts, so it is
+	 * only rewritten for DuckDB then.
+	 */
+	bool		computesIOCasts;
 
 	/* INSERT..SELECT into the following relation, or InvalidOid */
 	Oid			insertIntoRelid;
@@ -659,6 +670,19 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 	 * any other walkers.
 	 */
 	context->srfAllowed = false;
+
+	/*
+	 * We compute a text cast of a nested type that does not depend on the
+	 * rows when the scan starts, so only its result has to be shippable.
+	 */
+	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
+	{
+		bool		notShippable = ExpressionHasCollation(node, context);
+
+		notShippable |= ExpressionReturnsNonShippableType(node, context);
+
+		return notShippable && context->stopAtFirstNotShippable;
+	}
 
 	if (IsA(node, Query))
 	{
@@ -1478,9 +1502,12 @@ static CustomScan *
 GeneratePushdownScan(Query *originalQuery)
 {
 	/*
-	 * Rewrite any unsupported expression to one that DuckDB understands.
+	 * Rewrite any unsupported expression to one that DuckDB understands,
+	 * unless we first compute text casts when the scan starts.
 	 */
-	Query	   *rewrittenQuery = RewriteQueryTreeForPGDuck(originalQuery);
+	bool		computesIOCasts = ContainsComputableIOCast((Node *) originalQuery, NULL);
+	Query	   *rewrittenQuery = computesIOCasts ? copyObject(originalQuery) :
+		RewriteQueryTreeForPGDuck(originalQuery);
 	List	   *restrictionList = GetCurrentRelationRestrictions();
 
 	CustomScan *customScan = makeNode(CustomScan);
@@ -1493,7 +1520,8 @@ GeneratePushdownScan(Query *originalQuery)
 		GetInsertRelidFromInsertSelect(originalQuery) : InvalidOid;
 
 	customScan->custom_private =
-		list_make3(rewrittenQuery, restrictionList, list_make1_oid(insertIntoRelid));
+		list_make4(rewrittenQuery, restrictionList, list_make1_oid(insertIntoRelid),
+				   list_make1_int(computesIOCasts));
 
 	return customScan;
 }
@@ -1533,6 +1561,7 @@ QueryPushdownCreateScanState(CustomScan *scan)
 	List	   *insertIntoRelidList = lthird(scan->custom_private);
 
 	scanState->insertIntoRelid = linitial_oid(insertIntoRelidList);
+	scanState->computesIOCasts = linitial_int(lfourth(scan->custom_private));
 
 	return (Node *) scanState;
 }
@@ -1547,6 +1576,14 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 {
 	QueryPushdownScanState *scanState = (QueryPushdownScanState *) node;
 	List	   *relationRestrictionsList = scanState->restrictionsList;
+
+	if (scanState->computesIOCasts)
+	{
+		Node	   *computedQuery = ComputeIOCastsMutator(copyObject((Node *) scanState->query),
+														  &node->ss.ps);
+
+		scanState->query = RewriteQueryTreeForPGDuck((Query *) computedQuery);
+	}
 
 	/* copyParamList forces to fetch dynamic parameters */
 	ParamListInfo paramListInfo = copyParamList(estate->es_param_list_info);
@@ -1979,6 +2016,82 @@ QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 
 	ExplainPGDuckQuery(scanState->queryEngine, realQuery, scanState->numParams,
 					   scanState->parameterValues, es);
+}
+
+
+/*
+ * ContainsComputableIOCast returns whether a query has a text cast that we
+ * compute when the scan starts, see IsComputableIOCast.
+ */
+static bool
+ContainsComputableIOCast(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+		return query_tree_walker((Query *) node, ContainsComputableIOCast, context, 0);
+
+	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
+		return true;
+
+	return expression_tree_walker(node, ContainsComputableIOCast, context);
+}
+
+
+/*
+ * ComputeIOCastsMutator replaces the text casts of a query that
+ * IsComputableIOCast accepts with their values, which DuckDB then gets as
+ * constants in its own format.
+ */
+static Node *
+ComputeIOCastsMutator(Node *node, PlanState *planState)
+{
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, Query))
+		return (Node *) query_tree_mutator((Query *) node, ComputeIOCastsMutator,
+										   planState, 0);
+
+	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
+		return ComputeIOCast((CoerceViaIO *) node, planState);
+
+	return expression_tree_mutator(node, ComputeIOCastsMutator, planState);
+}
+
+
+/*
+ * ComputeIOCast computes a text cast with the parameters of the query, and
+ * returns its value as a Const. EXPLAIN without parameter values, as with
+ * GENERIC_PLAN, gets a NULL instead.
+ */
+static Node *
+ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState)
+{
+	EState	   *estate = planState->state;
+	List	   *params = NIL;
+
+	FindAllParams((Node *) coerceExpr, &params);
+
+	if (params != NIL && estate->es_param_list_info == NULL)
+		return (Node *) makeNullConst(coerceExpr->resulttype, -1,
+									  coerceExpr->resultcollid);
+
+	ExprState  *exprState = ExecPrepareExpr((Expr *) copyObject(coerceExpr), estate);
+	bool		isNull = false;
+	Datum		value = ExecEvalExprSwitchContext(exprState, planState->ps_ExprContext,
+												  &isNull);
+	int16		typeLength = 0;
+	bool		typeByValue = false;
+
+	get_typlenbyval(coerceExpr->resulttype, &typeLength, &typeByValue);
+
+	if (!isNull)
+		value = datumCopy(value, typeByValue, typeLength);
+
+	return (Node *) makeConst(coerceExpr->resulttype, -1, coerceExpr->resultcollid,
+							  typeLength, value, isNull, typeByValue);
 }
 
 

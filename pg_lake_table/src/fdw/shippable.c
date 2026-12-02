@@ -44,6 +44,7 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -116,6 +117,7 @@ static void LoadShippablePgduckOperators(const PGDuckShippableOperator * operato
 static bool IsShippableStructType(Oid objectId);
 static char *GetObjectDescription(Oid classId, Oid objectId);
 static bool ArraySubscriptMayBeNegative(SubscriptingRef *sbsref);
+static bool DependsOnRowsWalker(Node *node, void *context);
 static bool IsPostgresOnlyBuiltinFunction(Oid functionId);
 
 /*
@@ -882,6 +884,46 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
 	}
 
 	return InvalidOid;
+}
+
+
+/*
+ * IsComputableIOCast returns whether a cast that GetIOCastNestedType finds
+ * can be computed in PostgreSQL when a scan starts, and sent to DuckDB as a
+ * value: its argument has no columns and no values that change from row to
+ * row or within the query, and only the query's own parameters.
+ */
+bool
+IsComputableIOCast(CoerceViaIO *coerceExpr)
+{
+	Node	   *arg = (Node *) coerceExpr->arg;
+
+	return OidIsValid(GetIOCastNestedType(coerceExpr)) &&
+		!DependsOnRowsWalker(arg, NULL) &&
+		!contain_volatile_functions(arg) &&
+		!expression_returns_set(arg);
+}
+
+
+/*
+ * DependsOnRowsWalker returns whether an expression has a column of any query
+ * level, a CASE operand, an aggregate, a window function, a subquery, or a
+ * parameter other than one of the query.
+ */
+static bool
+DependsOnRowsWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Var) || IsA(node, PlaceHolderVar) || IsA(node, CaseTestExpr) ||
+		IsA(node, Aggref) || IsA(node, GroupingFunc) || IsA(node, WindowFunc) ||
+		IsA(node, SubLink) || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) ||
+		IsA(node, CurrentOfExpr) ||
+		(IsA(node, Param) && ((Param *) node)->paramkind != PARAM_EXTERN))
+		return true;
+
+	return expression_tree_walker(node, DependsOnRowsWalker, context);
 }
 
 

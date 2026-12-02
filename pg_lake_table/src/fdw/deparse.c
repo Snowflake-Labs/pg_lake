@@ -172,6 +172,7 @@ static void deparseExpr(Expr *node, deparse_expr_cxt *context);
 static void deparseVar(Var *node, deparse_expr_cxt *context);
 static void deparseConst(Const *node, deparse_expr_cxt *context, int showtype);
 static void deparseParam(Param *node, deparse_expr_cxt *context);
+static void deparseAsRemoteParam(Expr *node, deparse_expr_cxt *context);
 static void deparseSubscriptingRef(SubscriptingRef *node, deparse_expr_cxt *context);
 static void deparseFuncExpr(FuncExpr *node, deparse_expr_cxt *context);
 static void deparseOpExpr(OpExpr *node, deparse_expr_cxt *context);
@@ -1034,7 +1035,21 @@ foreign_expr_walker(Node *node,
 				CoerceViaIO *coerceExpr = (CoerceViaIO *) node;
 
 				if (OidIsValid(GetIOCastNestedType(coerceExpr)))
-					return false;
+				{
+					/* computed in PostgreSQL and sent as a parameter */
+					if (!IsComputableIOCast(coerceExpr))
+						return false;
+
+					/* collation rules same as Param */
+					collation = coerceExpr->resultcollid;
+					if (collation == InvalidOid ||
+						collation == DEFAULT_COLLATION_OID)
+						state = FDW_COLLATE_NONE;
+					else
+						state = FDW_COLLATE_UNSAFE;
+
+					break;
+				}
 
 				/*
 				 * Recurse to input subexpression.
@@ -2808,6 +2823,19 @@ deparseConst(Const *node, deparse_expr_cxt *context, int showtype)
 static void
 deparseParam(Param *node, deparse_expr_cxt *context)
 {
+	deparseAsRemoteParam((Expr *) node, context);
+}
+
+/*
+ * Deparse an expression that we compute locally and send as a parameter,
+ * such as a Param.
+ */
+static void
+deparseAsRemoteParam(Expr *node, deparse_expr_cxt *context)
+{
+	Oid			paramType = exprType((Node *) node);
+	int32		paramTypmod = exprTypmod((Node *) node);
+
 	if (context->params_list)
 	{
 		int			pindex = 0;
@@ -2827,11 +2855,11 @@ deparseParam(Param *node, deparse_expr_cxt *context)
 			*context->params_list = lappend(*context->params_list, node);
 		}
 
-		printRemoteParam(pindex, node->paramtype, node->paramtypmod, context);
+		printRemoteParam(pindex, paramType, paramTypmod, context);
 	}
 	else
 	{
-		printRemotePlaceholder(node->paramtype, node->paramtypmod, context);
+		printRemotePlaceholder(paramType, paramTypmod, context);
 	}
 }
 
@@ -3186,6 +3214,13 @@ deparseRelabelType(RelabelType *node, deparse_expr_cxt *context)
 static void
 deparseCoerceViaIO(CoerceViaIO *node, deparse_expr_cxt *context)
 {
+	/* foreign_expr_walker only lets through the ones we compute */
+	if (OidIsValid(GetIOCastNestedType(node)))
+	{
+		deparseAsRemoteParam((Expr *) node, context);
+		return;
+	}
+
 	deparseExpr(node->arg, context);
 
 	if (node->coerceformat != COERCE_IMPLICIT_CAST)
