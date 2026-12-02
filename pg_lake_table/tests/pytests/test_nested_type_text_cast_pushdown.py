@@ -11,6 +11,9 @@ QUERIES = [
     "SELECT id, m::text FROM {t}",
     "SELECT id FROM {t} WHERE 1 = ANY (tags_text::int[])",
     "SELECT id, (pair_text::text_cast.pair).b FROM {t}",
+    # these casts are stable, so PostgreSQL does not fold them for constants
+    "SELECT id, ARRAY[1, 2]::text FROM {t}",
+    "SELECT id FROM {t} WHERE id = ANY (('{{1,2}}'::text)::int[])",
 ]
 
 
@@ -81,6 +84,11 @@ def test_text_casts_of_nested_types(pg_conn, superuser_conn, s3, extension):
             "SELECT id, tags, pair, m FROM text_cast.lake WHERE tags = '{1,2}'", pg_conn
         )
         assert_query_not_pushdownable("SELECT tags::text FROM text_cast.lake", pg_conn)
+
+        explain = run_query(
+            "EXPLAIN (VERBOSE) SELECT tags::text FROM text_cast.lake", pg_conn
+        )
+        assert "between text and integer[]" in str(explain)
         pg_conn.rollback()
     finally:
         pg_conn.rollback()

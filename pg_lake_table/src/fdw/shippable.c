@@ -756,6 +756,10 @@ IsGDALGeometryVar(Var *var, List *rtable)
 const char *
 GetNotShippableDescription(NotShippableReason reason, Oid classId, Oid objectId)
 {
+	/* the object of a text cast is its array or composite type */
+	if (reason == NOT_SHIPPABLE_TEXT_CAST)
+		return psprintf("between text and %s", format_type_be(objectId));
+
 	if (classId != InvalidOid && objectId != InvalidOid)
 		return GetObjectDescription(classId, objectId);
 

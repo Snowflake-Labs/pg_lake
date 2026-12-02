@@ -1112,7 +1112,7 @@ ExpressionHasNonShippableObject(Node *node, bool srfAllowed, IsShippableContext 
 
 		if (OidIsValid(nestedType))
 		{
-			TryRecordNotShippableObject(context, nestedType, TypeRelationId, NOT_SHIPPABLE_TYPE);
+			TryRecordNotShippableObject(context, nestedType, TypeRelationId, NOT_SHIPPABLE_TEXT_CAST);
 			return true;
 		}
 
