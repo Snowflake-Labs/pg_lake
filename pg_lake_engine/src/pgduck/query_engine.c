@@ -286,9 +286,10 @@ GetQueryEngineName(QueryEngine queryEngine)
  * tables are read as, or of the current user if it is InvalidOid, like
  * ExecCheckPermissions does.
  *
- * An external engine gets the TimeZone when we connect, and a SET only if it
- * does not report that zone then, as engines that ignore the options of a
- * connection do.
+ * An external engine gets a TimeZone that it took before when we connect,
+ * and a SET if it does not report that zone then: the first time this backend
+ * uses the zone on the engine, and on engines that ignore the options of a
+ * connection.
  */
 PGDuckConnection *
 GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)

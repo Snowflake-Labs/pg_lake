@@ -295,10 +295,11 @@ SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
 
 /*
  * GetQueryEngineTimeZoneName returns the TimeZone that SetQueryEngineTimeZone
- * would set on the external query engine of the given foreign server, for a
- * new connection to ask for, or NULL if the engine cannot represent the
- * session's TimeZone and SetQueryEngineTimeZone has not fallen back to UTC
- * yet.
+ * set on the external query engine of the given foreign server for the
+ * session's TimeZone, for a new connection to ask for, or NULL if it has not
+ * set one yet. A PostgreSQL engine refuses a connection that asks for a zone
+ * that it does not know, so a connection only asks for a zone that the engine
+ * took.
  */
 const char *
 GetQueryEngineTimeZoneName(Oid serverId)
@@ -306,10 +307,7 @@ GetQueryEngineTimeZoneName(Oid serverId)
 	PGDuckTimeZoneEntry *remembered =
 		FindRememberedPGDuckTimeZone(serverId, pg_get_timezone_name(session_timezone));
 
-	if (remembered != NULL)
-		return remembered->engineZoneName;
-
-	return GetPGDuckTimeZoneName();
+	return remembered != NULL ? remembered->engineZoneName : NULL;
 }
 
 
@@ -352,10 +350,11 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
  * An external query engine, of the given server, does not skip the SET for
  * a matching default: it is reached as the remote user of a user mapping,
  * whose default zone can differ from another's.
- * Because pgduck_server ignores failed SET commands, non-matching zones read
- * the setting back the first time this backend uses them on an engine and
- * send only the SET on later connections. Both caches assume an engine's
- * TimeZone configuration does not change during the backend's lifetime.
+ * Because pgduck_server ignores failed SET commands, and PostgreSQL rejects
+ * an unknown zone as an invalid value, non-matching zones read the setting
+ * back the first time this backend uses them on an engine and send only the
+ * SET on later connections. Both caches assume an engine's TimeZone
+ * configuration does not change during the backend's lifetime.
  */
 static void
 SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
@@ -488,6 +487,19 @@ TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, const char *timeZoneNa
 								   quote_literal_cstr(timeZoneName),
 								   readBack ? "; SELECT current_setting('TimeZone')" : "");
 	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection, command);
+
+	/* PostgreSQL rejects a zone that it does not know as an invalid value */
+	if (PQresultStatus(result) == PGRES_FATAL_ERROR)
+	{
+		const char *sqlState = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+
+		if (sqlState != NULL &&
+			strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0)
+		{
+			PQclear(result);
+			return false;
+		}
+	}
 
 	CheckPGDuckResult(pgDuckConnection, result);
 

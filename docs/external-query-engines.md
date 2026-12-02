@@ -142,17 +142,18 @@ DuckDB does not have. The engine has to return these columns in the declared typ
   `generate_series_int_step` and `jsonb`. It also uses DuckDB's `json` and `icu` extensions,
   and `spatial` for geospatial queries.
 - The session's `TimeZone`, as an IANA zone name or an `Etc/GMT` offset, so that the engine
-  computes with it. pg_lake adds `-c TimeZone=<zone>` to the `options` of every connection
-  that runs a query, after the `options` of the server's `conninfo`, and sends
-  `SET TimeZone = '<zone>'` if the engine does not report that zone when the connection
-  starts, as PostgreSQL does. An engine, or a connection pooler in front of it, has to accept
-  `options` or ignore it. If the `conninfo` names a `service` but no `options`, pg_lake only
-  sends the `SET`, so as not to replace the options of the service file. The first time a
-  backend uses a zone on an engine, it follows the `SET` with
-  `SELECT current_setting('TimeZone')`, which has to answer with the zone, to check that the
-  engine took it, and falls back to `UTC` with a warning if it did not. An engine has to
-  accept a `SET TimeZone` of a zone that it does not support without an error, as
-  pgduck_server does; an error fails the query instead.
+  computes with it. The first time a backend uses a zone on an engine, pg_lake sends
+  `SET TimeZone = '<zone>'` followed by `SELECT current_setting('TimeZone')`, which has to
+  answer with the zone, to check that the engine took it, and falls back to `UTC` with a
+  warning if it did not. An engine that does not support a zone has to ignore the `SET`, as
+  pgduck_server does, or reject it as an invalid value (SQLSTATE `22023`), as PostgreSQL
+  does; another error fails the query. Later connections that run a query add the zone that
+  the engine took as `-c TimeZone=<zone>` to their `options`, after the `options` of the
+  server's `conninfo`, and send only the `SET` if the engine does not report that zone when
+  the connection starts, as PostgreSQL does. An engine, or a connection pooler in front of
+  it, has to accept `options` or ignore it. If the `conninfo` names a `service` but no
+  `options`, pg_lake only sends the `SET`, so as not to replace the options of the service
+  file.
 - `explain (format 'json') <query>`, which returns DuckDB's plan in the second column of one
   row, for `EXPLAIN`.
 - Only the engine's own tables and views for a table name. An engine must not read a name that

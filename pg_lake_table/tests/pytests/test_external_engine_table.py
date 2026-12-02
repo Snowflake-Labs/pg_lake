@@ -1850,25 +1850,122 @@ def test_engine_gets_timezone_when_connecting(
     )
     superuser_conn.commit()
 
+    # a new backend, which has not set a zone on these engines yet
+    conn = open_pg_conn(app_user)
+
     try:
-        set_full_pushdown(full_pushdown, pg_conn)
-        run_command("SET TimeZone TO 'America/New_York'", pg_conn)
+        set_full_pushdown(full_pushdown, conn)
+        run_command("SET TimeZone TO 'America/New_York'", conn)
 
-        result = run_query("SELECT zone, source FROM ext_engine.zone_source", pg_conn)
-        assert result == [["America/New_York", "client"]]
+        # the first connection sets the zone, and later ones ask for it
+        for source in ["session", "client"]:
+            result = run_query("SELECT zone, source FROM ext_engine.zone_source", conn)
+            assert result == [["America/New_York", source]]
 
-        result = run_query(
-            "SELECT zone, source, work_mem FROM ext_engine.zone_source_options",
-            pg_conn,
-        )
-        assert result == [["America/New_York", "client", "12MB"]]
-        pg_conn.rollback()
+            result = run_query(
+                "SELECT zone, source, work_mem FROM ext_engine.zone_source_options",
+                conn,
+            )
+            assert result == [["America/New_York", source, "12MB"]]
+
+        conn.rollback()
     finally:
+        conn.close()
         rollback(pg_conn, superuser_conn)
         run_command(
             f"""
             DROP SERVER ext_engine_pg_options CASCADE;
             DROP FOREIGN TABLE ext_engine.zone_source;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+def test_engine_without_the_session_zone(superuser_conn, pg_engine, app_user):
+    # a proxy in front of the engine renames the session's zone, as if the
+    # engine's tzdata lacked it
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+
+    def forward(source, target, rename):
+        try:
+            while data := source.recv(65536):
+                if rename:
+                    data = data.replace(b"Asia/Tokyo", b"Asia/Xxxxx")
+                target.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (source, target):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def serve():
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+
+            engine = socket.create_connection(("127.0.0.1", server_params.PG_PORT))
+            for source, target, rename in [
+                (client, engine, True),
+                (engine, client, False),
+            ]:
+                threading.Thread(
+                    target=forward, args=(source, target, rename), daemon=True
+                ).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone_source AS
+            SELECT setting AS zone, source FROM pg_settings WHERE name = 'TimeZone';
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone_source TO {PG_ENGINE_READER};
+
+        CREATE SERVER ext_engine_pg_proxy FOREIGN DATA WRAPPER pg_lake_remote
+            OPTIONS (conninfo 'host=127.0.0.1 port={port} dbname={server_params.PG_DATABASE} sslmode=disable');
+        CREATE USER MAPPING FOR {app_user} SERVER ext_engine_pg_proxy
+            OPTIONS (user '{PG_ENGINE_READER}', password {password});
+        CREATE FOREIGN TABLE ext_engine.zone_source_proxy (zone text, source text)
+            SERVER ext_engine_pg_proxy OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        GRANT SELECT ON ext_engine.zone_source_proxy TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    conn = open_pg_conn(app_user)
+
+    try:
+        run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
+
+        # the engine rejects the zone, so the query falls back to UTC with a
+        # warning, and later connections ask for UTC
+        for source in ["session", "client"]:
+            result = run_query(
+                "SELECT zone, source FROM ext_engine.zone_source_proxy", conn
+            )
+            assert result == [["UTC", source]]
+
+        warnings = [n for n in conn.notices if 'TimeZone "Asia/Tokyo", using UTC' in n]
+        assert len(warnings) == 1
+        conn.rollback()
+    finally:
+        conn.close()
+        listener.close()
+        rollback(superuser_conn)
+        run_command(
+            f"""
+            DROP SERVER ext_engine_pg_proxy CASCADE;
             DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
         """,
             superuser_conn,
