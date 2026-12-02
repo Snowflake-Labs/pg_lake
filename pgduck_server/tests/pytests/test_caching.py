@@ -1018,6 +1018,36 @@ def test_pg_lake_manage_cache_space_pressure(s3, pgduck_conn):
     assert cached_path1.exists()
     assert not cached_path2.exists()
 
+    # A file larger than the cache can grow to is skipped up front, rather
+    # than evicting the cache on its behalf and then not fitting anyway
+    url3 = f"{prefix}/data3.csv"
+    cached_path3 = cache_prefix / f"{CACHE_FILE_PREFIX}data3.csv"
+    run_command(
+        f"COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,2000000) as g(s)) TO '{url3}';",
+        pgduck_conn,
+    )
+    # cache-on-write may have added it; we want it to come in as a candidate
+    if cached_path3.exists():
+        cached_path3.unlink()
+
+    time.sleep(1.1)
+    run_query(f"SELECT count(*) FROM '{url3}'", pgduck_conn)
+
+    # Half a file of room above the floor, so the cache is not low on space
+    # but data3, at four files, is larger than the cache can grow to
+    stats = os.statvfs(server_params.PGDUCK_CACHE_DIR)
+    roomy_floor = stats.f_bavail * stats.f_frsize - file_size // 2
+    run_command(f"SET pg_lake_min_free_cache_space TO {roomy_floor};", pgduck_conn)
+
+    results = run_query(
+        f"SELECT url, action FROM pg_lake_manage_cache({cache_size})", pgduck_conn
+    )
+    assert [tuple(row) for row in results] == [
+        (url3, "skipped (larger than max cache size)")
+    ]
+    assert cached_path1.exists()
+    assert not cached_path3.exists()
+
     # Wipe the cache
     run_query("CALL pg_lake_manage_cache(0)", pgduck_conn)
 

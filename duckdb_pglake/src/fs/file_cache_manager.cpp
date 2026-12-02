@@ -779,11 +779,6 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 		totalCacheSize += cachedFile.fileSize;
 	}
 
-	InodeBudget inodes =
-		GetInodeBudget(context, file_system, cacheDir, cacheFiles);
-
-	bool inodePressure = inodes.Deficit() > 0;
-
 	/*
 	 * The size the cache can have without taking the file system below the
 	 * free space floor, which is below maxCacheSize when something besides the
@@ -794,6 +789,31 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 	bool spacePressure = space.floor > 0 && space.Deficit() > 0;
 	bool cacheCannotRelieveSpace = spacePressure &&
 		space.Deficit() > totalCacheSize;
+
+	/*
+	 * Like candidates above maxCacheSize, a candidate above spaceLimit can never
+	 * fit, and keeping it queued would evict the whole cache on its behalf.
+	 * This runs before the inode budget, which reserves inodes for candidates.
+	 */
+	for (CacheItem& cacheFile : cacheFiles)
+	{
+		if (!cacheFile.needsDownload || cacheFile.fileSize <= spaceLimit)
+			continue;
+
+		cacheFile.needsDownload = false;
+		queueSize -= cacheFile.fileSize;
+
+		actions.push_back({
+			.url = cacheFile.url,
+			.fileSize = cacheFile.fileSize,
+			.action = SKIPPED_TOO_LARGE
+		});
+	}
+
+	InodeBudget inodes =
+		GetInodeBudget(context, file_system, cacheDir, cacheFiles);
+
+	bool inodePressure = inodes.Deficit() > 0;
 
 	/*
 	 * The cache normally shares a file system with other things, so the inodes
