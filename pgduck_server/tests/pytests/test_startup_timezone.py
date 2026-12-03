@@ -75,7 +75,8 @@ def test_set_reports_timezone(pgduck_server, default_timezone):
             cur.execute("SET TimeZone = 'America/New_York'")
             assert conn.get_parameter_status("TimeZone") == "America/New_York"
 
-            cur.execute("SET TimeZone = 'Asia/Xxxxx'")
+            with pytest.raises(psycopg2.Error, match="Unknown TimeZone"):
+                cur.execute("SET TimeZone = 'Asia/Xxxxx'")
             assert conn.get_parameter_status("TimeZone") == "America/New_York"
 
             cur.execute(

@@ -894,9 +894,8 @@ def test_min_free_cache_inodes_setting(pgduck_conn):
     management is inode-aware without anybody configuring it.
 
     Anything other than AUTO or a non-negative number of inodes is rejected,
-    rather than quietly turning inode management off. pgduck_server reports
-    success for a SET it could not apply, so the rejection shows up as an
-    aborted transaction and a setting that kept the value it had.
+    rather than quietly turning inode management off, and the setting keeps
+    the value it had.
     """
     results = run_query(
         "SELECT current_setting('pg_lake_min_free_cache_inodes')", pgduck_conn
@@ -904,7 +903,14 @@ def test_min_free_cache_inodes_setting(pgduck_conn):
     assert results[0][0] == "AUTO"
 
     for rejected in ("-2", "'not a number'"):
-        run_command(f"SET pg_lake_min_free_cache_inodes TO {rejected};", pgduck_conn)
+        error = run_command(
+            f"SET pg_lake_min_free_cache_inodes TO {rejected};",
+            pgduck_conn,
+            raise_error=False,
+        )
+        assert "pg_lake_min_free_cache_inodes must be a non-negative number" in str(
+            error
+        ), rejected
         pgduck_conn.rollback()
 
         results = run_query(

@@ -42,6 +42,12 @@
 
 static void InitializePGDuckClient(void);
 static void SetupPgDuckConnectionHash(void);
+static PGDuckConnection * GetPGDuckConnectionAskingForTimeZone(const char *timeZoneName,
+															   bool *askedForTimeZone);
+static PGDuckConnection * TryGetPGDuckConnectionAskingForTimeZone(const char *timeZoneName,
+																  bool *askedForTimeZone,
+																  char **errorMessage);
+static PGconn *ConnectToPGDuckServer(const char *timeZoneName, bool *askedForTimeZone);
 static PGDuckConnection * TrackPGDuckConnection(PGconn *connection,
 												const char *serverName,
 												bool releaseExternalFD);
@@ -173,36 +179,52 @@ SetupPgDuckConnectionHash(void)
 PGDuckConnection *
 GetPGDuckConnection(void)
 {
-	char	   *errorMessage = NULL;
-	PGDuckConnection *pgDuckConnection = TryGetPGDuckConnection(&errorMessage);
+	bool		askedForTimeZone = false;
 
-	if (pgDuckConnection == NULL)
-	{
-#ifdef USE_ASSERT_CHECKING
-		ereport(ERROR, (errmsg("could not start query engine: %s", errorMessage)));
-#else
-		/* hide internals from users */
-		ereport(ERROR, (errmsg("could not start query engine")));
-#endif
-	}
-
-	return pgDuckConnection;
+	return GetPGDuckConnectionAskingForTimeZone(NULL, &askedForTimeZone);
 }
 
 
 /*
  * GetPGDuckConnectionWithSessionTimeZone is like GetPGDuckConnection, but
- * also sets the connection to the session's TimeZone. It is meant for
- * connections that evaluate user expressions; file and metadata work does
- * not depend on the zone and can use GetPGDuckConnection.
+ * the connection evaluates time-zone-dependent expressions in the session's
+ * TimeZone. It is meant for connections that evaluate user expressions; file
+ * and metadata work does not depend on the zone and can use
+ * GetPGDuckConnection.
  *
  * Connections are opened for each command, so reading the setting here also
- * covers SET LOCAL and cached plans.
+ * covers SET LOCAL and cached plans. A connection asks pgduck_server for the
+ * zone when it starts, and pgduck_server reports the zone it took, which is
+ * its default if it does not know the one asked for. SetPGDuckTimeZone then
+ * sets the zone, or UTC with a WARNING, and this backend remembers which.
  */
 PGDuckConnection *
 GetPGDuckConnectionWithSessionTimeZone(void)
 {
-	PGDuckConnection *pgDuckConnection = GetPGDuckConnection();
+	const char *sessionZoneName = pg_get_timezone_name(session_timezone);
+	PGDuckTimeZoneEntry *remembered = FindRememberedPGDuckTimeZone(InvalidOid,
+																   sessionZoneName);
+	const char *engineZoneName = remembered != NULL ?
+		remembered->engineZoneName : GetPGDuckTimeZoneName();
+	bool		askedForTimeZone = false;
+	PGDuckConnection *pgDuckConnection =
+		GetPGDuckConnectionAskingForTimeZone(engineZoneName, &askedForTimeZone);
+
+	if (remembered != NULL && (askedForTimeZone || engineZoneName == NULL))
+		return pgDuckConnection;
+
+	if (remembered == NULL && askedForTimeZone)
+	{
+		const char *reportedZoneName = PQparameterStatus(pgDuckConnection->conn,
+														 "TimeZone");
+
+		if (reportedZoneName != NULL &&
+			pg_strcasecmp(reportedZoneName, engineZoneName) == 0)
+		{
+			RememberPGDuckTimeZone(InvalidOid, sessionZoneName, engineZoneName);
+			return pgDuckConnection;
+		}
+	}
 
 	PG_TRY();
 	{
@@ -220,15 +242,59 @@ GetPGDuckConnectionWithSessionTimeZone(void)
 
 
 /*
+ * GetPGDuckConnectionAskingForTimeZone is like GetPGDuckConnection, but the
+ * connection asks for the given TimeZone when it starts, unless it is NULL.
+ * *askedForTimeZone tells whether it could ask for it.
+ */
+static PGDuckConnection *
+GetPGDuckConnectionAskingForTimeZone(const char *timeZoneName, bool *askedForTimeZone)
+{
+	char	   *errorMessage = NULL;
+	PGDuckConnection *pgDuckConnection =
+		TryGetPGDuckConnectionAskingForTimeZone(timeZoneName, askedForTimeZone,
+												&errorMessage);
+
+	if (pgDuckConnection == NULL)
+	{
+#ifdef USE_ASSERT_CHECKING
+		ereport(ERROR, (errmsg("could not start query engine: %s", errorMessage)));
+#else
+		/* hide internals from users */
+		ereport(ERROR, (errmsg("could not start query engine")));
+#endif
+	}
+
+	return pgDuckConnection;
+}
+
+
+/*
  * TryGetPGDuckConnection is like GetPGDuckConnection, but returns NULL and
  * sets *errorMessage to the libpq error when pgduck_server is not reachable.
  */
 PGDuckConnection *
 TryGetPGDuckConnection(char **errorMessage)
 {
+	bool		askedForTimeZone = false;
+
+	return TryGetPGDuckConnectionAskingForTimeZone(NULL, &askedForTimeZone,
+												   errorMessage);
+}
+
+
+/*
+ * TryGetPGDuckConnectionAskingForTimeZone is like TryGetPGDuckConnection, but
+ * the connection asks for the given TimeZone when it starts, unless it is
+ * NULL. *askedForTimeZone tells whether it could ask for it.
+ */
+static PGDuckConnection *
+TryGetPGDuckConnectionAskingForTimeZone(const char *timeZoneName,
+										bool *askedForTimeZone,
+										char **errorMessage)
+{
 	InitializePGDuckClient();
 
-	PGconn	   *connection = PQconnectdb(PgduckServerConninfo);
+	PGconn	   *connection = ConnectToPGDuckServer(timeZoneName, askedForTimeZone);
 
 	if (PQstatus(connection) != CONNECTION_OK)
 	{
@@ -240,6 +306,95 @@ TryGetPGDuckConnection(char **errorMessage)
 	}
 
 	return TrackPGDuckConnection(connection, NULL, false);
+}
+
+
+/*
+ * ConnectToPGDuckServer connects to pgduck_server with its conninfo, asking
+ * for the given TimeZone unless it is NULL. *askedForTimeZone tells whether
+ * the connection could ask for it (see AddTimeZoneToConnectionOptions).
+ */
+static PGconn *
+ConnectToPGDuckServer(const char *timeZoneName, bool *askedForTimeZone)
+{
+	*askedForTimeZone = false;
+
+	if (timeZoneName == NULL)
+		return PQconnectdb(PgduckServerConninfo);
+
+	/* an invalid conninfo fails to connect below, with libpq's error */
+	PQconninfoOption *connOptions = PQconninfoParse(PgduckServerConninfo, NULL);
+
+	if (connOptions == NULL)
+		return PQconnectdb(PgduckServerConninfo);
+
+	char	   *options = NULL;
+	bool		namesService = getenv("PGSERVICE") != NULL;
+
+	for (PQconninfoOption *connOption = connOptions; connOption->keyword != NULL; connOption++)
+	{
+		if (connOption->val == NULL)
+			continue;
+
+		if (strcmp(connOption->keyword, "options") == 0)
+			options = pstrdup(connOption->val);
+		else if (strcmp(connOption->keyword, "service") == 0)
+			namesService = true;
+	}
+
+	PQconninfoFree(connOptions);
+
+	char	   *timeZoneOptions = AddTimeZoneToConnectionOptions(options, namesService,
+																 timeZoneName);
+
+	if (timeZoneOptions == NULL)
+		return PQconnectdb(PgduckServerConninfo);
+
+	/* the conninfo is expanded first, so that these options replace its own */
+	const char *keywords[] = {"dbname", "options", NULL};
+	const char *values[] = {PgduckServerConninfo, timeZoneOptions, NULL};
+
+	*askedForTimeZone = true;
+
+	return PQconnectdbParams(keywords, values, true);
+}
+
+
+/*
+ * AddTimeZoneToConnectionOptions returns the libpq options for a connection
+ * whose conninfo has the given options, or none if NULL, followed by an
+ * option that asks the engine for the given TimeZone. Options in a conninfo
+ * replace those of a service file and of PGOPTIONS, so without them the
+ * TimeZone is added to PGOPTIONS, and NULL is returned if a service file
+ * could have options: the connection cannot ask for the zone then.
+ */
+char *
+AddTimeZoneToConnectionOptions(const char *options, bool namesService,
+							   const char *timeZoneName)
+{
+	if (options == NULL && namesService)
+		return NULL;
+
+	const char *baseOptions = options != NULL ? options : getenv("PGOPTIONS");
+	StringInfoData timeZoneOptions;
+
+	initStringInfo(&timeZoneOptions);
+
+	if (baseOptions != NULL && baseOptions[0] != '\0')
+		appendStringInfo(&timeZoneOptions, "%s ", baseOptions);
+
+	appendStringInfoString(&timeZoneOptions, "-c TimeZone=");
+
+	/* the engine splits options at white space, unless escaped */
+	for (const char *zoneChar = timeZoneName; *zoneChar != '\0'; zoneChar++)
+	{
+		if (*zoneChar == '\\' || isspace((unsigned char) *zoneChar))
+			appendStringInfoChar(&timeZoneOptions, '\\');
+
+		appendStringInfoChar(&timeZoneOptions, *zoneChar);
+	}
+
+	return timeZoneOptions.data;
 }
 
 
@@ -343,17 +498,18 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
 /*
  * SetPGDuckTimeZone makes the query engine evaluate time-zone-dependent
  * expressions in the session's TimeZone. Zones it cannot represent fall back
- * to UTC with a WARNING.
+ * to UTC with a WARNING. A connection to pgduck_server only gets here if it
+ * could not ask for the zone when it started, or pgduck_server did not take
+ * it, which happens once per zone in a backend.
  *
  * pgduck_server's default TimeZone is read once per backend so connections in
  * a matching session TimeZone (such as UTC against Etc/UTC) skip the SET.
  * An external query engine, of the given server, does not skip the SET for
  * a matching default: it is reached as the remote user of a user mapping,
  * whose default zone can differ from another's.
- * Because pgduck_server ignores failed SET commands, and PostgreSQL rejects
- * an unknown zone as an invalid value, non-matching zones read the setting
- * back the first time this backend uses them on an engine and send only the
- * SET on later connections. Both caches assume an engine's TimeZone
+ * An engine may ignore a SET that fails, so non-matching zones read the
+ * setting back the first time this backend uses them on an engine and send
+ * only the SET on later connections. Both caches assume an engine's TimeZone
  * configuration does not change during the backend's lifetime.
  */
 static void
@@ -488,13 +644,17 @@ TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, const char *timeZoneNa
 								   readBack ? "; SELECT current_setting('TimeZone')" : "");
 	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection, command);
 
-	/* PostgreSQL rejects a zone that it does not know as an invalid value */
+	/*
+	 * PostgreSQL rejects a zone that it does not know as an invalid value,
+	 * and pgduck_server reports DuckDB's error for one as not supported
+	 */
 	if (PQresultStatus(result) == PGRES_FATAL_ERROR)
 	{
 		const char *sqlState = PQresultErrorField(result, PG_DIAG_SQLSTATE);
 
 		if (sqlState != NULL &&
-			strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0)
+			(strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0 ||
+			 strcmp(sqlState, unpack_sql_state(ERRCODE_FEATURE_NOT_SUPPORTED)) == 0))
 		{
 			PQclear(result);
 			return false;

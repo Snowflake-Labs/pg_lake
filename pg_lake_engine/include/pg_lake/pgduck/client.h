@@ -52,6 +52,9 @@ extern PGDLLEXPORT PGDuckConnection * TryGetPGDuckConnectionWithConninfo(const c
 extern PGDLLEXPORT void SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection,
 											   Oid serverId);
 extern PGDLLEXPORT const char *GetQueryEngineTimeZoneName(Oid serverId);
+extern PGDLLEXPORT char *AddTimeZoneToConnectionOptions(const char *options,
+														bool namesService,
+														const char *timeZoneName);
 extern PGDLLEXPORT void ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection);
 extern PGDLLEXPORT PGconn *ConnectToExternalQueryEngine(const char *conninfo);
 extern PGDLLEXPORT void DisconnectFromExternalQueryEngine(PGconn *connection);
