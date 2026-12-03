@@ -139,13 +139,37 @@ NextWord(const string &query, idx_t &pos)
  *
  * CREATE SECRET and ALTER SECRET state credentials in their argument
  * list, so for those only the text before the argument list is kept,
- * as pgduck_server does when it logs a statement.
+ * as pgduck_server does when it logs a statement.  A SET value can be a
+ * credential (s3_secret_access_key), so SET keeps only the setting name,
+ * and ATTACH keeps only the verb since its path and options can hold a
+ * password.
  */
 static string
 QueryTextForActivity(const string &query)
 {
 	idx_t pos = 0;
 	string word = NextWord(query, pos);
+
+	if (word == "attach")
+		return query.substr(0, pos) + " <redacted>";
+
+	if (word == "set")
+	{
+		/* SET [GLOBAL | SESSION | LOCAL | VARIABLE] name {= | TO} value */
+		do
+		{
+			word = NextWord(query, pos);
+		} while (word == "global" || word == "session" || word == "local" ||
+				 word == "variable");
+
+		/* NextWord stops at digits and quotes, so finish the name here */
+		while (pos < query.size() &&
+			   (StringUtil::CharacterIsAlphaNumeric(query[pos]) ||
+				query[pos] == '_' || query[pos] == '.' || query[pos] == '"'))
+			pos++;
+
+		return query.substr(0, pos) + " = <redacted>";
+	}
 
 	if (word != "create" && word != "alter")
 		return query;

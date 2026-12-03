@@ -3,6 +3,7 @@ import pytest
 import time
 import psycopg2
 import select
+import socket
 from utils_pytest import *
 
 
@@ -79,29 +80,59 @@ SECRET_ARGUMENTS = (
             "CREATE OR REPLACE TABLE my_secret AS SELECT pg_lake_sleep(3) AS slept",
             "DROP TABLE IF EXISTS my_secret",
         ),
+        (
+            "SET VARIABLE stat_activity_secret = "
+            "'stat-activity-secret-key' || pg_lake_sleep(3)::varchar",
+            "SET VARIABLE stat_activity_secret = <redacted>",
+            None,
+        ),
     ],
 )
 def test_stat_activity_redacts_secret(s3, pgduck_conn, statement, expected, cleanup):
-    # A CREATE SECRET running in another session must not show its
-    # arguments, while other statements show as is. pg_lake_sleep keeps
+    # A CREATE SECRET or SET running in another session must not show its
+    # credentials, while other statements show as is. pg_lake_sleep keeps
     # the statement active long enough to see it.
-    secret_conn = psycopg2.connect(
+    query = query_seen_by_other_session(statement, pgduck_conn)
+
+    if cleanup is not None:
+        run_command(cleanup, pgduck_conn)
+        pgduck_conn.commit()
+
+    assert query == expected
+
+
+def test_stat_activity_redacts_attach(s3, pgduck_conn):
+    # ATTACH takes no expressions, so keep it active with a server that
+    # accepts the connection but never answers, until connect_timeout.
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+        statement = (
+            f"ATTACH 'host=127.0.0.1 port={port} connect_timeout=3 "
+            "password=stat-activity-secret-key' AS stat_activity_secret (TYPE postgres)"
+        )
+        query = query_seen_by_other_session(statement, pgduck_conn)
+
+    assert query == "ATTACH <redacted>"
+
+
+def query_seen_by_other_session(statement, pgduck_conn):
+    """Run statement in a new session and return its pg_lake_stat_activity text."""
+    other_conn = psycopg2.connect(
         host=server_params.PGDUCK_UNIX_DOMAIN_PATH,
         port=server_params.PGDUCK_PORT,
         async_=1,
     )
 
-    wait_for_connection(secret_conn)
+    wait_for_connection(other_conn)
 
-    secret_cur = secret_conn.cursor()
-    secret_cur.execute(statement)
+    other_conn.cursor().execute(statement)
 
     query = None
     deadline = time.time() + 10
     while query is None and time.time() < deadline:
         result = run_query(
             "SELECT query FROM pg_lake_stat_activity() "
-            f"WHERE connection_id = {secret_conn.get_backend_pid()}",
+            f"WHERE connection_id = {other_conn.get_backend_pid()}",
             pgduck_conn,
         )
         # end the transaction, so it does not hold a catalog snapshot from
@@ -112,12 +143,14 @@ def test_stat_activity_redacts_secret(s3, pgduck_conn, statement, expected, clea
         else:
             time.sleep(0.05)
 
-    wait_for_connection(secret_conn)
-    secret_conn.close()
-    run_command(cleanup, pgduck_conn)
-    pgduck_conn.commit()
+    try:
+        wait_for_connection(other_conn)
+    except psycopg2.Error:
+        # the ATTACH test expects its statement to fail
+        pass
+    other_conn.close()
 
-    assert query == expected
+    return query
 
 
 def wait_for_connection(conn):
