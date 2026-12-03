@@ -59,6 +59,7 @@
 #include "access/xact.h"
 #include "catalog/dependency.h"
 #include "catalog/pg_class.h"
+#include "commands/extension.h"
 #include "foreign/foreign.h"
 #include "nodes/parsenodes.h"
 #include "utils/builtins.h"
@@ -79,6 +80,7 @@
 #include "pg_lake/iceberg/metadata_operations.h"
 #include "pg_lake/json/json_utils.h"
 #include "pg_lake/parsetree/options.h"
+#include "pg_lake/permissions/roles.h"
 #include "pg_lake/iceberg/partitioning/partition.h"
 #include "pg_lake/iceberg/partitioning/spec_generation.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
@@ -288,6 +290,10 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
+
+	/* the catalog chooses where the data files go */
+	ValidateStorageURL(metadata->location);
+	ErrorIfURLLeavesObjectStorage(metadata->location, NULL);
 
 	/*
 	 * The files the statement writes go to the table's storage with the
@@ -602,7 +608,7 @@ CommitExternalRestCatalogTableChanges(void)
 	INJECTION_POINT_COMPAT("before-external-rest-catalog-commit");
 
 	HttpResult	httpResult =
-		SendRequestToRestCatalog(opts, REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
+		SendNonIdempotentRequestToRestCatalog(opts, REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
 								 url, body->data, PostHeadersWithAuth(opts));
 
 	/* Polaris and Nessie answer 204, Lakekeeper 200 */
@@ -698,6 +704,28 @@ ErrorIfDropWithExternalTableChanges(Oid relationId)
 				 errdetail("The changes are committed to the REST catalog at the end of "
 						   "the transaction, which needs the table."),
 				 errhint("Drop the table in a separate transaction.")));
+	}
+}
+
+
+/*
+ * ErrorIfAlterWithExternalTableChanges errors if the transaction changes the
+ * options of an external table it changed, whose changes would go to
+ * whatever catalog table the options point to at commit.
+ */
+void
+ErrorIfAlterWithExternalTableChanges(Oid relationId)
+{
+	foreach_ptr(ExternalTableChange, change, ExternalTableChanges)
+	{
+		if (change->relationId != relationId)
+			continue;
+
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot alter external REST catalog table \"%s\" in a transaction "
+						"that modified it", get_rel_name(relationId)),
+				 errhint("Alter the table in a separate transaction.")));
 	}
 }
 
@@ -803,9 +831,18 @@ IsPostgresTableWrite(Oid relationId)
 	if (get_rel_persistence(relationId) == RELPERSISTENCE_TEMP)
 		return false;
 
-	/* bookkeeping of pg_lake itself */
-	if (OidIsValid(getExtensionOfObject(RelationRelationId, relationId)))
-		return false;
+	/* bookkeeping of pg_lake itself, but not of other extensions */
+	Oid			extensionId = getExtensionOfObject(RelationRelationId, relationId);
+
+	if (OidIsValid(extensionId))
+	{
+		char	   *extensionName = get_extension_name(extensionId);
+
+		if (extensionName != NULL &&
+			(strncmp(extensionName, "pg_lake", strlen("pg_lake")) == 0 ||
+			 strcmp(extensionName, "pg_extension_base") == 0))
+			return false;
+	}
 
 	return true;
 }

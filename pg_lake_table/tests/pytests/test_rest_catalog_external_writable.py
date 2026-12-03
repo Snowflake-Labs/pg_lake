@@ -635,6 +635,25 @@ def test_drop_after_write_rejected(pg_conn, shared_table):
     assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2")]
 
 
+def test_alter_after_write_rejected(pg_conn, shared_table):
+    """Re-pointing a table would send its changes to another catalog table."""
+    table, pg_name = shared_table
+
+    conn = autocommit_conn()
+    run_command("BEGIN", conn)
+    run_command(f"INSERT INTO {pg_name} VALUES (63, 'pg-63')", conn)
+    error = run_command(
+        f"ALTER TABLE {pg_name} OPTIONS (SET catalog_table_name 'other')",
+        conn,
+        raise_error=False,
+    )
+    assert "cannot alter external REST catalog table" in str(error)
+    run_command("ROLLBACK", conn)
+    conn.close()
+
+    assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2")]
+
+
 def test_schema_change_by_other_engine(pg_conn, shared_table):
     table, pg_name = shared_table
 
