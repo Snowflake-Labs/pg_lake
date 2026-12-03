@@ -1087,7 +1087,7 @@ duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
 
 	/*
 	 * A query of several statements that starts with a SET runs that SET on
-	 * its own first, so that only the SET's failure is ignored below, not
+	 * its own first, so that only the SET's failure can be ignored below, not
 	 * that of a later statement.
 	 */
 	if (setLength > 0)
@@ -1113,11 +1113,13 @@ duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
 		duckdb_error_type duckdbErrorType = duckdb_result_error_type(&duckResult);
 		const char *duckdbError = duckdb_result_error(&duckResult);
 
-		if (ignoreFailure)
+		if (ignoreFailure && duckdbErrorType == DUCKDB_ERROR_CATALOG)
 		{
 			/*
-			 * we ignore invalid SET commands to appease various postgres
-			 * clients
+			 * we ignore a SET of an option that DuckDB does not have, which
+			 * fails with a catalog error, to appease various postgres
+			 * clients, such as psycopg2 setting DateStyle; a SET that fails
+			 * otherwise, as of an invalid value, gets its error
 			 */
 			PGDUCK_SERVER_WARN("ignoring failure in %s: %s", queryString, duckdbError);
 

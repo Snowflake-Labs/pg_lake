@@ -507,10 +507,9 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
  * An external query engine, of the given server, does not skip the SET for
  * a matching default: it is reached as the remote user of a user mapping,
  * whose default zone can differ from another's.
- * Because pgduck_server ignores failed SET commands, and PostgreSQL rejects
- * an unknown zone as an invalid value, non-matching zones read the setting
- * back the first time this backend uses them on an engine and send only the
- * SET on later connections. Both caches assume an engine's TimeZone
+ * An engine may ignore a SET that fails, so non-matching zones read the
+ * setting back the first time this backend uses them on an engine and send
+ * only the SET on later connections. Both caches assume an engine's TimeZone
  * configuration does not change during the backend's lifetime.
  */
 static void
@@ -645,13 +644,17 @@ TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, const char *timeZoneNa
 								   readBack ? "; SELECT current_setting('TimeZone')" : "");
 	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection, command);
 
-	/* PostgreSQL rejects a zone that it does not know as an invalid value */
+	/*
+	 * PostgreSQL rejects a zone that it does not know as an invalid value,
+	 * and pgduck_server reports DuckDB's error for one as not supported
+	 */
 	if (PQresultStatus(result) == PGRES_FATAL_ERROR)
 	{
 		const char *sqlState = PQresultErrorField(result, PG_DIAG_SQLSTATE);
 
 		if (sqlState != NULL &&
-			strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0)
+			(strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0 ||
+			 strcmp(sqlState, unpack_sql_state(ERRCODE_FEATURE_NOT_SUPPORTED)) == 0))
 		{
 			PQclear(result);
 			return false;

@@ -158,9 +158,10 @@ def test_query_failures(pgduck_server):
     conn.close()
 
 
-def test_errors_after_a_leading_set(pgduck_server):
-    # a failed SET is ignored, for clients that set options DuckDB does not
-    # have, but not the error of a statement after a SET that ran
+def test_errors_of_a_set_and_after_it(pgduck_server):
+    # a SET of an option DuckDB does not have is ignored, for clients that set
+    # such options, but not one that fails otherwise, nor the error of a
+    # statement after a SET that ran
     conn = psycopg2.connect(
         host=server_params.PGDUCK_UNIX_DOMAIN_PATH, port=server_params.PGDUCK_PORT
     )
@@ -175,6 +176,9 @@ def test_errors_after_a_leading_set(pgduck_server):
             assert cur.description is None
 
             for query in [
+                "SET TimeZone = 'No/Such_Zone'",
+                "SET TimeZone = 'No/Such_Zone'; SELECT 1",
+                "SET threads = 'many'",
                 "SET TimeZone = 'UTC'; SELECT * FROM no_such_table",
                 "SET TimeZone = 'UTC'; SELECT 1; SELECT error('boom')",
             ]:
