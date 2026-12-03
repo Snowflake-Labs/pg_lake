@@ -329,6 +329,53 @@ def test_unused_parameters(pg_conn, with_default_location, extension, s3, reques
         run_command("DEALLOCATE p1;", pg_conn)
 
 
+def test_null_after_a_value(pg_conn, with_default_location, extension, s3):
+    # the query engine gets the parameters' values one after another in a
+    # message, with the length of the next one after each
+    run_command(
+        """
+        CREATE TABLE prep_null (id int) USING iceberg;
+        INSERT INTO prep_null VALUES (1), (2);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    try:
+        for pushdown in ["on", "off"]:
+            for plan_cache_mode in ["force_custom_plan", "force_generic_plan"]:
+                context = (pushdown, plan_cache_mode)
+                run_command(
+                    f"""
+                    SET pg_lake_table.enable_full_query_pushdown TO {pushdown};
+                    SET plan_cache_mode TO {plan_cache_mode};
+                    PREPARE p (int, int) AS
+                        SELECT id FROM prep_null WHERE id > $1 AND ($2 IS NULL OR id < $2)
+                        ORDER BY id;
+                    """,
+                    pg_conn,
+                )
+
+                result = run_query("EXECUTE p(0, NULL)", pg_conn)
+                assert [row[0] for row in result] == [1, 2], context
+                result = run_query("EXECUTE p(0, 2)", pg_conn)
+                assert [row[0] for row in result] == [1], context
+
+                run_command("DEALLOCATE p", pg_conn)
+                pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        run_command(
+            """
+            RESET pg_lake_table.enable_full_query_pushdown;
+            RESET plan_cache_mode;
+            DROP TABLE prep_null;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+
 def test_use_same_parameters_multiple_times(
     pg_conn, with_default_location, extension, s3, request
 ):
