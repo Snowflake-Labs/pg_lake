@@ -173,6 +173,8 @@ static DuckDBStatus duckdb_vector_to_pg_wire(duckdb_vector vector, duckdb_type d
 											 StringInfo output);
 static DuckDBStatus result_row_too_large(void);
 static bool is_set_command(const char *command);
+static idx_t count_statements(DuckDBSession * duckSession, const char *queryString);
+static size_t leading_set_length(DuckDBSession * duckSession, const char *queryString);
 static void append_escaped_csv(StringInfo buffer, char *value);
 static void append_completion_tag(char *buffer, duckdb_result duckResult, idx_t rowsReturned);
 static const char *command_tag(duckdb_statement_type statementType);
@@ -1077,15 +1079,41 @@ duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
 						   ResponseFormat * responseFormat, char **errorMessage)
 {
 	duckdb_result duckResult;
-	duckdb_state duckState = duckdb_query(duckSession->connection, queryString, &duckResult);
+	duckdb_state duckState = DuckDBError;
 	DuckDBStatus status = DUCKDB_INVALID;
+	bool		ignoreFailure = is_set_command(queryString);
+	size_t		setLength = ignoreFailure ? leading_set_length(duckSession, queryString) : 0;
+	const char *remainingQuery = queryString;
+
+	/*
+	 * A query of several statements that starts with a SET runs that SET on
+	 * its own first, so that only the SET's failure is ignored below, not
+	 * that of a later statement.
+	 */
+	if (setLength > 0)
+	{
+		char	   *setCommand = pnstrdup(queryString, setLength);
+
+		if (duckdb_query(duckSession->connection, setCommand, &duckResult) == DuckDBSuccess)
+		{
+			duckdb_destroy_result(&duckResult);
+			remainingQuery = queryString + setLength + 1;
+			ignoreFailure = false;
+		}
+
+		pfree(setCommand);
+	}
+
+	/* after a failed SET, the rest does not run, as in one query */
+	if (setLength == 0 || !ignoreFailure)
+		duckState = duckdb_query(duckSession->connection, remainingQuery, &duckResult);
 
 	if (duckState == DuckDBError)
 	{
 		duckdb_error_type duckdbErrorType = duckdb_result_error_type(&duckResult);
 		const char *duckdbError = duckdb_result_error(&duckResult);
 
-		if (is_set_command(queryString))
+		if (ignoreFailure)
 		{
 			/*
 			 * we ignore invalid SET commands to appease various postgres
@@ -2026,6 +2054,66 @@ duckdb_query_result_destroy(DuckDBQueryResult * duckdb_query_result)
 {
 	pfree(duckdb_query_result->buf.data);
 	pfree(duckdb_query_result->resultColumns);
+}
+
+
+/*
+ * count_statements returns the number of statements that DuckDB finds in a
+ * query, or 0 if it cannot parse it.
+ */
+static idx_t
+count_statements(DuckDBSession * duckSession, const char *queryString)
+{
+	duckdb_extracted_statements statements = NULL;
+	idx_t		statementCount = duckdb_extract_statements(duckSession->connection,
+														   queryString, &statements);
+
+	duckdb_destroy_extracted(&statements);
+
+	return statementCount;
+}
+
+
+/*
+ * leading_set_length returns the length of the SET that a query of several
+ * statements starts with, up to the semicolon after it, or 0 if the query is
+ * one statement or cannot be split there. The SET ends at its first semicolon
+ * outside a quoted string, if DuckDB finds one statement before it and the
+ * rest of the statements after it.
+ */
+static size_t
+leading_set_length(DuckDBSession * duckSession, const char *queryString)
+{
+	idx_t		statementCount = count_statements(duckSession, queryString);
+
+	if (statementCount < 2)
+		return 0;
+
+	char		quote = '\0';
+
+	for (const char *character = queryString; *character != '\0'; character++)
+	{
+		if (quote != '\0')
+		{
+			if (*character == quote)
+				quote = '\0';
+		}
+		else if (*character == '\'' || *character == '"')
+			quote = *character;
+		else if (*character == ';')
+		{
+			size_t		setLength = character - queryString;
+			char	   *setCommand = pnstrdup(queryString, setLength);
+			bool		isSplit = count_statements(duckSession, setCommand) == 1 &&
+				count_statements(duckSession, character + 1) == statementCount - 1;
+
+			pfree(setCommand);
+
+			return isSplit ? setLength : 0;
+		}
+	}
+
+	return 0;
 }
 
 

@@ -1,3 +1,4 @@
+import pytest
 from utils_pytest import *
 import csv
 
@@ -155,6 +156,42 @@ def test_query_failures(pgduck_server):
     run_simple_command(server_params.PGDUCK_UNIX_DOMAIN_PATH, server_params.PGDUCK_PORT)
 
     conn.close()
+
+
+def test_errors_after_a_leading_set(pgduck_server):
+    # a failed SET is ignored, for clients that set options DuckDB does not
+    # have, but not the error of a statement after a SET that ran
+    conn = psycopg2.connect(
+        host=server_params.PGDUCK_UNIX_DOMAIN_PATH, port=server_params.PGDUCK_PORT
+    )
+    conn.autocommit = True
+
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SET no_such_option = 1")
+
+            # nothing after the failed SET runs
+            cur.execute("SET no_such_option = 1; SELECT 1")
+            assert cur.description is None
+
+            for query in [
+                "SET TimeZone = 'UTC'; SELECT * FROM no_such_table",
+                "SET TimeZone = 'UTC'; SELECT 1; SELECT error('boom')",
+            ]:
+                with pytest.raises(psycopg2.Error):
+                    cur.execute(query)
+
+            cur.execute("SET TimeZone = 'UTC'; SELECT 1")
+            assert cur.fetchall() == [(1,)]
+
+            # the SET ends at a semicolon outside a string, and a comment
+            # that hides one runs the query as a whole
+            cur.execute("SET VARIABLE v = 'a;b'; SELECT getvariable('v')")
+            assert cur.fetchall() == [("a;b",)]
+            cur.execute("SET TimeZone = 'UTC' /* ; */; SELECT 2")
+            assert cur.fetchall() == [(2,)]
+    finally:
+        conn.close()
 
 
 def test_duckdb_failures(pgduck_server):
