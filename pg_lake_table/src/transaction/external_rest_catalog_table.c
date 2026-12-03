@@ -76,9 +76,11 @@
 #include "pg_lake/fdw/snapshot.h"
 #include "pg_lake/iceberg/iceberg_field.h"
 #include "pg_lake/iceberg/api.h"
+#include "pg_lake/iceberg/api/table_schema.h"
 #include "pg_lake/iceberg/catalog.h"
 #include "pg_lake/iceberg/metadata_operations.h"
 #include "pg_lake/json/json_utils.h"
+#include "pg_lake/parquet/field.h"
 #include "pg_lake/parsetree/options.h"
 #include "pg_lake/permissions/roles.h"
 #include "pg_lake/iceberg/partitioning/partition.h"
@@ -158,6 +160,8 @@ static void ErrorIfUnsupportedPartitioning(Oid relationId,
 										   IcebergTableMetadata * metadata);
 static struct ExternalTableFiles *GetExternalTableFiles(Oid relationId);
 static void ErrorIfOtherCatalog(Oid relationId);
+static void ErrorIfUnsupportedWriteSchema(Oid relationId, IcebergTableMetadata * metadata);
+static void ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field);
 static bool IsPostgresTableWrite(Oid relationId);
 static void ErrorIfXactWrotePostgresTables(Oid relationId);
 static TableMetadataOperation * CopyExternalTableOperation(TableMetadataOperation * operation,
@@ -287,6 +291,7 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 
 	/* as a scan would, so that we write the files with the right field ids */
 	ErrorIfSchemasDoNotMatch(relationId, metadata);
+	ErrorIfUnsupportedWriteSchema(relationId, metadata);
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
@@ -930,6 +935,71 @@ ReadExternalTableMetadata(Oid relationId)
 	char	   *metadataLocation = GetIcebergMetadataLocation(relationId, false);
 
 	return ReadIcebergTableMetadataForRelation(relationId, metadataLocation);
+}
+
+
+/*
+ * ErrorIfUnsupportedWriteSchema errors for columns we cannot write correctly:
+ * fixed(L), which we would write as binary, and required fields below the top
+ * level, where nothing stops a NULL the way NOT NULL does for a column.
+ */
+static void
+ErrorIfUnsupportedWriteSchema(Oid relationId, IcebergTableMetadata * metadata)
+{
+	IcebergTableSchema *schema = GetCurrentIcebergTableSchema(metadata);
+
+	for (size_t i = 0; i < schema->fields_length; i++)
+		ErrorIfUnsupportedWriteField(relationId, schema->fields[i].name,
+									 schema->fields[i].type);
+}
+
+
+static void
+ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field)
+{
+	bool		nestedRequired = false;
+
+	switch (field->type)
+	{
+		case FIELD_TYPE_SCALAR:
+			if (strncmp(field->field.scalar.typeName, "fixed", strlen("fixed")) == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("writing to external REST catalog table \"%s\" is not supported",
+								get_rel_name(relationId)),
+						 errdetail("Column \"%s\" has Iceberg type %s.", name,
+								   field->field.scalar.typeName)));
+			return;
+
+		case FIELD_TYPE_LIST:
+			nestedRequired = field->field.list.elementRequired;
+			ErrorIfUnsupportedWriteField(relationId, name, field->field.list.element);
+			break;
+
+		case FIELD_TYPE_MAP:
+			/* map keys are always required, and a NULL key cannot be written */
+			nestedRequired = field->field.map.valueRequired;
+			ErrorIfUnsupportedWriteField(relationId, name, field->field.map.key);
+			ErrorIfUnsupportedWriteField(relationId, name, field->field.map.value);
+			break;
+
+		case FIELD_TYPE_STRUCT:
+			for (size_t i = 0; i < field->field.structType.nfields; i++)
+			{
+				FieldStructElement *element = &field->field.structType.fields[i];
+
+				nestedRequired |= element->required;
+				ErrorIfUnsupportedWriteField(relationId, name, element->type);
+			}
+			break;
+	}
+
+	if (nestedRequired)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("writing to external REST catalog table \"%s\" is not supported",
+						get_rel_name(relationId)),
+				 errdetail("Column \"%s\" has a required nested field.", name)));
 }
 
 

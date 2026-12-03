@@ -13,7 +13,14 @@ import psycopg2
 import pyarrow
 import pytest
 from pyiceberg.schema import Schema
-from pyiceberg.types import LongType, NestedField, StringType
+from pyiceberg.types import (
+    DecimalType,
+    FixedType,
+    LongType,
+    NestedField,
+    StringType,
+    StructType,
+)
 
 from utils_pytest import *
 from helpers.polaris import *
@@ -1114,6 +1121,91 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
         rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
+
+
+def test_decimal_columns_keep_precision(
+    rest_catalog, set_polaris_gucs, installcheck
+):
+    """Other engines name decimals "decimal(10, 2)", which is not a divergence."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=False),
+        NestedField(2, "amount", DecimalType(10, 2), required=False),
+        NestedField(3, "rate", DecimalType(10, 6), required=False),
+    )
+    table = rest_catalog.create_table(f"{NAMESPACE}.decimals", schema=schema)
+    pg_name = f'"{NAMESPACE}".decimals'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+        run_command(f"INSERT INTO {pg_name} VALUES (1, 12.34, 1.234567)", conn)
+
+        assert run_query(f"SELECT amount::text, rate::text FROM {pg_name}", conn) == [
+            ["12.34", "1.234567"]
+        ]
+
+        # the other engine can still read the file we wrote
+        table.refresh()
+        rows = table.scan().to_arrow().to_pylist()
+        assert [(str(row["amount"]), str(row["rate"])) for row in rows] == [
+            ("12.34", "1.234567")
+        ]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.decimals")
+
+
+@pytest.mark.parametrize(
+    "field, detail",
+    [
+        (NestedField(2, "c_fixed", FixedType(4), required=False), "Iceberg type fixed"),
+        (
+            NestedField(
+                2,
+                "s",
+                StructType(
+                    NestedField(3, "a", LongType(), required=True),
+                    NestedField(4, "b", StringType(), required=False),
+                ),
+                required=False,
+            ),
+            "has a required nested field",
+        ),
+    ],
+)
+def test_unsupported_write_schema_rejected(
+    rest_catalog, set_polaris_gucs, installcheck, field, detail
+):
+    """Columns we cannot write correctly stop the write before any file."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(NestedField(1, "id", LongType(), required=False), field)
+    table = rest_catalog.create_table(f"{NAMESPACE}.unsupported_write", schema=schema)
+    pg_name = f'"{NAMESPACE}".unsupported_write'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            conn,
+        )
+        error = run_command(f"INSERT INTO {pg_name} (id) VALUES (1)", conn, raise_error=False)
+        assert detail in str(error)
+
+        table.refresh()
+        assert table.current_snapshot() is None
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.unsupported_write")
 
 
 def test_create_table_in_catalog_rejected(
