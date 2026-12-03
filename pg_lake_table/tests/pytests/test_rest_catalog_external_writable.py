@@ -1123,9 +1123,7 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
         rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
 
 
-def test_decimal_columns_keep_precision(
-    rest_catalog, set_polaris_gucs, installcheck
-):
+def test_decimal_columns_keep_precision(rest_catalog, set_polaris_gucs, installcheck):
     """Other engines name decimals "decimal(10, 2)", which is not a divergence."""
     if installcheck:
         pytest.skip("needs the test Polaris server")
@@ -1197,7 +1195,9 @@ def test_unsupported_write_schema_rejected(
             f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
             conn,
         )
-        error = run_command(f"INSERT INTO {pg_name} (id) VALUES (1)", conn, raise_error=False)
+        error = run_command(
+            f"INSERT INTO {pg_name} (id) VALUES (1)", conn, raise_error=False
+        )
         assert detail in str(error)
 
         table.refresh()

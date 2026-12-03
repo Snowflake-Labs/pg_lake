@@ -614,7 +614,7 @@ CommitExternalRestCatalogTableChanges(void)
 
 	HttpResult	httpResult =
 		SendNonIdempotentRequestToRestCatalog(opts, REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
-								 url, body->data, PostHeadersWithAuth(opts));
+											  url, body->data, PostHeadersWithAuth(opts));
 
 	/* Polaris and Nessie answer 204, Lakekeeper 200 */
 	if (httpResult.status == 200 || httpResult.status == 204)

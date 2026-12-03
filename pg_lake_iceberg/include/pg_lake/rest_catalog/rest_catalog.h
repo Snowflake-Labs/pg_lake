@@ -472,9 +472,9 @@ extern PGDLLEXPORT HttpResult SendRequestToRestCatalog(RestCatalogOptions * opts
 													   HttpMethod method, const char *url,
 													   const char *body, List *headers);
 extern PGDLLEXPORT HttpResult SendNonIdempotentRequestToRestCatalog(RestCatalogOptions * opts,
-																  RestCatalogOp op,
-																  HttpMethod method, const char *url,
-																  const char *body, List *headers);
+																	RestCatalogOp op,
+																	HttpMethod method, const char *url,
+																	const char *body, List *headers);
 extern PGDLLEXPORT HttpResult SendCredentialRequestToRestCatalog(RestCatalogOptions * opts, const char *url,
 																 const char *body, List *headers);
 extern PGDLLEXPORT RestCatalogRequest * GetAddSnapshotCatalogRequest(IcebergSnapshot * newSnapshot, Oid relationId);
