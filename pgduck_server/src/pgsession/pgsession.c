@@ -106,6 +106,9 @@ static int	pgsession_send_cancellation_key(PGSession * pgSession, int cancellati
 static int	pgsession_send_server_version(PGSession * pgSession, const char *serverVersion);
 static int	pgsession_send_client_encoding(PGSession * pgSession, const char *clientEncoding);
 static int	pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float_digits);
+static int	pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+											const char *value);
+static int	pgsession_report_timezone(PGSession * pgSession);
 static int	pgsession_send_ready_for_query(PGSession * pgSession);
 static int	pgsession_init(PGSession * pgSession, PGClient * pgClient);
 static int	pgsession_destroy(PGSession * pgSession);
@@ -185,6 +188,11 @@ pgsession_handle_connection(void *input)
 	/* todo: should be configurable via CLI/configuration file */
 	check(pgsession_send_client_encoding(&pgSession, "UTF8"), pgSession, "failed to send server version");
 	check(pgsession_send_extra_float_digits(&pgSession, "1"), pgSession, "failed to send extra_float_digits");
+
+	if (pgSession.startupTimeZone != NULL)
+		duckdb_session_set_timezone(&pgSession.duckSession, pgSession.startupTimeZone);
+
+	check(pgsession_report_timezone(&pgSession), pgSession, "failed to send TimeZone");
 
 	bool		sendReadyForQuery = true;
 
@@ -415,8 +423,11 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 	{
 		/*
 		 * We have completed query in duckdb_session_run_command() for success
-		 * cases, nothing to do left, wait for the next query.
+		 * cases, nothing to do left but to report a TimeZone that any of its
+		 * statements may have changed, then wait for the next query.
 		 */
+		if (!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -429,6 +440,10 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 		/* we report the error above, but need to terminate afterwards */
 		if (IS_FATAL_DUCKDB_STATUS(status))
 			exit(EXIT_FAILURE);
+
+		/* a statement before the one that failed may have changed it */
+		if (IsOK(sentErrorMsg) && !IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 
 		return sentErrorMsg;
 	}
@@ -861,7 +876,10 @@ process_execute_message(PGSession * pgSession, StringInfo inputMessage)
 
 	if (status == DUCKDB_SUCCESS)
 	{
-		/* all good, continue below */
+		/* a prepared statement is one statement, so only a SET changes it */
+		if (duckdb_session_prepared_is_set(&pgSession->duckSession) &&
+			!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -1179,6 +1197,57 @@ pgsession_send_extra_float_digits(PGSession * pgSession, const char *extra_float
 }
 
 /*
+ * pgsession_send_parameter_status sends a ParameterStatus message with the
+ * given name and value to the client.
+ */
+static int
+pgsession_send_parameter_status(PGSession * pgSession, const char *name,
+								const char *value)
+{
+	StringInfoData buf;
+
+	pq_beginmessage(&buf, 'S');
+	pq_sendstring(&buf, name);
+	pq_sendstring(&buf, value);
+
+	if (!IsOK(pq_endmessage(pgSession, &buf)))
+	{
+		return EOF;
+	}
+
+	return OK;
+}
+
+
+/*
+ * pgsession_report_timezone sends the TimeZone of the session's DuckDB
+ * connection in a ParameterStatus message when it starts and whenever it
+ * changed, as PostgreSQL reports its TimeZone.
+ */
+static int
+pgsession_report_timezone(PGSession * pgSession)
+{
+	char	   *timeZoneName = duckdb_session_get_timezone(&pgSession->duckSession);
+
+	if (timeZoneName == NULL)
+		return OK;
+
+	if (pgSession->reportedTimeZone != NULL &&
+		strcmp(pgSession->reportedTimeZone, timeZoneName) == 0)
+	{
+		pfree(timeZoneName);
+		return OK;
+	}
+
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
+
+	pgSession->reportedTimeZone = timeZoneName;
+
+	return pgsession_send_parameter_status(pgSession, "TimeZone", timeZoneName);
+}
+
+/*
  * pgsession_get_client_info is used to log the newly connected
  * client.
  *
@@ -1253,6 +1322,10 @@ static int
 pgsession_destroy(PGSession * pgSession)
 {
 	pg_free(pgSession->pqSendBuffer);
+	pg_free(pgSession->startupTimeZone);
+
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
 
 	/*
 	 * Clear the connection in the thread pool before disconnecting it, so
