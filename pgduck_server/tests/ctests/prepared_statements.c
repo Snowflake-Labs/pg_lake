@@ -78,6 +78,7 @@ static int	testBindError();
 static int	testExecuteError();
 static int	testExecuteSuccessError();
 static int	testTransmitPrepared();
+static int	testNullAfterValue();
 
 /* helper functions */
 static void prepareOrExit(PGconn *conn, const char *query, int nParams, const Oid *paramTypes);
@@ -244,11 +245,46 @@ main()
 		RUN_TEST(testExecuteError);
 		RUN_TEST(testExecuteSuccessError);
 		RUN_TEST(testTransmitPrepared);
+		RUN_TEST(testNullAfterValue);
 
 		/* tests are done, lets terminate pgduck_server and clean-up */
 		cleanUpPgDuckServer();
 
 	}
+
+	return EXIT_SUCCESS;
+}
+
+
+/*
+ * testNullAfterValue binds a value and then a NULL. The values in a Bind
+ * message are not NUL-terminated, and the length of a NULL, -1, follows the
+ * value.
+ */
+static int
+testNullAfterValue()
+{
+	SETUP_CONNECTION(conn);
+
+	int			nParams = 2;
+	Oid			paramTypes[2] = {INT4OID, INT4OID};
+
+	prepareOrExit(conn, "SELECT $1::int + 1, ($2::int IS NULL)::int", nParams, paramTypes);
+
+	const char *paramValues[] = {"7", NULL};
+	PGresult   *res = PQexecPrepared(conn, "", nParams, paramValues, NULL, NULL, 0);
+
+	if (PQresultStatus(res) != PGRES_TUPLES_OK || PQntuples(res) != 1 ||
+		strcmp(PQgetvalue(res, 0, 0), "8") != 0 ||
+		strcmp(PQgetvalue(res, 0, 1), "1") != 0)
+	{
+		PQclear(res);
+		TEARDOWN_CONNECTION(conn);
+		return EXIT_FAILURE;
+	}
+
+	PQclear(res);
+	TEARDOWN_CONNECTION(conn);
 
 	return EXIT_SUCCESS;
 }

@@ -1145,14 +1145,15 @@ duckdb_session_prepared_nparams(DuckDBSession * duckSession)
 
 /*
  * duckdb_session_bind_varchar sets the value of a parameter in the current
- * prepared statement.
+ * prepared statement to the valueLength bytes at value, which need not be
+ * NUL-terminated, or to NULL if value is NULL.
  *
  * If binding fails, an error is returned.
  */
 DuckDBStatus
 duckdb_session_bind_varchar(DuckDBSession * duckSession,
 							int paramNumber, const char *value,
-							char **errorMessage)
+							int valueLength, char **errorMessage)
 {
 	duckdb_state bindResult;
 
@@ -1162,8 +1163,8 @@ duckdb_session_bind_varchar(DuckDBSession * duckSession,
 	}
 	else
 	{
-		bindResult = duckdb_bind_varchar(duckSession->duckPreparedStatement,
-										 paramNumber, value);
+		bindResult = duckdb_bind_varchar_length(duckSession->duckPreparedStatement,
+												paramNumber, value, valueLength);
 	}
 
 	if (bindResult != DuckDBSuccess)

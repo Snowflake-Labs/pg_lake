@@ -714,10 +714,14 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 			 * duckdb_create_varchar() for now, as we are always passing the
 			 * parameter as text. This helps us to avoid the specialized type
 			 * bindings for now (e.g., duckdb_bind_int32()).
+			 *
+			 * The value is not NUL-terminated: the next parameter's length
+			 * follows it in the message.
 			 */
 			bindResult = duckdb_session_bind_varchar(&pgSession->duckSession,
 													 paramIndex + 1,
 													 paramValue,
+													 paramLen,
 													 &errorMessage);
 		}
 		else
@@ -725,6 +729,7 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 			bindResult = duckdb_session_bind_varchar(&pgSession->duckSession,
 													 paramIndex + 1,
 													 NULL,
+													 0,
 													 &errorMessage);
 		}
 
