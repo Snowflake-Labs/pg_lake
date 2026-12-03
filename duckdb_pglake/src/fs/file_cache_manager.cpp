@@ -264,7 +264,7 @@ FileCacheManager::CacheFile(ClientContext &context, string url, bool force, bool
 		CacheLockStatus cacheLockStatus = GetCacheStatusWithLock(finalCacheFilePath, waitForLock);
 		if (!cacheLockStatus.lockAcquired)
 		{
-			PGDUCK_SERVER_LOG("Skipping to cache %s because it is modified concurrently", finalCacheFilePath.c_str());
+			PGDUCK_SERVER_LOG("Skipping to cache %s because it is modified concurrently", FileUtils::URLForLog(finalCacheFilePath).c_str());
 
 			return LOCK_CANNOT_BE_ACQUIRED;
 		}
@@ -326,7 +326,7 @@ FileCacheManager::CacheFileInternal(ClientContext &context, string url, bool for
 		return 0;
 	}
 
-	PGDUCK_SERVER_DEBUG("adding %s to cache", finalCacheFilePath.c_str());
+	PGDUCK_SERVER_DEBUG("adding %s to cache", FileUtils::URLForLog(finalCacheFilePath).c_str());
 
 	/* create the directory if it does not exist */
 	string cacheFileDir = FileUtils::ExtractDirName(finalCacheFilePath);
@@ -334,7 +334,7 @@ FileCacheManager::CacheFileInternal(ClientContext &context, string url, bool for
 	if (!directoryExists)
 	{
 		PGDUCK_SERVER_DEBUG("cannot add file %s to cache as the cache directory cannot be created %s",
-						    finalCacheFilePath.c_str(), cacheFileDir.c_str());
+						    FileUtils::URLForLog(finalCacheFilePath).c_str(), cacheFileDir.c_str());
 
 		return DIRECTORY_CANNOT_CREATED;
 	}
@@ -378,7 +378,7 @@ FileCacheManager::CacheFileInternal(ClientContext &context, string url, bool for
 	file_system.MoveFile(stagingCacheFilePath, finalCacheFilePath);
 
 	PGDUCK_SERVER_LOG("successfully added %s to cache (%" PRIu64 \
-					  " bytes)", finalCacheFilePath.c_str(), size);
+					  " bytes)", FileUtils::URLForLog(finalCacheFilePath).c_str(), size);
 
 	/*
 	 * Clear Parquet metadata cache. The file may have changed since we
@@ -502,7 +502,7 @@ FileCacheManager::RemoveCacheFileInternal(FileSystem &file_system, string finalC
 
 		if (!cacheLockStatus.lockAcquired)
 		{
-			PGDUCK_SERVER_LOG("Skipping to remove from the cache %s because it is modified concurrently", filePath.c_str());
+			PGDUCK_SERVER_LOG("Skipping to remove from the cache %s because it is modified concurrently", FileUtils::URLForLog(filePath).c_str());
 
 			return FileCacheManager::CacheRemoveStatus::LOCK_NOT_ACQUIRED;
 		}
@@ -510,7 +510,7 @@ FileCacheManager::RemoveCacheFileInternal(FileSystem &file_system, string finalC
 		fileExists = file_system.FileExists(filePath);
 		if (fileExists)
 		{
-			PGDUCK_SERVER_DEBUG("removing %s from cache", filePath.c_str());
+			PGDUCK_SERVER_DEBUG("removing %s from cache", FileUtils::URLForLog(filePath).c_str());
 			file_system.RemoveFile(filePath);
 		}
 	}
@@ -834,7 +834,7 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 			remainingEvictableFiles--;
 
 			PGDUCK_SERVER_DEBUG("removing %s from cache (%" PRIu64 \
-							    " bytes)", cacheFile.cacheFilePath.c_str(), cacheFile.fileSize);
+							    " bytes)", FileUtils::URLForLog(cacheFile.cacheFilePath).c_str(), cacheFile.fileSize);
 
 			/* for background tasks, we skip if lock cannot be acquired */
 			bool waitForLock = false;
@@ -942,7 +942,8 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 			 * transient failure.
 			 */
 			PGDUCK_SERVER_WARN("could not add %s to cache: %.500s",
-							   cacheFile.url.c_str(), ex.what());
+							   FileUtils::URLForLog(cacheFile.url).c_str(),
+							   FileUtils::RedactURLQueries(ex.what()).c_str());
 
 			actions.push_back({
 				.url = cacheFile.url,
@@ -1129,7 +1130,7 @@ FileCacheManager::GetCacheStatusWithLock(string cacheFilePath, bool waitForLock)
 unique_lock<mutex>
 FileCacheManager::TryAcquireCachePathLock(const string& path, bool waitForLock, bool &acquired)
 {
-	PGDUCK_SERVER_DEBUG("Trying to acquire a lock on %s for cache", path.c_str());
+	PGDUCK_SERVER_DEBUG("Trying to acquire a lock on %s for cache", FileUtils::URLForLog(path).c_str());
 
 	shared_ptr<FileCacheActivity> activity = GetFileCacheActivity(path);
 
@@ -1138,12 +1139,12 @@ FileCacheManager::TryAcquireCachePathLock(const string& path, bool waitForLock, 
 	{
 		acquired = lock.try_lock();
 		if (!acquired)
-			PGDUCK_SERVER_DEBUG("Could not acquire the lock on %s for cache", path.c_str());
+			PGDUCK_SERVER_DEBUG("Could not acquire the lock on %s for cache", FileUtils::URLForLog(path).c_str());
 	}
 	else
 	{
 		lock.lock();
-		PGDUCK_SERVER_DEBUG("Acquired a lock on %s for cache", path.c_str());
+		PGDUCK_SERVER_DEBUG("Acquired a lock on %s for cache", FileUtils::URLForLog(path).c_str());
 	}
 
 	return std::move(lock);
