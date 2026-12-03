@@ -178,7 +178,7 @@ typedef struct QueryPushdownScanState
 {
 	CustomScanState customScanState;
 
-	/* query to execute */
+	/* query to execute, with its parameters renumbered once the scan begins */
 	Query	   *query;
 	List	   *restrictionsList;
 	char	   *queryString;
