@@ -28,6 +28,7 @@
 #include "pg_lake/iceberg/partitioning/spec_generation.h"
 #include "pg_lake/iceberg/partitioning/partition.h"
 #include "pg_lake/partitioning/partition_spec_catalog.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_extension_base/spi_helpers.h"
 
 static void InsertIcebergPartitionSpec(Oid relationId,
@@ -88,6 +89,10 @@ GetLargestSpecId(Oid relationId)
 int
 GetCurrentSpecId(Oid relationId)
 {
+	/* the catalog holds the partitioning of an external table */
+	if (IsWritableExternalRestCatalogTable(relationId))
+		return GetExternalTableDefaultSpec(relationId)->spec_id;
+
 	int			currentSpecId = DEFAULT_SPEC_ID;
 
 	DECLARE_SPI_ARGS(1);

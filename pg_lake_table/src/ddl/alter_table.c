@@ -62,6 +62,7 @@
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/object_store_catalog/object_store_catalog.h"
 #include "pg_lake/pgduck/numeric.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/util/rel_utils.h"
 #include "pg_lake/util/table_type.h"
 
@@ -265,7 +266,7 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 	{
 		IcebergCatalogType icebergCatalogType = GetIcebergCatalogType(relationId);
 
-		if (icebergCatalogType == REST_CATALOG_READ_ONLY)
+		if (IsExternalRestCatalogType(icebergCatalogType))
 		{
 			/*
 			 * We currently only allow changing catalog_table_name option for
@@ -274,6 +275,7 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 			List	   *allowedOptions = list_make1("catalog_table_name");
 
 			ErrorIfUnsupportedTableOptionChange(alterStmt, allowedOptions);
+			ErrorIfAlterWithExternalTableChanges(relationId);
 
 			return false;
 		}
@@ -1645,10 +1647,12 @@ HandleIcebergOptionsChanges(Oid relationId, AlterTableStmt *alterStmt)
 			/*
 			 * catalog picks the server and catalog_name the REST prefix a
 			 * writable table was created under; changing either would point
-			 * the table at a catalog that does not hold it.
+			 * the table at a catalog that does not hold it. external decides
+			 * whether the table's state is in our catalogs or in that one.
 			 */
 			if (strcmp(newOption->defname, "catalog") == 0 ||
-				strcmp(newOption->defname, "catalog_name") == 0)
+				strcmp(newOption->defname, "catalog_name") == 0 ||
+				strcmp(newOption->defname, EXTERNAL_CATALOG_TABLE_OPTION) == 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						 errmsg("Changing option \"%s\" is not supported",

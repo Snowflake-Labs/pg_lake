@@ -302,10 +302,87 @@ Fields nested in a column, such as struct fields, list elements and map keys and
 read by their field IDs too, so a nested field renamed, or dropped and added again, in the
 source catalog reads from the right field of every file.
 
-Attached tables cannot be written to. Writing would mean taking over the table's metadata,
-field IDs and file inventory from whatever produced them, which pg_lake does not do: it writes
-only to tables it created. To move existing data under pg_lake, create a new table and copy
-into it.
+A `read_only` table cannot be written to. To write to a table that other engines also write,
+attach it with `external` instead.
+
+### Write tables shared with other engines
+
+{: .note }
+Writing to tables shared with other engines is experimental.
+
+A table attached with `external = true` reads like a `read_only` one: the catalog is the only
+place its state lives, and PostgreSQL keeps just the pointer to it. pg_lake can also write it.
+A transaction that modifies the table commits one new snapshot to the catalog when it commits,
+as a child of the snapshot the transaction read, on condition that nobody changed the table in
+between:
+
+```sql
+CREATE TABLE events () USING iceberg
+WITH (catalog = 'polaris', external = true,
+      catalog_name = 'sales', catalog_namespace = 'analytics',
+      catalog_table_name = 'events');
+
+BEGIN;
+INSERT INTO events SELECT * FROM staging_events;
+DELETE FROM events WHERE ts < now() - interval '90 days';
+COMMIT;
+```
+
+When columns are given and the catalog has no such table, pg_lake creates it in the catalog
+first, outside any transaction block. The catalog creates it right away, so an error later in
+the same statement leaves it there. A column type that Iceberg would hand back as another type,
+such as `varchar(10)`, is rejected. Partitioning and a location cannot be set yet.
+
+```sql
+-- creates analytics.events in the catalog, then attaches it
+CREATE TABLE analytics.events (id bigint NOT NULL, payload text) USING iceberg
+WITH (catalog = 'polaris', external = true);
+```
+
+A transaction reads the table at the snapshot the catalog has when the transaction first reads
+it, whatever the isolation level, together with its own changes. Rolling back to a savepoint
+forgets the changes made since. Commits from other engines are visible to the next
+transaction. If another engine changes the table after the transaction read it, the catalog
+rejects the commit and the transaction fails with a serialization failure (`SQLSTATE 40001`).
+Run it again to apply it to the new snapshot.
+
+The catalog commits the changes before PostgreSQL does, so:
+
+- A transaction that modifies external tables cannot also write tables that commit through
+  PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
+  attaching an external table. Temporary tables and their DDL are allowed. All external tables
+  a transaction modifies must be in the same catalog, and commit together. Writes that go
+  around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
+  and are lost if PostgreSQL fails to commit after the catalog did.
+- An external table cannot be dropped in a transaction that modified it.
+- `PREPARE TRANSACTION` is not supported for such a transaction.
+- If the catalog answers the commit with a server error, or not at all, the changes may or may
+  not be in the catalog, and the transaction fails with `SQLSTATE 08007`. Check the table's
+  current snapshot before running it again.
+
+Other limits:
+
+- Only Iceberg format version 2 tables can be written. New files go into the catalog's default
+  partition spec. Writes fail if a partition field of the default spec, or of a spec the
+  current snapshot's manifests still use, has a `void` transform or a source that is not a
+  top-level column. Inserts and updates fail if the table has a `fixed` column, or a required
+  field below the top level (a struct field, list element or map value); deletes and
+  truncation still work. Neither `row_ids` nor schema and partitioning changes
+  from pg_lake are supported. If another engine changes the schema, queries and writes fail
+  until the table is attached again.
+- Deletes and updates add position delete files rather than rewrite data files.
+
+When the catalog server has `enable_vended_credentials`, pg_lake reads and writes the files of
+an external table with the credentials the catalog vends for it, before the first write of each
+statement and again at commit, so the catalog has to vend credentials that allow writing to
+the table's location. In Polaris, that takes the `TABLE_WRITE_DATA` privilege on the table.
+pgduck_server then needs no credentials of its own for the table's storage.
+
+Files written for a commit that did not happen, because the catalog rejected it or the
+transaction failed, stay in object storage, as they do for other Iceberg writers. pg_lake does
+not remove orphan files, expire snapshots or compact these tables yet.
+
+Dropping the table only removes it from PostgreSQL.
 
 pg_lake reads manifests and manifest lists that are uncompressed or compressed with deflate
 (Iceberg's default, `gzip`) or snappy. A table whose manifests are compressed with zstd or
