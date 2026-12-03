@@ -145,9 +145,9 @@ DuckDB does not have. The engine has to return these columns in the declared typ
   computes with it. The first time a backend uses a zone on an engine, pg_lake sends
   `SET TimeZone = '<zone>'` followed by `SELECT current_setting('TimeZone')`, which has to
   answer with the zone, to check that the engine took it, and falls back to `UTC` with a
-  warning if it did not. An engine that does not support a zone has to ignore the `SET`, as
-  pgduck_server does, or reject it as an invalid value (SQLSTATE `22023`), as PostgreSQL
-  does; another error fails the query. Later connections that run a query add the zone that
+  warning if it did not. An engine that does not support a zone has to ignore the `SET`, or
+  reject it as an invalid value (SQLSTATE `22023`), as PostgreSQL does, or as not supported
+  (`0A000`), as pgduck_server does; another error fails the query. Later connections that run a query add the zone that
   the engine took as `-c TimeZone=<zone>` to their `options`, after the `options` of the
   server's `conninfo`, and send only the `SET` if the engine does not report that zone when
   the connection starts, as PostgreSQL does. An engine, or a connection pooler in front of
