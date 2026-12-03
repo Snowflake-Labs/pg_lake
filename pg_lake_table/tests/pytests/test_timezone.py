@@ -775,12 +775,11 @@ def test_timezone_not_set_for_file_work(s3, extension, with_default_location):
         conn.close()
 
 
-def test_timezone_not_set_when_matching_engine_default(
-    committed_timezone_tables, pgduck_conn
-):
+def test_timezone_asked_for_when_connecting(committed_timezone_tables, pgduck_conn):
     """
-    Connections skip SET TimeZone when the session zone has the same meaning
-    as pgduck_server's default (Etc/UTC in the test harness vs session UTC).
+    Connections ask pgduck_server for the session TimeZone when they start,
+    and pgduck_server sets it then, so pg_lake reads neither pgduck_server's
+    default (Etc/UTC in the test harness) nor the zone back.
     """
     assert run_query("SELECT current_setting('TimeZone')", pgduck_conn) == [["Etc/UTC"]]
     conn = open_pg_conn()
@@ -800,41 +799,26 @@ def test_timezone_not_set_when_matching_engine_default(
         return [row[0] for row in rows]
 
     try:
-        run_command("SET TimeZone = 'UTC'", conn)
         run_command(
             "CALL truncate_duckdb_logs(); CALL enable_logging('QueryLog');",
             pgduck_conn,
         )
 
-        # First query checks pgduck_server's default once and skips the SET.
-        run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-        first_queries = timezone_queries()
-        assert [q for q in first_queries if q.startswith("SET")] == []
-        assert first_queries == ["SELECT current_setting('TimeZone')"]
-
-        # Subsequent queries in UTC or equivalent fixed-offset names add no
-        # timezone round trips at all.
-        run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-        assert timezone_queries() == []
-
-        for zone in ("GMT", "+00:00"):
+        # UTC and its fixed-offset equivalents are asked for as UTC
+        query = "SELECT id, ts::date FROM {table} ORDER BY id"
+        for zone, engine_zone in [
+            ("UTC", "UTC"),
+            ("GMT", "UTC"),
+            ("+00:00", "UTC"),
+            ("Asia/Seoul", "Asia/Seoul"),
+            ("UTC", "UTC"),
+        ]:
             run_command(f"SET TimeZone = '{zone}'", conn)
-            run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-            assert timezone_queries() == []
+            expected = run_query(query.format(table="timezone_heap"), conn)
 
-        # A non-matching zone still sends SET TimeZone (with read-back once).
-        run_command("SET TimeZone = 'Asia/Seoul'", conn)
-        run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-        assert [q for q in timezone_queries() if q.startswith("SET")] == [
-            "SET TimeZone = 'Asia/Seoul'"
-        ]
-        run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-        assert timezone_queries() == ["SET TimeZone = 'Asia/Seoul'"]
-
-        # Switching back to UTC skips SET again.
-        run_command("SET TimeZone = 'UTC'", conn)
-        run_query("SELECT id, ts::date FROM timezone_ice ORDER BY id", conn)
-        assert timezone_queries() == []
+            for _ in range(2):
+                assert run_query(query.format(table="timezone_ice"), conn) == expected
+                assert timezone_queries() == [f"SET TimeZone = '{engine_zone}'"], zone
     finally:
         run_command(
             "CALL disable_logging(); CALL truncate_duckdb_logs();",

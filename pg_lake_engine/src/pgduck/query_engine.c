@@ -487,28 +487,14 @@ BuildExternalEngineConninfo(ForeignServer *server, List *userOptions,
 
 	PQconninfoFree(connOptions);
 
-	if (timeZoneName != NULL && (engineOptions != NULL || !namesService))
+	if (timeZoneName != NULL)
 	{
-		const char *baseOptions = engineOptions != NULL ? engineOptions : getenv("PGOPTIONS");
-		StringInfoData options;
+		char	   *timeZoneOptions = AddTimeZoneToConnectionOptions(engineOptions,
+																	 namesService,
+																	 timeZoneName);
 
-		initStringInfo(&options);
-
-		if (baseOptions != NULL && baseOptions[0] != '\0')
-			appendStringInfo(&options, "%s ", baseOptions);
-
-		appendStringInfoString(&options, "-c TimeZone=");
-
-		/* the engine splits options at white space, unless escaped */
-		for (const char *zoneChar = timeZoneName; *zoneChar != '\0'; zoneChar++)
-		{
-			if (*zoneChar == '\\' || isspace((unsigned char) *zoneChar))
-				appendStringInfoChar(&options, '\\');
-
-			appendStringInfoChar(&options, *zoneChar);
-		}
-
-		engineOptions = options.data;
+		if (timeZoneOptions != NULL)
+			engineOptions = timeZoneOptions;
 	}
 
 	if (engineOptions != NULL)
