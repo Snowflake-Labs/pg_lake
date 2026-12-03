@@ -62,9 +62,13 @@ SERVER analytics
 OPTIONS (schema_name 'main', table_name 'hits');
 ```
 
-A DuckDB fixed-size array, such as `INTEGER[3]`, is declared as a PostgreSQL array, such as
-`integer[]`, which has no fixed size. Partitions and tables created with `INHERITS` take their
-columns from their parent instead.
+Partitions and tables created with `INHERITS` take their columns from their parent instead.
+
+Columns of fixed-size array types, such as DuckDB's `INTEGER[3]`, are not supported, including
+inside a struct or map. PostgreSQL arrays have no fixed size, and the engine would not compare
+or combine such a column with an array of another size, as in `WHERE c = ARRAY[1, 2]`. A
+foreign table can instead read a view on the engine that casts the column to a list, such as
+`INTEGER[]`.
 
 ## Privileges
 

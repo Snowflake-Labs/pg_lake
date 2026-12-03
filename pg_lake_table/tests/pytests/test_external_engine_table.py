@@ -4,7 +4,6 @@ import socket
 import subprocess
 import threading
 import time
-from decimal import Decimal
 
 import psycopg2
 import pytest
@@ -586,19 +585,51 @@ def test_create_without_column_list(
         pgduck_conn.commit()
 
 
-def test_create_without_column_list_fixed_size_arrays(
+def test_create_without_column_list_refuses_fixed_size_arrays(
     superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
 ):
+    # the engine would compare and combine them as arrays of their size
+    for column_type in [
+        "INTEGER[3]",
+        "INTEGER[2][]",
+        "INTEGER[][2]",
+        "STRUCT(x INTEGER[2])",
+        "STRUCT(x INTEGER)[2]",
+        "MAP(VARCHAR, INTEGER[2])",
+    ]:
+        run_command(
+            f"CREATE TABLE {ENGINE_SCHEMA}.fixed_array (c {column_type})", pgduck_conn
+        )
+        pgduck_conn.commit()
+
+        try:
+            error = run_command(
+                f"""CREATE FOREIGN TABLE ext_engine.fixed_array ()
+                        SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_array')""",
+                superuser_conn,
+                raise_error=False,
+            )
+            assert (
+                f'type {column_type} of column "c" is not supported' in error
+            ), column_type
+            superuser_conn.rollback()
+        finally:
+            run_command(f"DROP TABLE {ENGINE_SCHEMA}.fixed_array", pgduck_conn)
+            pgduck_conn.commit()
+
+    # but not lists, nor brackets in a field name or an ENUM value, and a view
+    # on the engine that casts a fixed-size array to a list can be read
     run_command(
         f"""
         CREATE TABLE {ENGINE_SCHEMA}.fixed_arrays (
-            ints INTEGER[3], prices DECIMAL(10,2)[2], lists INTEGER[2][],
-            s STRUCT(x INTEGER[2]), structs STRUCT(x INTEGER)[2],
-            m MAP(VARCHAR, INTEGER[2]), maps MAP(VARCHAR, INTEGER)[2]);
+            ints INTEGER[3], lists INTEGER[][], maps MAP(VARCHAR, INTEGER)[],
+            s STRUCT("x[2]" INTEGER), e ENUM('a[1]', 'b'));
         INSERT INTO {ENGINE_SCHEMA}.fixed_arrays VALUES (
-            [1, 2, 3], [1.50, 2.25], [[1, 2], [3, 4]],
-            {{'x': [5, 6]}}, [{{'x': 7}}, {{'x': 8}}],
-            MAP {{'k': [9, 10]}}, [MAP {{'k': 1}}, MAP {{'j': 2}}]);
+            [1, 2, 3], [[1, 2], [3, 4]], [MAP {{'k': 1}}, MAP {{'j': 2}}],
+            {{'x[2]': 5}}, 'a[1]');
+        CREATE VIEW {ENGINE_SCHEMA}.fixed_arrays_as_lists AS
+            SELECT ints::INTEGER[] AS ints, lists, maps, s, e
+            FROM {ENGINE_SCHEMA}.fixed_arrays;
     """,
         pgduck_conn,
     )
@@ -607,7 +638,7 @@ def test_create_without_column_list_fixed_size_arrays(
     run_command(
         f"""
         CREATE FOREIGN TABLE ext_engine.fixed_arrays ()
-            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_arrays');
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_arrays_as_lists');
         GRANT SELECT ON ext_engine.fixed_arrays TO {app_user};
     """,
         superuser_conn,
@@ -623,33 +654,41 @@ def test_create_without_column_list_fixed_size_arrays(
         )
         types = dict(columns)
         assert types["ints"] == "integer[]"
-        assert types["prices"] == "numeric(10,2)[]"
         assert types["lists"] == "integer[]"
-        assert types["structs"].endswith("[]") and types["maps"].endswith("[]")
-        assert not types["s"].endswith("[]") and not types["m"].endswith("[]")
+        assert types["maps"].endswith("[]")
+        assert not types["s"].endswith("[]")
 
         for full_pushdown in [True, False]:
             set_full_pushdown(full_pushdown, pg_conn)
 
-            query = "SELECT ints, prices, lists, s, structs, m, maps FROM ext_engine.fixed_arrays"
+            query = "SELECT ints, lists, maps, s, e FROM ext_engine.fixed_arrays"
             assert run_query(query, pg_conn) == [
                 [
                     [1, 2, 3],
-                    [Decimal("1.50"), Decimal("2.25")],
                     [[1, 2], [3, 4]],
-                    '("{5,6}")',
-                    "{(7),(8)}",
-                    r'{"(k,\"{9,10}\")"}',
                     r'{"{\"(k,1)\"}","{\"(j,2)\"}"}',
+                    "(5)",
+                    "a[1]",
                 ]
             ], full_pushdown
+
+            query = "SELECT ints FROM ext_engine.fixed_arrays WHERE ints = ARRAY[1, 2]"
+            assert run_query(query, pg_conn) == [], full_pushdown
+
+            query = """SELECT ints FROM ext_engine.fixed_arrays
+                       UNION ALL SELECT ARRAY[9, 9] ORDER BY 1"""
+            assert run_query(query, pg_conn) == [[[1, 2, 3]], [[9, 9]]], full_pushdown
 
         pg_conn.rollback()
     finally:
         rollback(pg_conn, superuser_conn)
         run_command("DROP FOREIGN TABLE ext_engine.fixed_arrays", superuser_conn)
         superuser_conn.commit()
-        run_command(f"DROP TABLE {ENGINE_SCHEMA}.fixed_arrays", pgduck_conn)
+        run_command(
+            f"""DROP VIEW {ENGINE_SCHEMA}.fixed_arrays_as_lists;
+                DROP TABLE {ENGINE_SCHEMA}.fixed_arrays""",
+            pgduck_conn,
+        )
         pgduck_conn.commit()
 
 

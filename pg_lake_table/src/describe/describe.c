@@ -276,6 +276,18 @@ DescribeColumnsForExternalEngineTable(Oid serverId, List *tableOptions)
 						 errdetail("Column names are limited to %d bytes.",
 								   NAMEDATALEN - 1)));
 
+			if (ContainsFixedSizeArrayType(columnType))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("type %s of column \"%s\" is not supported",
+								columnType, columnName),
+						 errdetail("PostgreSQL arrays have no fixed size, and the engine "
+								   "would not compare or combine the column with "
+								   "arrays of other sizes."),
+						 errhint("Read the table through a view on the engine that "
+								 "casts the column to a type with lists instead, "
+								 "such as INTEGER[] for INTEGER[3].")));
+
 			Oid			typeId = GetOrCreatePGTypeForDuckDBTypeName(columnType, &typeMod);
 
 			if (typeId == InvalidOid)

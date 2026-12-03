@@ -778,6 +778,39 @@ IsArrayType(const char *typeName)
 
 
 /*
+ * ContainsFixedSizeArrayType returns whether the DuckDB type name has a
+ * fixed-size array, such as INTEGER[3], at any depth. Brackets in the quoted
+ * name of a struct field or in an ENUM value do not count.
+ */
+bool
+ContainsFixedSizeArrayType(const char *typeName)
+{
+	char		quote = '\0';
+
+	for (const char *position = typeName; *position != '\0'; position++)
+	{
+		if (quote != '\0')
+		{
+			if (*position != quote)
+				continue;
+
+			/* a doubled quote stands for itself */
+			if (position[1] == quote)
+				position++;
+			else
+				quote = '\0';
+		}
+		else if (*position == '"' || *position == '\'')
+			quote = *position;
+		else if (*position == '[' && isdigit((unsigned char) position[1]))
+			return true;
+	}
+
+	return false;
+}
+
+
+/*
  * SkipArrayTypeSuffix returns the position after the "[]" of a DuckDB list or
  * the "[n]" of a fixed-size array at the start of the given string, or NULL
  * if there is none. PostgreSQL arrays have no fixed size, so both become one.
