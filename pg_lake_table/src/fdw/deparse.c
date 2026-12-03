@@ -95,6 +95,8 @@ typedef struct foreign_glob_cxt
 	RelOptInfo *foreignrel;		/* the foreign relation we are planning for */
 	Relids		relids;			/* relids of base relations in the underlying
 								 * scan */
+	bool		under_case;		/* whether we are in a CASE, which PostgreSQL
+								 * evaluates only in part */
 } foreign_glob_cxt;
 
 /*
@@ -288,6 +290,7 @@ is_foreign_expr(PlannerInfo *root,
 		glob_cxt.relids = fpinfo->outerrel->relids;
 	else
 		glob_cxt.relids = baserel->relids;
+	glob_cxt.under_case = false;
 	loc_cxt.collation = InvalidOid;
 	loc_cxt.state = FDW_COLLATE_NONE;
 	if (!foreign_expr_walker((Node *) expr, &glob_cxt, &loc_cxt, NULL))
@@ -741,6 +744,13 @@ foreign_expr_walker(Node *node,
 				foreign_loc_cxt arg_cxt;
 				foreign_loc_cxt tmp_cxt;
 				ListCell   *lc;
+				bool		under_case = glob_cxt->under_case;
+
+				/*
+				 * A false return below rejects the whole expression, so only
+				 * a successful walk needs to restore under_case.
+				 */
+				glob_cxt->under_case = true;
 
 				/*
 				 * Recurse to CASE's arg expression, if any.  Its collation
@@ -808,6 +818,8 @@ foreign_expr_walker(Node *node,
 				if (!foreign_expr_walker((Node *) ce->defresult,
 										 glob_cxt, &inner_cxt, case_arg_cxt))
 					return false;
+
+				glob_cxt->under_case = under_case;
 
 				/*
 				 * Detect whether node is introducing a collation not derived
@@ -1036,8 +1048,11 @@ foreign_expr_walker(Node *node,
 
 				if (OidIsValid(GetIOCastNestedType(coerceExpr)))
 				{
-					/* computed in PostgreSQL and sent as a parameter */
-					if (!IsComputableIOCast(coerceExpr))
+					/*
+					 * computed in PostgreSQL and sent as a parameter, but not
+					 * in a CASE, where PostgreSQL might not run it at all
+					 */
+					if (!IsComputableIOCast(coerceExpr) || glob_cxt->under_case)
 						return false;
 
 					/* collation rules same as Param */
@@ -3217,6 +3232,7 @@ deparseCoerceViaIO(CoerceViaIO *node, deparse_expr_cxt *context)
 	/* foreign_expr_walker only lets through the ones we compute */
 	if (OidIsValid(GetIOCastNestedType(node)))
 	{
+		Assert(IsComputableIOCast(node));
 		deparseAsRemoteParam((Expr *) node, context);
 		return;
 	}

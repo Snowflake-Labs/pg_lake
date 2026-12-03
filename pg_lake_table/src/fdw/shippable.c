@@ -892,6 +892,10 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
  * can be computed in PostgreSQL when a scan starts, and sent to DuckDB as a
  * value: its argument has no columns and no values that change from row to
  * row or within the query, and only the query's own parameters.
+ *
+ * Computed then, a cast of an invalid value fails even if no row reaches it,
+ * so the callers leave one in a CASE or COALESCE, which PostgreSQL evaluates
+ * only in part, to PostgreSQL.
  */
 bool
 IsComputableIOCast(CoerceViaIO *coerceExpr)

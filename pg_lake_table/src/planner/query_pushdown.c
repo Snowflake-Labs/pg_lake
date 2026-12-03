@@ -91,6 +91,12 @@ typedef struct IsShippableContext
 	/* whether set-returning functions are allowed in the current subtree */
 	bool		srfAllowed;
 
+	/*
+	 * whether the current subtree is in a CASE or COALESCE, which PostgreSQL
+	 * evaluates only in part
+	 */
+	bool		underCaseOrCoalesce;
+
 	/* whether the current query has unnest (special case in DuckDB) */
 	bool		hasUnnest;
 
@@ -113,6 +119,21 @@ typedef struct IsShippableContext
 	QueryEngine queryEngine;
 	bool		hasQueryEngine;
 }			IsShippableContext;
+
+typedef struct ComputeIOCastsContext
+{
+	/* the scan, with whose parameters the casts are computed */
+	PlanState  *planState;
+
+	/* EXPLAIN without ANALYZE, where the casts become parameters */
+	bool		explainOnly;
+
+	/* the number of the next such parameter */
+	int			nextParamId;
+
+	/* the types of those parameters */
+	List	   *paramTypes;
+}			ComputeIOCastsContext;
 
 
 static PlannedStmt *LakeTablePlanner(Query *parse, const char *queryString,
@@ -147,8 +168,10 @@ static void QueryPushdownExplainScan(CustomScanState *node, List *ancestors,
 static void RemoveUnusedParametersFromList(Query *query, ParamListInfo paramList);
 static bool FindAllParams(Node *node, List **allParams);
 static bool ContainsComputableIOCast(Node *node, void *context);
-static Node *ComputeIOCastsMutator(Node *node, PlanState *planState);
+static Node *ComputeIOCastsMutator(Node *node, ComputeIOCastsContext * context);
 static Node *ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState);
+static ParamListInfo AddNullParameters(ParamListInfo paramList, List *queryParams,
+									   int lastParamId, List *paramTypes);
 static List *CreateInternalCustomScanTargetList(List *existingTargetlist);
 static List *CreateCustomScanOutputTargetList(List *customScanTargetList);
 static void TryRecordNotShippableObject(IsShippableContext * context, Oid objectId,
@@ -673,9 +696,11 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 
 	/*
 	 * We compute a text cast of a nested type that does not depend on the
-	 * rows when the scan starts, so only its result has to be shippable.
+	 * rows when the scan starts, so only its result has to be shippable. Not
+	 * in a CASE or COALESCE, where PostgreSQL might not run it at all.
 	 */
-	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
+	if (IsA(node, CoerceViaIO) && !context->underCaseOrCoalesce &&
+		IsComputableIOCast((CoerceViaIO *) node))
 	{
 		bool		notShippable = ExpressionHasCollation(node, context);
 
@@ -968,6 +993,20 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 
 		TryRecordNotShippableObject(context, GeometryTypeId(), TypeRelationId,
 									NOT_SHIPPABLE_TYPE);
+	}
+
+	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr))
+	{
+		bool		underCaseOrCoalesce = context->underCaseOrCoalesce;
+
+		context->underCaseOrCoalesce = true;
+
+		bool		notShippable = expression_tree_walker(node,
+														  ProcessNotShippableExpressionWalker,
+														  context);
+
+		context->underCaseOrCoalesce = underCaseOrCoalesce;
+		return notShippable;
 	}
 
 	return expression_tree_walker(node,
@@ -1577,14 +1616,6 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	QueryPushdownScanState *scanState = (QueryPushdownScanState *) node;
 	List	   *relationRestrictionsList = scanState->restrictionsList;
 
-	if (scanState->computesIOCasts)
-	{
-		Node	   *computedQuery = ComputeIOCastsMutator(copyObject((Node *) scanState->query),
-														  &node->ss.ps);
-
-		scanState->query = RewriteQueryTreeForPGDuck((Query *) computedQuery);
-	}
-
 	/* copyParamList forces to fetch dynamic parameters */
 	ParamListInfo paramListInfo = copyParamList(estate->es_param_list_info);
 
@@ -1593,6 +1624,34 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 * files are pruned with a list that the renumbering below leaves alone.
 	 */
 	ParamListInfo planParamListInfo = copyParamList(paramListInfo);
+
+	if (scanState->computesIOCasts)
+	{
+		List	   *queryParams = NIL;
+		int			lastParamId = paramListInfo != NULL ? paramListInfo->numParams : 0;
+		ListCell   *paramCell = NULL;
+
+		FindAllParams((Node *) scanState->query, &queryParams);
+
+		foreach(paramCell, queryParams)
+			lastParamId = Max(lastParamId, ((Param *) lfirst(paramCell))->paramid);
+
+		ComputeIOCastsContext context = {
+			.planState = &node->ss.ps,
+			.explainOnly = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0,
+			.nextParamId = lastParamId + 1,
+			.paramTypes = NIL
+		};
+		Node	   *computedQuery = ComputeIOCastsMutator(copyObject((Node *) scanState->query),
+														  &context);
+
+		/* the casts of EXPLAIN without ANALYZE are parameters without values */
+		if (context.paramTypes != NIL)
+			paramListInfo = AddNullParameters(paramListInfo, queryParams,
+											  lastParamId, context.paramTypes);
+
+		scanState->query = RewriteQueryTreeForPGDuck((Query *) computedQuery);
+	}
 
 	/* in some scenarios, we modify the query */
 	Query	   *scanQuery = copyObject(scanState->query);
@@ -2042,42 +2101,51 @@ ContainsComputableIOCast(Node *node, void *context)
 /*
  * ComputeIOCastsMutator replaces the text casts of a query that
  * IsComputableIOCast accepts with their values, which DuckDB then gets as
- * constants in its own format.
+ * constants in its own format. EXPLAIN without ANALYZE runs nothing, so
+ * there they become parameters, numbered from context->nextParamId.
  */
 static Node *
-ComputeIOCastsMutator(Node *node, PlanState *planState)
+ComputeIOCastsMutator(Node *node, ComputeIOCastsContext * context)
 {
 	if (node == NULL)
 		return NULL;
 
 	if (IsA(node, Query))
 		return (Node *) query_tree_mutator((Query *) node, ComputeIOCastsMutator,
-										   planState, 0);
+										   context, 0);
 
 	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
-		return ComputeIOCast((CoerceViaIO *) node, planState);
+	{
+		CoerceViaIO *coerceExpr = (CoerceViaIO *) node;
 
-	return expression_tree_mutator(node, ComputeIOCastsMutator, planState);
+		if (!context->explainOnly)
+			return ComputeIOCast(coerceExpr, context->planState);
+
+		Param	   *param = makeNode(Param);
+
+		param->paramkind = PARAM_EXTERN;
+		param->paramid = context->nextParamId++;
+		param->paramtype = coerceExpr->resulttype;
+		param->paramtypmod = -1;
+		param->paramcollid = coerceExpr->resultcollid;
+		param->location = -1;
+		context->paramTypes = lappend_oid(context->paramTypes, param->paramtype);
+
+		return (Node *) param;
+	}
+
+	return expression_tree_mutator(node, ComputeIOCastsMutator, context);
 }
 
 
 /*
  * ComputeIOCast computes a text cast with the parameters of the query, and
- * returns its value as a Const. EXPLAIN without parameter values, as with
- * GENERIC_PLAN, gets a NULL instead.
+ * returns its value as a Const.
  */
 static Node *
 ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState)
 {
 	EState	   *estate = planState->state;
-	List	   *params = NIL;
-
-	FindAllParams((Node *) coerceExpr, &params);
-
-	if (params != NIL && estate->es_param_list_info == NULL)
-		return (Node *) makeNullConst(coerceExpr->resulttype, -1,
-									  coerceExpr->resultcollid);
-
 	ExprState  *exprState = ExecPrepareExpr((Expr *) copyObject(coerceExpr), estate);
 	bool		isNull = false;
 	Datum		value = ExecEvalExprSwitchContext(exprState, planState->ps_ExprContext,
@@ -2092,6 +2160,58 @@ ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState)
 
 	return (Node *) makeConst(coerceExpr->resulttype, -1, coerceExpr->resultcollid,
 							  typeLength, value, isNull, typeByValue);
+}
+
+
+/*
+ * AddNullParameters returns a copy of paramList that goes on after
+ * lastParamId with NULL parameters of paramTypes. The parameters of the query
+ * that paramList has no values for, as in EXPLAIN (GENERIC_PLAN), are NULL
+ * too.
+ */
+static ParamListInfo
+AddNullParameters(ParamListInfo paramList, List *queryParams, int lastParamId,
+				  List *paramTypes)
+{
+	int			numParams = lastParamId + list_length(paramTypes);
+	ParamListInfo newParamList = makeParamList(numParams);
+	ListCell   *paramCell = NULL;
+
+	for (int paramIndex = 0; paramIndex < numParams; paramIndex++)
+	{
+		ParamExternData *param = &newParamList->params[paramIndex];
+
+		if (paramList != NULL && paramIndex < paramList->numParams)
+		{
+			*param = paramList->params[paramIndex];
+			continue;
+		}
+
+		param->value = (Datum) 0;
+		param->isnull = true;
+
+		if (paramIndex >= lastParamId)
+		{
+			param->pflags = PARAM_FLAG_CONST;
+			param->ptype = list_nth_oid(paramTypes, paramIndex - lastParamId);
+		}
+		else
+		{
+			param->pflags = 0;
+			param->ptype = InvalidOid;
+		}
+	}
+
+	foreach(paramCell, queryParams)
+	{
+		Param	   *queryParam = (Param *) lfirst(paramCell);
+		ParamExternData *param = &newParamList->params[queryParam->paramid - 1];
+
+		if (param->ptype == InvalidOid)
+			param->ptype = queryParam->paramtype;
+	}
+
+	return newParamList;
 }
 
 
