@@ -4,6 +4,7 @@ source catalog reads from the right field of each data file."""
 
 import json
 import uuid
+from decimal import Decimal
 
 import pyarrow
 import pyarrow.parquet
@@ -11,6 +12,7 @@ import pytest
 from pyarrow import fs
 from pyiceberg.schema import Schema
 from pyiceberg.types import (
+    DecimalType,
     IntegerType,
     ListType,
     LongType,
@@ -296,6 +298,51 @@ def test_promoted_struct_field(rest_namespace):
     create_pg_table(namespace, pg_conn)
 
     assert run_query(f'SELECT (s).n FROM "{namespace}".t', pg_conn) == [[7]]
+
+
+def test_decimal_fields_in_a_struct_and_a_list_of_structs(rest_namespace):
+    """The type made for a struct keeps the precision and scale of its decimal
+    fields, so the column matches the catalog's schema."""
+    namespace, catalog, pg_conn = rest_namespace
+    table = catalog.create_table(
+        f"{namespace}.t",
+        schema=Schema(
+            id_field(),
+            NestedField(
+                2,
+                "s",
+                StructType(NestedField(3, "d", DecimalType(10, 6))),
+                required=False,
+            ),
+            NestedField(
+                4,
+                "l",
+                ListType(
+                    5,
+                    StructType(NestedField(6, "d", DecimalType(12, 2))),
+                    element_required=False,
+                ),
+                required=False,
+            ),
+        ),
+    )
+    table.append(
+        rows(
+            table,
+            [
+                {
+                    "id": 1,
+                    "s": {"d": Decimal("3.141592")},
+                    "l": [{"d": Decimal("12.34")}],
+                }
+            ],
+        )
+    )
+    create_pg_table(namespace, pg_conn)
+
+    assert run_query(f'SELECT (s).d, (l[1]).d FROM "{namespace}".t', pg_conn) == [
+        [Decimal("3.141592"), Decimal("12.34")]
+    ]
 
 
 @pytest.fixture
