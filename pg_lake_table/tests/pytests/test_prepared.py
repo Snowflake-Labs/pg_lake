@@ -376,6 +376,113 @@ def test_null_after_a_value(pg_conn, with_default_location, extension, s3):
         pg_conn.commit()
 
 
+def test_parameters_after_an_unused_one(pg_conn, with_default_location, extension, s3):
+    # a pushed-down query is sent without the parameters it does not use, and
+    # the ones after them are renumbered, while its data files are pruned with
+    # the numbers of the plan
+    run_command(
+        """
+        CREATE TABLE prep_unused (id int) USING iceberg;
+        INSERT INTO prep_unused VALUES (1), (2);
+        INSERT INTO prep_unused VALUES (101), (102);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    try:
+        for pushdown in ["on", "off"]:
+            for plan_cache_mode in ["force_custom_plan", "force_generic_plan"]:
+                context = (pushdown, plan_cache_mode)
+                run_command(
+                    f"""
+                    SET pg_lake_table.enable_full_query_pushdown TO {pushdown};
+                    SET plan_cache_mode TO {plan_cache_mode};
+                    PREPARE p (int, int, int) AS
+                        SELECT id FROM prep_unused WHERE id > $2 AND id < $3 ORDER BY id;
+                    """,
+                    pg_conn,
+                )
+
+                result = run_query("EXECUTE p(0, 0, 1000)", pg_conn)
+                assert [row[0] for row in result] == [1, 2, 101, 102], context
+                result = run_query("EXECUTE p(0, 100, 1000)", pg_conn)
+                assert [row[0] for row in result] == [101, 102], context
+
+                explain = run_query(
+                    "EXPLAIN (VERBOSE) EXECUTE p(0, 100, 1000)", pg_conn
+                )
+                scan = "Query Pushdown" if pushdown == "on" else "Foreign Scan"
+                assert scan in str(explain), context
+                assert "Data Files Scanned: 1" in str(explain), context
+
+                run_command("DEALLOCATE p", pg_conn)
+                pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        run_command(
+            """
+            RESET pg_lake_table.enable_full_query_pushdown;
+            RESET plan_cache_mode;
+            DROP TABLE prep_unused;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+
+def test_parameters_with_a_row_subquery(pg_conn, with_default_location, extension, s3):
+    # the subquery's output columns are parameters of another kind, numbered
+    # from 1 as well: with fewer parameters of the query than columns, and with
+    # an unused $1, so that the query's $2 is renumbered and theirs are not
+    run_command(
+        """
+        CREATE TABLE prep_rows (id int) USING iceberg;
+        INSERT INTO prep_rows VALUES (1), (2);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    try:
+        for pushdown in ["on", "off"]:
+            for plan_cache_mode in ["force_custom_plan", "force_generic_plan"]:
+                for param_types, param, values in [
+                    ("int", "$1", "1"),
+                    ("int, int", "$2", "0, 1"),
+                ]:
+                    context = (pushdown, plan_cache_mode, param)
+                    run_command(
+                        f"""
+                        SET pg_lake_table.enable_full_query_pushdown TO {pushdown};
+                        SET plan_cache_mode TO {plan_cache_mode};
+                        PREPARE p ({param_types}) AS
+                            SELECT id FROM prep_rows
+                            WHERE (id, id) IN (SELECT id, id FROM prep_rows)
+                              AND id > {param}
+                            ORDER BY id;
+                        """,
+                        pg_conn,
+                    )
+
+                    result = run_query(f"EXECUTE p({values})", pg_conn)
+                    assert [row[0] for row in result] == [2], context
+
+                    run_command("DEALLOCATE p", pg_conn)
+                    pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        run_command(
+            """
+            RESET pg_lake_table.enable_full_query_pushdown;
+            RESET plan_cache_mode;
+            DROP TABLE prep_rows;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+
 def test_use_same_parameters_multiple_times(
     pg_conn, with_default_location, extension, s3, request
 ):

@@ -178,7 +178,7 @@ typedef struct QueryPushdownScanState
 {
 	CustomScanState customScanState;
 
-	/* query to execute */
+	/* query to execute, with its parameters renumbered once the scan begins */
 	Query	   *query;
 	List	   *restrictionsList;
 	char	   *queryString;
@@ -200,7 +200,10 @@ typedef struct QueryPushdownScanState
 	PGDuckConnection *connection;
 	char	  **receivedValues;
 
+	/* the parameters, numbered as in the plan, which the restrictions use */
 	ParamListInfo paramListInfo;
+
+	/* the values of the parameters, numbered as in the query that is sent */
 	int			numParams;
 	const char **parameterValues;
 }			QueryPushdownScanState;
@@ -1548,6 +1551,12 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	/* copyParamList forces to fetch dynamic parameters */
 	ParamListInfo paramListInfo = copyParamList(estate->es_param_list_info);
 
+	/*
+	 * The restrictions number the parameters as the plan does, so the data
+	 * files are pruned with a list that the renumbering below leaves alone.
+	 */
+	ParamListInfo planParamListInfo = copyParamList(paramListInfo);
+
 	/* in some scenarios, we modify the query */
 	Query	   *scanQuery = copyObject(scanState->query);
 
@@ -1557,6 +1566,9 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 */
 	if (paramListInfo != NULL && paramListInfo->numParams != 0)
 		RemoveUnusedParametersFromList(scanQuery, paramListInfo);
+
+	/* EXPLAIN shows the query with the parameters it is sent with */
+	scanState->query = copyObject(scanQuery);
 
 	/*
 	 * For INSERT..SELECT, we transform the query into a SELECT whose results
@@ -1598,7 +1610,7 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 * needs no push of its own.
 	 */
 	PgLakeScanSnapshot *snapshot =
-		CreatePgLakeScanSnapshot(rteList, relationRestrictionsList, paramListInfo,
+		CreatePgLakeScanSnapshot(rteList, relationRestrictionsList, planParamListInfo,
 								 includeChildren, InvalidOid);
 
 	bool		explainRequested = eflags & EXEC_FLAG_EXPLAIN_ONLY;
@@ -1637,7 +1649,7 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	scanState->attributeInputMetadata = TupleDescGetAttInMetadata(tupleDesc);
 	scanState->estate = estate;
 	scanState->receivedValues = (char **) palloc0(tupleDesc->natts * sizeof(char *));
-	scanState->paramListInfo = paramListInfo;
+	scanState->paramListInfo = planParamListInfo;
 	scanState->numParams = 0;
 	scanState->parameterValues = 0;
 
@@ -2042,7 +2054,8 @@ RemoveUnusedParametersFromList(Query *query, ParamListInfo paramList)
 
 /*
  * FindAllParams walks through the query tree and finds all Param
- * nodes.
+ * nodes of the query's parameters. Those of other kinds, such as the output
+ * columns of a sublink, have their own numbers.
  */
 static bool
 FindAllParams(Node *node, List **allParams)
@@ -2059,7 +2072,7 @@ FindAllParams(Node *node, List **allParams)
 								 allParams,
 								 0);
 	}
-	else if (IsA(node, Param))
+	else if (IsA(node, Param) && ((Param *) node)->paramkind == PARAM_EXTERN)
 	{
 		Param	   *param = (Param *) node;
 
