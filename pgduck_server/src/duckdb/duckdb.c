@@ -1213,6 +1213,19 @@ duckdb_session_prepared_nparams(DuckDBSession * duckSession)
 
 
 /*
+ * duckdb_session_prepared_is_set returns whether the current prepared
+ * statement is a SET or a RESET.
+ */
+bool
+duckdb_session_prepared_is_set(DuckDBSession * duckSession)
+{
+	return duckSession->duckPreparedStatement != NULL &&
+		duckdb_prepared_statement_type(duckSession->duckPreparedStatement) ==
+		DUCKDB_STATEMENT_TYPE_SET;
+}
+
+
+/*
  * duckdb_session_bind_varchar sets the value of a parameter in the current
  * prepared statement.
  *

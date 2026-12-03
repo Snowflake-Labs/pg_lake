@@ -83,6 +83,7 @@ extern DuckDBStatus duckdb_session_prepare(DuckDBSession * duckSession,
 										   const char *queryString,
 										   char **errorMessage);
 extern int	duckdb_session_prepared_nparams(DuckDBSession * session);
+extern bool duckdb_session_prepared_is_set(DuckDBSession * duckSession);
 extern DuckDBStatus duckdb_session_bind_varchar(DuckDBSession * duckSession,
 												int paramNumber, const char *value,
 												char **errorMessage);

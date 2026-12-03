@@ -123,7 +123,6 @@ static int	process_bind_message(PGSession * pgSession, StringInfo inputMessage);
 static int	process_execute_message(PGSession * pgSession, StringInfo inputMessage);
 
 static bool is_transmit_query(const char *queryString);
-static bool is_set_or_reset_command(const char *queryString);
 static const char *parse_transmit_prefix(const char *queryString,
 										 ResponseFormat * responseFormat);
 
@@ -424,11 +423,10 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 	{
 		/*
 		 * We have completed query in duckdb_session_run_command() for success
-		 * cases, nothing to do left but to report a TimeZone that the command
-		 * may have changed, then wait for the next query.
+		 * cases, nothing to do left but to report a TimeZone that any of its
+		 * statements may have changed, then wait for the next query.
 		 */
-		if (is_set_or_reset_command(queryString) &&
-			!IsOK(pgsession_report_timezone(pgSession)))
+		if (!IsOK(pgsession_report_timezone(pgSession)))
 			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
@@ -442,6 +440,10 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 		/* we report the error above, but need to terminate afterwards */
 		if (IS_FATAL_DUCKDB_STATUS(status))
 			exit(EXIT_FAILURE);
+
+		/* a statement before the one that failed may have changed it */
+		if (IsOK(sentErrorMsg) && !IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 
 		return sentErrorMsg;
 	}
@@ -869,7 +871,10 @@ process_execute_message(PGSession * pgSession, StringInfo inputMessage)
 
 	if (status == DUCKDB_SUCCESS)
 	{
-		/* all good, continue below */
+		/* a prepared statement is one statement, so only a SET changes it */
+		if (duckdb_session_prepared_is_set(&pgSession->duckSession) &&
+			!IsOK(pgsession_report_timezone(pgSession)))
+			return COMM_ERROR;
 	}
 	else if (IS_REPORTABLE_DUCKDB_ERROR(status))
 	{
@@ -1229,7 +1234,9 @@ pgsession_report_timezone(PGSession * pgSession)
 		return OK;
 	}
 
-	pg_free(pgSession->reportedTimeZone);
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
+
 	pgSession->reportedTimeZone = timeZoneName;
 
 	return pgsession_send_parameter_status(pgSession, "TimeZone", timeZoneName);
@@ -1311,7 +1318,9 @@ pgsession_destroy(PGSession * pgSession)
 {
 	pg_free(pgSession->pqSendBuffer);
 	pg_free(pgSession->startupTimeZone);
-	pg_free(pgSession->reportedTimeZone);
+
+	if (pgSession->reportedTimeZone != NULL)
+		pfree(pgSession->reportedTimeZone);
 
 	/*
 	 * Clear the connection in the thread pool before disconnecting it, so
@@ -1349,30 +1358,6 @@ pgsession_prepared_statement_deallocate(PGSession * pgSession)
 
 		pgSession->pgSessionPreparedStmt.state = PREPARED_STATEMENT_INVALID;
 	}
-}
-
-
-/*
- * is_set_or_reset_command returns whether the query string starts with a SET
- * or RESET command.
- */
-static bool
-is_set_or_reset_command(const char *queryString)
-{
-	while (isspace((unsigned char) *queryString))
-		queryString++;
-
-	for (int keywordIndex = 0; keywordIndex < 2; keywordIndex++)
-	{
-		const char *keyword = keywordIndex == 0 ? "SET" : "RESET";
-		size_t		keywordLength = strlen(keyword);
-
-		if (pg_strncasecmp(queryString, keyword, keywordLength) == 0 &&
-			isspace((unsigned char) queryString[keywordLength]))
-			return true;
-	}
-
-	return false;
 }
 
 

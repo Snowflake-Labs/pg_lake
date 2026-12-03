@@ -1,6 +1,10 @@
+import socket
+from pathlib import Path
+
 import psycopg2
 import pytest
 from utils_pytest import *
+from utils_protocol import *
 
 
 def connect(options=None):
@@ -85,3 +89,51 @@ def test_set_reports_timezone(pgduck_server, default_timezone):
             assert current_timezone(conn) != "Asia/Tokyo"
     finally:
         conn.close()
+
+
+def test_set_after_another_statement_reports_timezone(pgduck_server, default_timezone):
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT 1; SET TimeZone = 'Asia/Tokyo'")
+        assert conn.get_parameter_status("TimeZone") == "Asia/Tokyo"
+    finally:
+        conn.close()
+
+
+def test_set_before_a_failing_statement_reports_timezone(
+    pgduck_server, default_timezone
+):
+    # the SET has run when the statement after it fails
+    conn = connect()
+    try:
+        with conn.cursor() as cur:
+            with pytest.raises(psycopg2.Error):
+                cur.execute(
+                    "SELECT 1; SET TimeZone = 'Asia/Tokyo'; SELECT * FROM no_such_table"
+                )
+        assert conn.get_parameter_status("TimeZone") == "Asia/Tokyo"
+        assert current_timezone(conn) == "Asia/Tokyo"
+    finally:
+        conn.close()
+
+
+def test_extended_protocol_set_reports_timezone(pgduck_server, default_timezone):
+    socket_path = str(
+        Path(server_params.PGDUCK_UNIX_DOMAIN_PATH)
+        / f".s.PGSQL.{server_params.PGDUCK_PORT}"
+    )
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        s.settimeout(5)
+        s.connect(socket_path)
+        send_startup_message(s)
+        read_until(s, "Z")
+
+        send_parse_message(s, "SET TimeZone = 'Asia/Tokyo'")
+        send_bind_message(s)
+        send_execute_message(s)
+        send_sync_message(s)
+        statuses = [payload for msg, payload in read_until(s, "Z") if msg == "S"]
+        assert b"TimeZone\x00Asia/Tokyo\x00" in statuses
+
+        send_termination(s)
