@@ -41,14 +41,42 @@ typedef struct PGDuckConnection
 	/* foreign server of an external query engine, NULL for pgduck_server */
 	char	   *serverName;
 
+	/*
+	 * TimeZone that an external query engine runs the commands of the
+	 * connection in, as far as we know, or NULL
+	 */
+	char	   *timeZoneName;
+
 }			PGDuckConnection;
+
+/* a cached connection to an external query engine */
+typedef struct QueryEngineConnectionInfo
+{
+	Oid			serverId;
+	Oid			userId;
+
+	/* false once the server or user mapping changed */
+	bool		valid;
+
+	bool		inUse;
+}			QueryEngineConnectionInfo;
 
 extern PGDLLEXPORT PGDuckConnection * GetPGDuckConnection(void);
 extern PGDLLEXPORT PGDuckConnection * GetPGDuckConnectionWithSessionTimeZone(void);
 extern PGDLLEXPORT PGDuckConnection * TryGetPGDuckConnection(char **errorMessage);
 extern PGDLLEXPORT PGDuckConnection * TryGetPGDuckConnectionWithConninfo(const char *conninfo,
 																		 const char *serverName,
+																		 Oid serverId,
+																		 Oid userId,
+																		 Oid userMappingId,
 																		 char **errorMessage);
+extern PGDLLEXPORT PGDuckConnection * TakeCachedQueryEngineConnection(Oid serverId,
+																	  Oid userId,
+																	  Oid userMappingId,
+																	  bool passwordRequired,
+																	  const char *serverName);
+extern PGDLLEXPORT List *GetQueryEngineConnectionInfo(void);
+extern PGDLLEXPORT bool DisconnectQueryEngineConnections(Oid serverId);
 extern PGDLLEXPORT void SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection,
 											   Oid serverId);
 extern PGDLLEXPORT const char *GetQueryEngineTimeZoneName(Oid serverId);

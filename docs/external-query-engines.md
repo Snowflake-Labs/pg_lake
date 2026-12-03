@@ -42,6 +42,7 @@ GRANT SELECT ON public.hits TO app_user;
 | Object | Option | Description |
 |:--|:--|:--|
 | Server | `conninfo` | Required. A [libpq connection string](https://www.postgresql.org/docs/current/libpq-connect.html#LIBPQ-CONNSTRING) or URI for the engine. It cannot contain the `user`, secrets such as `password` or `sslpassword`, or libpq's debug options such as `replication`, since every user can read the options of a server. |
+| Server | `keep_connections` | Whether a session keeps its connections to the engine for later queries, `true` by default, see [connections](#connections). |
 | User mapping | `user` | The user to connect as. |
 | User mapping | `password`, `sslpassword` | The password, and the passphrase of the client key. pg_lake takes every option that libpq treats as a secret, which in PostgreSQL 18 also includes `oauth_client_secret`. |
 | User mapping | `sslcert`, `sslkey` | A client certificate and key for this user, as files on the PostgreSQL server. Only superusers can set them. |
@@ -112,6 +113,32 @@ query it gets.
 A cancel request or `statement_timeout` also cancels the query on the engine, and interrupts a
 connection attempt that hangs.
 
+### Connections
+
+Each scan of an engine table uses its own connection, so a query that scans several tables of
+an engine on their own uses several. As with `postgres_fdw`, a session keeps a connection when
+its scan ends, and reuses it for later scans of the same server by the same user, in the same
+transaction or later ones. Connections are not shared between users, even through the `PUBLIC`
+user mapping. A connection is closed instead when the engine closed it, when its query still
+runs as the scan ends, for example after a `LIMIT`, and when its transaction aborts, as after
+a cancel request. A connection to a server or with a user mapping that changed is closed and
+replaced. With `keep_connections` set to `false` on a server, each scan connects and
+disconnects.
+
+```sql
+SELECT * FROM pg_lake_remote_get_connections();
+
+ server_name | user_name | valid | in_use
+-------------+-----------+-------+--------
+ analytics   | app_user  | t     | f
+```
+
+`pg_lake_remote_get_connections()` lists the connections of the current session: the server,
+which is `NULL` once it is dropped, the user, whether the connection is still `valid`, and
+whether it is `in_use`. `pg_lake_remote_disconnect(server_name)` and
+`pg_lake_remote_disconnect_all()` close the connections that are not in use, and return
+whether they closed any.
+
 `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `COPY ... FROM` and `TRUNCATE` are refused.
 `INSERT ... SELECT` from an engine table into an Iceberg table works, but runs in PostgreSQL,
 since pgduck_server, which writes the Iceberg table, cannot read the engine's table.
@@ -147,11 +174,12 @@ DuckDB does not have. The engine has to return these columns in the declared typ
   answer with the zone, to check that the engine took it, and falls back to `UTC` with a
   warning if it did not. An engine that does not support a zone has to ignore the `SET`, as
   pgduck_server does, or reject it as an invalid value (SQLSTATE `22023`), as PostgreSQL
-  does; another error fails the query. Later connections that run a query add the zone that
+  does; another error fails the query. New connections that run a query add the zone that
   the engine took as `-c TimeZone=<zone>` to their `options`, after the `options` of the
   server's `conninfo`, and send only the `SET` if the engine does not report that zone when
-  the connection starts, as PostgreSQL does. An engine, or a connection pooler in front of
-  it, has to accept `options` or ignore it. If the `conninfo` names a `service` but no
+  the connection starts, as PostgreSQL does. A kept connection gets the `SET` when the
+  session's zone changed since it last ran a query. An engine, or a connection pooler in
+  front of it, has to accept `options` or ignore it. If the `conninfo` names a `service` but no
   `options`, pg_lake only sends the `SET`, so as not to replace the options of the service
   file.
 - `explain (format 'json') <query>`, which returns DuckDB's plan in the second column of one
@@ -161,9 +189,9 @@ DuckDB does not have. The engine has to return these columns in the declared typ
 
 ## Limitations
 
-- Each scan of a query opens its own connection to the engine, and connections are not reused.
-  Scans do not share a snapshot, so two scans in one query can see different versions of the
-  engine's data, and the engine's data is not part of PostgreSQL transactions.
+- Each scan of a query uses its own connection to the engine, so scans do not share a
+  snapshot: two scans in one query can see different versions of the engine's data, and the
+  engine's data is not part of PostgreSQL transactions.
 - `ANALYZE`, `IMPORT FOREIGN SCHEMA` and a `column_name` option are not supported. The column
   names of the foreign table have to match the engine's.
 - pg_lake does not check which functions an engine supports. A query that uses a function the

@@ -55,9 +55,10 @@ static bool FindQueryEngineWalker(Node *node, FindQueryEngineContext * context);
 static void CheckSameQueryEngine(QueryEngine queryEngine, QueryEngine otherEngine);
 static PGDuckConnection * GetExternalEngineConnection(Oid serverId, Oid userId,
 													  const char *timeZoneName);
-static bool EngineReportsTimeZone(PGDuckConnection * connection,
+static bool ConnectionHasTimeZone(PGDuckConnection * connection,
 								  const char *timeZoneName);
-static List *GetExternalEngineUserOptions(Oid userId, Oid serverId);
+static List *GetExternalEngineUserOptions(Oid userId, Oid serverId,
+										  Oid *userMappingId);
 static char *BuildExternalEngineConninfo(ForeignServer *server, List *userOptions,
 										 const char *timeZoneName);
 static void AppendConninfoOption(StringInfo conninfo, const char *keyword,
@@ -287,9 +288,10 @@ GetQueryEngineName(QueryEngine queryEngine)
  * ExecCheckPermissions does.
  *
  * An external engine gets a TimeZone that it took before when we connect,
- * and a SET if it does not report that zone then: the first time this backend
- * uses the zone on the engine, and on engines that ignore the options of a
- * connection.
+ * and a SET if the connection is not known to run in that zone: the first
+ * time this backend uses the zone on the engine, on engines that ignore the
+ * options of a connection, and on a cached connection last used in another
+ * zone.
  */
 PGDuckConnection *
 GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
@@ -308,7 +310,7 @@ GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
 	PGDuckConnection *connection = GetExternalEngineConnection(queryEngine.serverId,
 															   userId, timeZoneName);
 
-	if (setSessionTimeZone && !EngineReportsTimeZone(connection, timeZoneName))
+	if (setSessionTimeZone && !ConnectionHasTimeZone(connection, timeZoneName))
 	{
 		PG_TRY();
 		{
@@ -327,9 +329,10 @@ GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
 
 
 /*
- * GetExternalEngineConnection returns a new connection to the external query
- * engine of the given foreign server, as the given user, which asks the engine
- * for the given TimeZone unless it is NULL.
+ * GetExternalEngineConnection returns a connection to the external query
+ * engine of the given foreign server, as the given user: one that the user
+ * kept, unless the server's keep_connections option is false, or else a new
+ * one that asks the engine for the given TimeZone unless it is NULL.
  *
  * Like postgres_fdw, non-superusers have to authenticate with the password
  * from their user mapping, unless a superuser set password_required to false
@@ -341,7 +344,9 @@ static PGDuckConnection *
 GetExternalEngineConnection(Oid serverId, Oid userId, const char *timeZoneName)
 {
 	ForeignServer *server = GetForeignServer(serverId);
-	List	   *userOptions = GetExternalEngineUserOptions(userId, serverId);
+	Oid			userMappingId = InvalidOid;
+	List	   *userOptions = GetExternalEngineUserOptions(userId, serverId,
+														   &userMappingId);
 	bool		passwordRequired = !superuser_arg(userId) &&
 		GetBoolOption(userOptions, "password_required", true);
 
@@ -351,12 +356,25 @@ GetExternalEngineConnection(Oid serverId, Oid userId, const char *timeZoneName)
 				 errmsg("password is required"),
 				 errdetail("Non-superusers must provide a password in the user mapping.")));
 
+	bool		keepConnection = GetBoolOption(server->options, "keep_connections", true);
+
+	if (keepConnection)
+	{
+		PGDuckConnection *cachedConnection =
+			TakeCachedQueryEngineConnection(serverId, userId, userMappingId,
+											passwordRequired, server->servername);
+
+		if (cachedConnection != NULL)
+			return cachedConnection;
+	}
+
 	char	   *conninfo = BuildExternalEngineConninfo(server, userOptions,
 													   timeZoneName);
 	char	   *errorMessage = NULL;
 	PGDuckConnection *connection =
 		TryGetPGDuckConnectionWithConninfo(conninfo, server->servername,
-										   &errorMessage);
+										   keepConnection ? serverId : InvalidOid,
+										   userId, userMappingId, &errorMessage);
 
 	if (connection == NULL)
 		ereport(ERROR,
@@ -380,27 +398,27 @@ GetExternalEngineConnection(Oid serverId, Oid userId, const char *timeZoneName)
 
 
 /*
- * EngineReportsTimeZone returns whether the engine reported the given TimeZone
- * when the connection started, as PostgreSQL reports its TimeZone.
+ * ConnectionHasTimeZone returns whether the connection is known to run in the
+ * given TimeZone: the one that the engine reported when it started, as
+ * PostgreSQL reports its TimeZone, or the one last set on it.
  */
 static bool
-EngineReportsTimeZone(PGDuckConnection * connection, const char *timeZoneName)
+ConnectionHasTimeZone(PGDuckConnection * connection, const char *timeZoneName)
 {
-	const char *reportedZoneName = PQparameterStatus(connection->conn, "TimeZone");
-
-	return timeZoneName != NULL && reportedZoneName != NULL &&
-		pg_strcasecmp(reportedZoneName, timeZoneName) == 0;
+	return timeZoneName != NULL && connection->timeZoneName != NULL &&
+		pg_strcasecmp(connection->timeZoneName, timeZoneName) == 0;
 }
 
 
 /*
  * GetExternalEngineUserOptions returns the options of the user mapping of the
- * given user for the given server, falling back to the PUBLIC user mapping.
- * Unlike GetUserMapping, it returns NIL when neither exists, since a user
- * mapping is optional for an engine that does not need credentials.
+ * given user for the given server, falling back to the PUBLIC user mapping,
+ * and sets *userMappingId to its OID. Unlike GetUserMapping, it returns NIL
+ * and InvalidOid when neither exists, since a user mapping is optional for an
+ * engine that does not need credentials.
  */
 static List *
-GetExternalEngineUserOptions(Oid userId, Oid serverId)
+GetExternalEngineUserOptions(Oid userId, Oid serverId, Oid *userMappingId)
 {
 	HeapTuple	userMappingTuple = SearchSysCache2(USERMAPPINGUSERSERVER,
 												   ObjectIdGetDatum(userId),
@@ -412,7 +430,12 @@ GetExternalEngineUserOptions(Oid userId, Oid serverId)
 										   ObjectIdGetDatum(serverId));
 
 	if (!HeapTupleIsValid(userMappingTuple))
+	{
+		*userMappingId = InvalidOid;
 		return NIL;
+	}
+
+	*userMappingId = ((Form_pg_user_mapping) GETSTRUCT(userMappingTuple))->oid;
 
 	bool		isNull = false;
 	Datum		optionsDatum = SysCacheGetAttr(USERMAPPINGUSERSERVER,
