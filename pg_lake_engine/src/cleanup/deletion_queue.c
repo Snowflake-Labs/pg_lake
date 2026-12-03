@@ -769,8 +769,8 @@ GetDeletionQueueRecords(List *relationIdList, bool isFull, int maxRecords)
 						 "    SELECT ctid, path, orphaned_at, retry_count, is_prefix, resolve_metadata, fallback_prefix "
 						 "    FROM " DELETION_QUEUE_TABLE " "
 						 "    WHERE (orphaned_at IS NULL or pg_catalog.now() OPERATOR(pg_catalog.>=) (orphaned_at OPERATOR(pg_catalog.+) INTERVAL '%d seconds')) AND "
-             "      table_name::pg_catalog.oid OPERATOR(pg_catalog.=) ANY($1) ",
-             OrphanedFileRetentionPeriod);
+						 "      table_name::pg_catalog.oid OPERATOR(pg_catalog.=) ANY($1) ",
+						 OrphanedFileRetentionPeriod);
 
 		if (!isFull)
 			appendStringInfo(query,

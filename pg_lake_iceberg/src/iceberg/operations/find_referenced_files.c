@@ -53,7 +53,7 @@ PG_FUNCTION_INFO_V1(find_unreferenced_files_via_snapshot_ids);
 
 
 static Datum ReturnReferencedFilesOfMetadata(FunctionCallInfo fcinfo, char *metadataPath,
-											   bool bestEffort);
+											 bool bestEffort);
 static void IcebergMetadataAddAllReferencedFiles(char *metadataPath, HTAB *fileHash,
 												 bool bestEffort);
 static void IcebergSnapshotAddAllReferencedFiles(IcebergSnapshot * snapshot, HTAB *fileHash,
