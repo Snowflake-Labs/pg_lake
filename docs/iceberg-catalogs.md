@@ -365,7 +365,9 @@ Other limits:
 - Only Iceberg format version 2 tables can be written. New files go into the catalog's default
   partition spec. Writes fail if a partition field of the default spec, or of a spec the
   current snapshot's manifests still use, has a `void` transform or a source that is not a
-  top-level column. Neither `row_ids` nor schema and partitioning changes
+  top-level column. Inserts and updates fail if the table has a `fixed` column, or a required
+  field below the top level (a struct field, list element or map value); deletes and
+  truncation still work. Neither `row_ids` nor schema and partitioning changes
   from pg_lake are supported. If another engine changes the schema, queries and writes fail
   until the table is attached again.
 - Deletes and updates add position delete files rather than rewrite data files.

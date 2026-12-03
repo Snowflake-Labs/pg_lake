@@ -263,10 +263,11 @@ CreateExternalRestCatalogTableInCatalog(Oid relationId, List *tableElements)
 
 /*
  * PrepareExternalRestCatalogTableWrite checks that a statement may write the
- * external table, before it writes any file.
+ * external table, before it writes any file.  writesData is false for DELETE
+ * and TRUNCATE, which write no column values.
  */
 void
-PrepareExternalRestCatalogTableWrite(Oid relationId)
+PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData)
 {
 	ForeignTable *foreignTable = GetForeignTable(relationId);
 
@@ -291,7 +292,8 @@ PrepareExternalRestCatalogTableWrite(Oid relationId)
 
 	/* as a scan would, so that we write the files with the right field ids */
 	ErrorIfSchemasDoNotMatch(relationId, metadata);
-	ErrorIfUnsupportedWriteSchema(relationId, metadata);
+	if (writesData)
+		ErrorIfUnsupportedWriteSchema(relationId, metadata);
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);

@@ -3638,7 +3638,7 @@ create_foreign_modify(Relation rel,
 		PgLakeModifyValidityCheckHook(relationId);
 
 	if (IsWritableExternalRestCatalogTable(relationId))
-		PrepareExternalRestCatalogTableWrite(relationId);
+		PrepareExternalRestCatalogTableWrite(relationId, operation != CMD_DELETE);
 
 	PgLakeModifyState *fmstate;
 
@@ -4748,7 +4748,7 @@ postgresExecForeignTruncate(List *relations,
 		BindRelationToXactRestCatalog(relationId);
 
 		if (externalTable)
-			PrepareExternalRestCatalogTableWrite(relationId);
+			PrepareExternalRestCatalogTableWrite(relationId, false);
 
 		RemoveAllDataFilesFromTable(relationId);
 	}

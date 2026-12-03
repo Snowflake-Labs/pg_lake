@@ -6,8 +6,13 @@ same table.
 """
 
 import io
+import json
 import threading
 import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import psycopg2
 import pyarrow
@@ -1202,10 +1207,111 @@ def test_unsupported_write_schema_rejected(
 
         table.refresh()
         assert table.current_snapshot() is None
+
+        # deletes and truncation write no column values
+        run_command(f"DELETE FROM {pg_name} WHERE id = 1", conn)
+        run_command(f"TRUNCATE {pg_name}", conn)
     finally:
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
         rest_catalog.drop_table(f"{NAMESPACE}.unsupported_write")
+
+
+class _CommitThen503Proxy(BaseHTTPRequestHandler):
+    """Forwards to Polaris, but answers 503 to a commit it forwarded."""
+
+    commits = 0
+
+    def _forward(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else None
+        upstream = (
+            f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}"
+            + self.path
+        )
+        request = urllib.request.Request(upstream, data=body, method=self.command)
+        for name, value in self.headers.items():
+            if name.lower() not in ("host", "content-length", "connection"):
+                request.add_header(name, value)
+        try:
+            with urllib.request.urlopen(request) as response:
+                status, payload = response.status, response.read()
+        except urllib.error.HTTPError as error:
+            status, payload = error.code, error.read()
+
+        if self.command == "POST" and self.path.endswith("/transactions/commit"):
+            type(self).commits += 1
+            status, payload = 503, b""
+
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    do_GET = do_POST = do_DELETE = do_HEAD = _forward
+
+    def log_message(self, *args):
+        pass
+
+
+def test_commit_answered_503_is_not_retried(
+    pg_conn, superuser_conn, rest_catalog, set_polaris_gucs, installcheck
+):
+    """A gateway can answer 503 after the catalog applied the commit, so a
+    retry would get 409 and ask the user to apply the changes again."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(NestedField(1, "id", LongType(), required=False))
+    table = rest_catalog.create_table(f"{NAMESPACE}.commit_503", schema=schema)
+    pg_name = f'"{NAMESPACE}".commit_503'
+    server = "external_commit_503"
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+
+    _CommitThen503Proxy.commits = 0
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), _CommitThen503Proxy)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"""
+            CREATE SERVER {server} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
+                OPTIONS (rest_endpoint 'http://127.0.0.1:{proxy.server_port}/api/catalog');
+            CREATE USER MAPPING FOR PUBLIC SERVER {server}
+                OPTIONS (client_id '{creds["credentials"]["clientId"]}',
+                         client_secret '{creds["credentials"]["clientSecret"]}');
+            GRANT USAGE ON FOREIGN SERVER {server} TO PUBLIC;
+            """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        run_command(
+            f"""CREATE TABLE {pg_name} () USING iceberg
+                WITH (catalog='{server}', external='true',
+                      catalog_namespace='{NAMESPACE}', catalog_table_name='commit_503')""",
+            conn,
+        )
+        try:
+            run_command(f"INSERT INTO {pg_name} VALUES (1)", conn)
+            assert False, "the commit should have failed"
+        except psycopg2.Error as error:
+            assert error.pgcode == "08007", error.pgerror
+
+        # sent once, and applied
+        assert _CommitThen503Proxy.commits == 1
+        table.refresh()
+        assert table.scan().to_arrow().to_pylist() == [{"id": 1}]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        superuser_conn.rollback()
+        run_command(f"DROP SERVER IF EXISTS {server} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        proxy.shutdown()
+        rest_catalog.drop_table(f"{NAMESPACE}.commit_503")
 
 
 def test_create_table_in_catalog_rejected(

@@ -21,7 +21,7 @@
 #include "nodes/pg_list.h"
 
 extern PGDLLEXPORT bool IsWritableExternalRestCatalogTable(Oid relationId);
-extern void PrepareExternalRestCatalogTableWrite(Oid relationId);
+extern void PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData);
 extern void CreateExternalRestCatalogTableInCatalog(Oid relationId, List *tableElements);
 extern void RecordExternalRestCatalogTableChanges(Oid relationId, List *metadataOperations);
 extern void CommitExternalRestCatalogTableChanges(void);
