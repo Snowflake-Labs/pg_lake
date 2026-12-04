@@ -362,11 +362,10 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pg_lake_table.enable_delete_file_function",
-							 "Determines whether lake_file.delete can be used "
-							 "to delete a file.",
+							 "Deprecated: grant EXECUTE on lake_file.delete instead.",
 							 NULL,
 							 &EnableDeleteFileFunction,
-							 false,
+							 true,
 							 PGC_SUSET,
 							 GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
 							 NULL, NULL, NULL);

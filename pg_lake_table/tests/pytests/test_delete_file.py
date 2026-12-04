@@ -12,9 +12,47 @@ def test_delete_not_allowed(pg_conn, s3, extension):
         pg_conn,
         raise_error=False,
     )
-    assert "file deletion has been disabled" in error
+    assert "permission denied for function delete" in error
 
     pg_conn.rollback()
+
+
+def test_delete_granted(pg_conn, superuser_conn, app_user, s3, extension):
+    url = f"s3://{TEST_BUCKET}/test_delete_granted/test.parquet"
+
+    run_command(f"copy (select 1) to '{url}'", superuser_conn)
+    run_command(
+        f"grant execute on function lake_file.delete(text) to {app_user}",
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    run_command(f"select lake_file.delete('{url}')", pg_conn)
+    result = run_query(f"select lake_file.exists('{url}') exists", pg_conn)
+    assert not result[0]["exists"]
+    pg_conn.rollback()
+
+    run_command(
+        f"revoke execute on function lake_file.delete(text) from {app_user}",
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+
+def test_delete_deprecated_setting_off(superuser_conn, s3, extension):
+    url = f"s3://{TEST_BUCKET}/test_delete_setting_off/test.parquet"
+
+    error = run_command(
+        f"""
+        set local pg_lake_table.enable_delete_file_function to off;
+        select lake_file.delete('{url}');
+    """,
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "file deletion has been disabled" in error
+
+    superuser_conn.rollback()
 
 
 def test_delete(superuser_conn, s3, extension):
@@ -25,7 +63,6 @@ def test_delete(superuser_conn, s3, extension):
 
     run_command(
         f"""
-        set local pg_lake_table.enable_delete_file_function to on;
         copy (select 1) to '{url}';
     """,
         superuser_conn,
