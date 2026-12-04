@@ -204,7 +204,8 @@ URL.
 The `pg_lake_table.enable_delete_file_function` setting used to gate this function. It is
 deprecated, now defaults to `on`, and will be removed in a later release. Use `EXECUTE` grants
 instead, and drop any `ALTER ROLE` or `ALTER DATABASE` settings that set it, since setting it
-will fail once it is removed.
+will fail once it is removed. A role that had the setting turned on through `ALTER ROLE ... SET`
+loses access to the function on upgrade until it is granted `EXECUTE`.
 
 The URL must name a single file; wildcards are not expanded. To delete several files, list
 them first:

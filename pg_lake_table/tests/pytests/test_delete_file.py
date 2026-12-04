@@ -27,16 +27,17 @@ def test_delete_granted(pg_conn, superuser_conn, app_user, s3, extension):
     )
     superuser_conn.commit()
 
-    run_command(f"select lake_file.delete('{url}')", pg_conn)
-    result = run_query(f"select lake_file.exists('{url}') exists", pg_conn)
-    assert not result[0]["exists"]
-    pg_conn.rollback()
-
-    run_command(
-        f"revoke execute on function lake_file.delete(text) from {app_user}",
-        superuser_conn,
-    )
-    superuser_conn.commit()
+    try:
+        run_command(f"select lake_file.delete('{url}')", pg_conn)
+        result = run_query(f"select lake_file.exists('{url}') exists", pg_conn)
+        assert not result[0]["exists"]
+    finally:
+        pg_conn.rollback()
+        run_command(
+            f"revoke execute on function lake_file.delete(text) from {app_user}",
+            superuser_conn,
+        )
+        superuser_conn.commit()
 
 
 def test_delete_deprecated_setting_off(superuser_conn, s3, extension):
