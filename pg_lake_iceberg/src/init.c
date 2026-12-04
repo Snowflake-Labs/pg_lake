@@ -37,6 +37,7 @@
 #include "pg_lake/iceberg/catalog_log.h"
 #include "pg_lake/iceberg/catalog_stats.h"
 #include "pg_lake/iceberg/compatibility_mode.h"
+#include "pg_lake/iceberg/external_catalog_cache.h"
 #include "pg_lake/iceberg/iceberg_field.h"
 #include "pg_lake/iceberg/operations/manifest_merge.h"
 #include "pg_lake/iceberg/operations/vacuum.h"
@@ -474,6 +475,8 @@ _PG_init(void)
 	InitializeIcebergCatalogObjectAccessHook();
 
 	InitializeCatalogStats();
+
+	InitializeExternalCatalogCache();
 }
 
 

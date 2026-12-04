@@ -24,3 +24,6 @@
 extern PGDLLEXPORT char *ResolveIcebergExternalMetadataLocation(Oid relationId);
 extern PGDLLEXPORT Jsonb *FindHeldRestCatalogMetadata(Oid relationId,
 													  const char *metadataLocation);
+extern void InitializeExternalCatalogCache(void);
+extern PGDLLEXPORT void BeginExternalCatalogPlanning(const char *queryString);
+extern PGDLLEXPORT void EndExternalCatalogPlanning(void);

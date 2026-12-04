@@ -39,6 +39,7 @@
 #include "pg_lake/fdw/schema_operations/register_field_ids.h"
 #include "pg_lake/iceberg/catalog.h"
 #include "pg_lake/iceberg/catalog_stats.h"
+#include "pg_lake/iceberg/external_catalog_cache.h"
 #include "pg_lake/planner/dbt.h"
 #include "pg_lake/planner/explain.h"
 #include "pg_lake/planner/pushdown_utils.h"
@@ -307,6 +308,8 @@ LakeTablePlanner(Query *parse, const char *queryString,
 
 	PlannedStmt *plan = NULL;
 
+	BeginExternalCatalogPlanning(queryString);
+
 	PG_TRY();
 	{
 		plan = PreviousPlannerHook(parse, queryString, cursorOptions, boundParams
@@ -342,6 +345,7 @@ LakeTablePlanner(Query *parse, const char *queryString,
 	}
 	PG_FINALLY();
 	{
+		EndExternalCatalogPlanning();
 		PopRestrictionContext();
 	}
 	PG_END_TRY();

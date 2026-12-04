@@ -48,6 +48,8 @@
 #include "postgres.h"
 
 #include "access/xact.h"
+#include "executor/executor.h"
+#include "miscadmin.h"
 #include "nodes/pg_list.h"
 #include "tcop/pquery.h"
 #include "utils/builtins.h"
@@ -78,12 +80,24 @@ typedef struct HeldAnswer
 	ResourceOwner scopeOwner;
 	char	   *key;
 	char	   *value;
+
+	/*
+	 * Asked for while planning a statement whose portal is not running yet,
+	 * so the portal that runs it takes the answer over; see FindHeldAnswer.
+	 */
+	bool		adoptable;
 }			HeldAnswer;
 
 /* list of HeldAnswer, in HeldAnswersContext */
 static List *HeldAnswers = NIL;
 
 static MemoryContext HeldAnswersContext = NULL;
+
+/* how deep in the planner we are, and the query the outermost call planned */
+static int	PlanningLevel = 0;
+static const char *PlannedQueryString = NULL;
+
+static ExecutorStart_hook_type PreviousExecutorStartHook = NULL;
 
 static char *ResolveRestCatalogTable(Oid relationId);
 static char *ResolveObjectStoreCatalogTable(Oid relationId);
@@ -94,6 +108,7 @@ static ResourceOwner GetVersionScopeOwner(void);
 static void ReleaseHeldAnswers(ResourceReleasePhase phase, bool isCommit,
 							   bool isTopLevel, void *arg);
 static void ForgetHeldAnswers(void *arg);
+static void ExternalCatalogExecutorStart(QueryDesc *queryDesc, int eflags);
 
 
 /*
@@ -230,7 +245,42 @@ FindHeldAnswer(ResourceOwner scopeOwner, const char *key)
 	foreach_ptr(HeldAnswer, answer, HeldAnswers)
 	{
 		if (answer->scopeOwner == scopeOwner && strcmp(answer->key, key) == 0)
+		{
+			/* the scope that planned with it runs with it, and keeps it */
+			if (PlanningLevel == 0)
+				answer->adoptable = false;
+
 			return answer->value;
+		}
+	}
+
+	/*
+	 * An answer asked for while planning goes to the first portal that asks
+	 * for it outside the planner.  One held for the transaction, because no
+	 * portal was running, moves to that portal.  One held for the portal that
+	 * was planning, as DECLARE plans its cursor, stays where it is and the
+	 * new portal gets a copy, so both read the same version.
+	 */
+	if (scopeOwner == TopTransactionResourceOwner || PlanningLevel > 0)
+		return NULL;
+
+	foreach_ptr(HeldAnswer, answer, HeldAnswers)
+	{
+		if (!answer->adoptable || strcmp(answer->key, key) != 0)
+			continue;
+
+		answer->adoptable = false;
+
+		if (answer->scopeOwner == TopTransactionResourceOwner)
+		{
+			answer->scopeOwner = scopeOwner;
+			return answer->value;
+		}
+
+		HoldAnswer(scopeOwner, key, answer->value);
+
+		/* the copy is not adoptable: it was asked for outside the planner */
+		return ((HeldAnswer *) llast(HeldAnswers))->value;
 	}
 
 	return NULL;
@@ -274,10 +324,104 @@ HoldAnswer(ResourceOwner scopeOwner, const char *key, const char *value)
 	answer->scopeOwner = scopeOwner;
 	answer->key = pstrdup(key);
 	answer->value = pstrdup(value);
+	answer->adoptable = PlanningLevel > 0 && !IsolationUsesXactSnapshot() &&
+		MyBackendType == B_BACKEND;
 
 	HeldAnswers = lappend(HeldAnswers, answer);
 
 	MemoryContextSwitchTo(previousContext);
+}
+
+
+/*
+ * BeginExternalCatalogPlanning is called when the planner starts on a query,
+ * and EndExternalCatalogPlanning when it is done.
+ *
+ * A client backend plans a statement before the portal that runs it exists,
+ * so an answer asked for while planning, as an estimate asks, is held for
+ * the portal that runs the plan to take over when its executor starts; see
+ * ExternalCatalogExecutorStart and FindHeldAnswer.  The queries one
+ * statement rewrites into are all planned before its portal runs any of
+ * them and share its query string, so they keep each other's answers.  When
+ * another query string starts planning, what is left was held for a plan
+ * that never ran, such as one bound and never executed, and is dropped.
+ */
+void
+BeginExternalCatalogPlanning(const char *queryString)
+{
+	if (PlanningLevel == 0 && ActivePortal == NULL &&
+		queryString != PlannedQueryString)
+	{
+		ListCell   *cell = NULL;
+
+		foreach(cell, HeldAnswers)
+		{
+			HeldAnswer *answer = lfirst(cell);
+
+			if (!answer->adoptable)
+				continue;
+
+			HeldAnswers = foreach_delete_current(HeldAnswers, cell);
+
+			pfree(answer->key);
+			pfree(answer->value);
+			pfree(answer);
+		}
+
+		PlannedQueryString = queryString;
+	}
+
+	PlanningLevel++;
+}
+
+
+void
+EndExternalCatalogPlanning(void)
+{
+	Assert(PlanningLevel > 0);
+	PlanningLevel--;
+}
+
+
+/*
+ * InitializeExternalCatalogCache installs the executor hook that hands what
+ * planning asked for to the portal that runs the plan.
+ */
+void
+InitializeExternalCatalogCache(void)
+{
+	PreviousExecutorStartHook = ExecutorStart_hook;
+	ExecutorStart_hook = ExternalCatalogExecutorStart;
+}
+
+
+/*
+ * ExternalCatalogExecutorStart hands the answers planning held for the
+ * transaction to the portal that starts running a plan, so they go when it
+ * does, even when its execution never asks for them.
+ */
+static void
+ExternalCatalogExecutorStart(QueryDesc *queryDesc, int eflags)
+{
+	ResourceOwner scopeOwner = GetVersionScopeOwner();
+
+	if (scopeOwner != TopTransactionResourceOwner && PlanningLevel == 0)
+	{
+		foreach_ptr(HeldAnswer, answer, HeldAnswers)
+		{
+			if (answer->adoptable &&
+				answer->scopeOwner == TopTransactionResourceOwner)
+			{
+				answer->scopeOwner = scopeOwner;
+				answer->adoptable = false;
+			}
+		}
+	}
+
+	if (PreviousExecutorStartHook != NULL)
+		PreviousExecutorStartHook(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
 }
 
 

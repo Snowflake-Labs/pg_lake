@@ -258,8 +258,9 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 
 	/*
 	 * For read-only rest and object_store catalog iceberg tables, we only
-	 * allow changing a subset of catalog options. All other operations or any
-	 * other DDLs are disallowed.
+	 * allow changing a subset of catalog options, and remote_estimate, which
+	 * only changes how queries are planned. All other operations or any other
+	 * DDLs are disallowed.
 	 */
 	if (HasOnlyCatalogAlterTableOptions(alterStmt))
 	{
@@ -271,7 +272,7 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 			 * We currently only allow changing catalog_table_name option for
 			 * read-only rest catalog iceberg tables.
 			 */
-			List	   *allowedOptions = list_make1("catalog_table_name");
+			List	   *allowedOptions = list_make2("catalog_table_name", "remote_estimate");
 
 			ErrorIfUnsupportedTableOptionChange(alterStmt, allowedOptions);
 
@@ -285,7 +286,8 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 			 * catalog_table_name) can be changed to re-point the table at a
 			 * different source.
 			 */
-			List	   *allowedOptions = list_make3("catalog_table_name", "catalog_namespace", "catalog_name");
+			List	   *allowedOptions = list_make4("catalog_table_name", "catalog_namespace", "catalog_name",
+													"remote_estimate");
 
 			ErrorIfUnsupportedTableOptionChange(alterStmt, allowedOptions);
 
@@ -299,7 +301,7 @@ ProcessAlterTable(ProcessUtilityParams * processUtilityParams, void *arg)
 			 * updating the path option so callers can redirect the table to a
 			 * newer snapshot without DROP + CREATE.
 			 */
-			List	   *allowedOptions = list_make1("path");
+			List	   *allowedOptions = list_make2("path", "remote_estimate");
 
 			ErrorIfUnsupportedTableOptionChange(alterStmt, allowedOptions);
 
