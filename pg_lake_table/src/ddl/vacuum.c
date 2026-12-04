@@ -249,14 +249,25 @@ pg_lake_catalog_export_worker(PG_FUNCTION_ARGS)
 
 	InitObjectStoreCatalog();
 
-	START_TRANSACTION();
-	{
-		RemoveLegacyAzureObjectStoreCatalog();
-	}
-	END_TRANSACTION_NO_THROW(WARNING);
+	/*
+	 * The cleanup can fail when pgduck_server is not up yet, and every export
+	 * fails until it succeeds, so retry it until it does. The flag is set
+	 * inside PG_TRY, so it must be volatile to keep its value after an error.
+	 */
+	volatile bool legacyCatalogRemoved = false;
 
 	while (true)
 	{
+		if (!legacyCatalogRemoved)
+		{
+			START_TRANSACTION();
+			{
+				RemoveLegacyAzureObjectStoreCatalog();
+				legacyCatalogRemoved = true;
+			}
+			END_TRANSACTION_NO_THROW(WARNING);
+		}
+
 		START_TRANSACTION();
 		{
 			ExportIcebergCatalogIfNeeded();

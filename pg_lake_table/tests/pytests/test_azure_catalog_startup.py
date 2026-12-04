@@ -65,13 +65,12 @@ def test_azure_catalog_startup_migrates_append_blob(
             else:
                 pytest.fail("startup deletion failure was not recorded")
             assert blob.get_blob_properties().etag == original_etag
-            previous_pid = catalog_export_worker_pid()
-            assert previous_pid
+            failed_cleanup_pid = catalog_export_worker_pid()
+            assert failed_cleanup_pid
+            # The worker keeps retrying the deletion, so releasing the lease
+            # is enough for it to succeed without a restart.
             lease.release()
             lease = None
-            # The cleanup only runs when the exporter starts, so terminate it to
-            # retry the Azure legacy blob deletion with the lease gone.
-            run_command(f"SELECT pg_terminate_backend({previous_pid})", superuser_conn)
 
         deadline = time.monotonic() + 40
         while time.monotonic() < deadline:
@@ -84,6 +83,9 @@ def test_azure_catalog_startup_migrates_append_blob(
             time.sleep(0.2)
         else:
             pytest.fail("worker did not start and publish the migrated Azure catalog")
+
+        if leased:
+            assert catalog_export_worker_pid() == failed_cleanup_pid
 
         content = json.loads(blob.download_blob().readall())
         assert content["tables"] == []
