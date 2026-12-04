@@ -1,9 +1,11 @@
 from utils_pytest import *
 from helpers.polaris import *
+import psycopg2
 import pytest
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import requests
@@ -4180,6 +4182,131 @@ def test_rest_autovacuum(
 
     assert compacted, "autovacuum failed on rest catalog table"
     run_command("DROP SCHEMA test_rest_autovacuum CASCADE;", pg_conn)
+    pg_conn.commit()
+
+
+def test_rest_compact_metadata_holds_off_drop(
+    pg_conn,
+    superuser_conn,
+    installcheck,
+    s3,
+    extension,
+    with_default_location,
+    polaris_session,
+    set_polaris_gucs,
+    create_http_helper_functions,
+    create_injection_extension,
+):
+    """
+    VACUUM queues the metadata.json it replaces when it expires snapshots, but
+    a REST catalog table only gets the new one at commit, after the row lock
+    on our catalog stopped counting as held. A DROP TABLE that came in then
+    read the replaced location from the catalog and queued it a second time,
+    failing on deletion_queue_pkey. VACUUM now holds a lock on the table that
+    the DROP has to wait for, and that lock lasts until after the commit.
+    """
+    if installcheck:
+        return
+
+    if get_pg_version_num(pg_conn) < 170000:
+        pytest.skip("injection points 'wait' requires PostgreSQL 17+")
+
+    run_command(
+        """
+        CREATE SCHEMA rest_compact_metadata_drop;
+        CREATE TABLE rest_compact_metadata_drop.t (a int) USING iceberg
+        WITH (catalog = 'rest', autovacuum_enabled = 'False');
+        INSERT INTO rest_compact_metadata_drop.t VALUES (1);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # local to this session, so the autovacuum worker never waits on it
+    vacuum_conn = open_pg_conn()
+    vacuum_conn.autocommit = True
+    run_command(
+        """
+        SET pg_lake_table.vacuum_compact_min_input_files TO 5;
+        SELECT injection_points_set_local();
+        SELECT injection_points_attach('after-apply-iceberg-changes', 'wait');
+        """,
+        vacuum_conn,
+    )
+    vacuum_pid = vacuum_conn.get_backend_pid()
+    drop_pid = pg_conn.get_backend_pid()
+
+    def wait_event_of(pid):
+        result = run_query(
+            f"SELECT wait_event_type, wait_event FROM pg_stat_activity WHERE pid = {pid}",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        return tuple(result[0])
+
+    def poll(condition, message):
+        deadline = time.monotonic() + 60
+        while not condition():
+            assert time.monotonic() < deadline, message
+            time.sleep(0.1)
+
+    vacuum_errors = []
+    drop_errors = []
+
+    def vacuum():
+        try:
+            run_command("VACUUM rest_compact_metadata_drop.t", vacuum_conn)
+        except psycopg2.Error as error:
+            vacuum_errors.append(error)
+
+    def drop():
+        try:
+            run_command("DROP TABLE rest_compact_metadata_drop.t", pg_conn)
+            pg_conn.commit()
+        except psycopg2.Error as error:
+            drop_errors.append(error)
+            pg_conn.rollback()
+
+    vacuum_thread = threading.Thread(target=vacuum)
+    drop_thread = None
+    vacuum_thread.start()
+
+    try:
+        # one data file is not enough to compact, so the first metadata change
+        # VACUUM applies is expiring snapshots
+        poll(
+            lambda: wait_event_of(vacuum_pid)[1] == "after-apply-iceberg-changes",
+            "VACUUM never reached the wait",
+        )
+
+        drop_thread = threading.Thread(target=drop)
+        drop_thread.start()
+
+        poll(
+            lambda: wait_event_of(drop_pid)[0] == "Lock",
+            "DROP TABLE did not wait for VACUUM",
+        )
+
+        # waiting on the catalog row instead shows up as a tuple or
+        # transactionid wait, which ends before VACUUM publishes its metadata
+        assert wait_event_of(drop_pid) == ("Lock", "relation")
+    finally:
+        run_command(
+            "SELECT injection_points_wakeup('after-apply-iceberg-changes')",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        vacuum_thread.join(timeout=60)
+        if drop_thread is not None:
+            drop_thread.join(timeout=60)
+
+    assert vacuum_errors == []
+    assert drop_errors == []
+
+    vacuum_conn.close()
+    ensure_table_dropped("rest_compact_metadata_drop", "t", superuser_conn)
+
+    run_command("DROP SCHEMA rest_compact_metadata_drop CASCADE", pg_conn)
     pg_conn.commit()
 
 

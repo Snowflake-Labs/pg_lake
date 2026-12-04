@@ -17,6 +17,7 @@
 
 #include "postgres.h"
 #include "storage/lock.h"
+#include "storage/lmgr.h"
 #include "utils/hsearch.h"
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
@@ -1424,6 +1425,21 @@ GetPartitionWithMostEligibleFiles(Oid relationId, TimestampTz compactionStartTim
 void
 CompactMetadata(Oid relationId, bool isVerbose)
 {
+	/*
+	 * Hold off a concurrent DROP TABLE until this transaction is completely
+	 * done, the same way compacting data files does by opening the table. The
+	 * catalog row lock that TrackIcebergMetadataChangesInTx takes does not
+	 * cover the whole commit for a REST catalog table: the new metadata.json
+	 * is published at XACT_EVENT_COMMIT, after the transaction already counts
+	 * as committed, so a DROP can lock the row and read the metadata location
+	 * we are replacing, which we have already queued for deletion. A relation
+	 * lock is only released after that callback.
+	 *
+	 * The table might have been dropped while we waited, which the check
+	 * below sees.
+	 */
+	LockRelationOid(relationId, RowExclusiveLock);
+
 	PgLakeTableType tableType = GetPgLakeTableType(relationId);
 
 	if (tableType != PG_LAKE_ICEBERG_TABLE_TYPE)
