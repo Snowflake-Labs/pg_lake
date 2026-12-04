@@ -265,6 +265,11 @@ pg_lake_table_validator(PG_FUNCTION_ARGS)
 								errmsg("pg_lake_table: only csv, json, gdal, and parquet "
 									   "formats are currently supported for the \"format\" option.")));
 		}
+		else if (catalog == ForeignTableRelationId && strcmp(def->defname, "remote_estimate") == 0)
+		{
+			/* only accept boolean */
+			(void) defGetBoolean(def);
+		}
 		else if (catalog == ForeignTableRelationId && strcmp(def->defname, "header") == 0)
 		{
 			/* only accept boolean */
@@ -578,6 +583,9 @@ InitPgLakeOptions(void)
 		/* iceberg options */
 		{LOWERCASE_COLUMN_NAMES_OPTION, ForeignTableRelationId},
 
+		/* measure row and distinct counts in pgduck at plan time */
+		{"remote_estimate", ForeignTableRelationId},
+
 		{NULL, InvalidOid}
 	};
 
@@ -640,6 +648,9 @@ InitPgLakeIcebergOptions(void)
 		 * 'snowflake' (store nested uuid physically as string)
 		 */
 		{ICEBERG_COMPATIBILITY_MODE_OPTION, ForeignTableRelationId},
+
+		/* measure row and distinct counts in pgduck at plan time */
+		{"remote_estimate", ForeignTableRelationId},
 
 		{NULL, InvalidOid}
 	};
@@ -960,6 +971,12 @@ pg_lake_iceberg_validator(PG_FUNCTION_ARGS)
 								outOfRangeValues),
 						 errhint("Valid values are \"error\" and \"clamp\".")));
 			}
+		}
+		else if (catalog == ForeignTableRelationId &&
+				 strcmp(def->defname, "remote_estimate") == 0)
+		{
+			/* only accept boolean */
+			(void) defGetBoolean(def);
 		}
 		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, ICEBERG_COMPATIBILITY_MODE_OPTION) == 0)

@@ -37,6 +37,7 @@
 #include "access/xact.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_opfamily.h"
+#include "catalog/pg_statistic.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #if PG_VERSION_NUM >= 180000
@@ -103,6 +104,7 @@
 #include "pg_lake/pgduck/rewrite_query.h"
 #include "pg_lake/pgduck/serialize.h"
 #include "pg_lake/pgduck/write_data.h"
+#include "pg_lake/planner/extensible_nodes.h"
 #include "pg_lake/planner/restriction_collector.h"
 #include "pg_lake/storage/local_storage.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
@@ -557,6 +559,15 @@ static void FinishForeignModify(PgLakeModifyState * modifyState);
 
 static void ErrorIfSystemColumnUsed(Oid relationId, AttrNumber attnum);
 static bool AdjustUniqueRelationIdentifiersViaAlias(Node *node, void *context);
+static bool RemoteEstimateEnabled(ForeignTable *table);
+static void EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
+									PgLakeRelationInfo * fpinfo);
+static bool PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
+								   AttrNumber attnum, VariableStatData *vardata);
+
+static double PushdownRowEstimate(RelOptInfo *foreignrel);
+
+static get_relation_stats_hook_type PrevGetRelationStatsHook = NULL;
 static bool IsSimpleDelete(ModifyTableState *mtstate, Relation resultRel);
 static void ShutdownPgLakeScan(ForeignScanState *node);
 
@@ -759,6 +770,10 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	 * average row width.  Otherwise, estimate using whatever statistics we
 	 * have locally, in a way similar to ordinary tables.
 	 */
+	if (baserel->reloptkind == RELOPT_BASEREL &&
+		RemoteEstimateEnabled(fpinfo->table))
+		EstimateRelSizeInPGDuck(root, baserel, fpinfo);
+
 	if (fpinfo->use_remote_estimate)
 	{
 		/*
@@ -823,6 +838,254 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	/* Set the relation index. */
 	fpinfo->relation_index = baserel->relid;
 }
+
+/*
+ * RemoteEstimateEnabled returns whether the foreign table sets the
+ * remote_estimate option.
+ */
+static bool
+RemoteEstimateEnabled(ForeignTable *table)
+{
+	ListCell   *lc;
+
+	foreach(lc, table->options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+
+		if (strcmp(def->defname, "remote_estimate") == 0)
+			return defGetBoolean(def);
+	}
+
+	return false;
+}
+
+
+/*
+ * EstimateRelSizeInPGDuck measures, in pgduck, how many rows of a base
+ * relation pass its pushed-down quals and how many distinct values each
+ * fetched column has among them.
+ *
+ * Without it every pg_lake scan is planned at ESTIMATED_ROW_COUNT rows and
+ * its columns have no statistics, so a join against a large heap table is
+ * planned as a nested loop no matter how many rows the scan returns.
+ * Measuring costs one aggregate query over the scan's files per planning, so
+ * it is opt-in per table.
+ *
+ * Quals that still hold Params (generic plans) cannot be evaluated here; we
+ * then keep the default estimate, as we do when the query fails. Inheritance
+ * and partition children keep it too, so that each child is still costed
+ * like the others for partition-wise plans.
+ */
+static void
+EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
+						PgLakeRelationInfo * fpinfo)
+{
+	StringInfoData sql;
+	List	   *retrievedAttrs = NIL;
+	List	   *paramsList = NIL;
+
+	initStringInfo(&sql);
+	deparseSelectStmtForRel(&sql, root, baserel, NIL, fpinfo->remote_conds,
+							NIL, false, false, false,
+							&retrievedAttrs, &paramsList);
+
+	if (paramsList != NIL)
+		return;
+
+	Query	   *scanQuery = ParseQuery(sql.data, NIL);
+
+	AdjustUniqueRelationIdentifiersViaAlias((Node *) scanQuery, NULL);
+	scanQuery = RewriteQueryTreeForPGDuck(scanQuery);
+
+	List	   *rteList = ReplacePgLakeTableWithReadTableFunc((Node *) scanQuery);
+	char	   *sqlTemplate = PreparePGDuckSQLTemplate(scanQuery);
+
+	/* prune data files with the relation's quals, as the scan itself does */
+	PlannerRelationRestriction *restriction =
+		PgLakeMakeNode(PlannerRelationRestriction);
+
+	restriction->rte = planner_rt_fetch(baserel->relid, root);
+	restriction->baseRestrictionList = baserel->baserestrictinfo;
+
+	PgLakeScanSnapshot *snapshot =
+		CreatePgLakeScanSnapshot(rteList, list_make1(restriction), NULL, false,
+								 InvalidOid);
+	char	   *scanSql = ReplaceReadTableFunctionCalls(sqlTemplate, snapshot, false);
+
+	int			columnCount = list_length(retrievedAttrs);
+	StringInfoData countSql;
+
+	initStringInfo(&countSql);
+	appendStringInfoString(&countSql, "SELECT count(*)");
+	for (int i = 1; i <= columnCount; i++)
+		appendStringInfo(&countSql, ", approx_count_distinct(c%d)", i);
+	appendStringInfo(&countSql, " FROM (%s) s", scanSql);
+	if (columnCount > 0)
+	{
+		appendStringInfoString(&countSql, " (");
+		for (int i = 1; i <= columnCount; i++)
+			appendStringInfo(&countSql, "%sc%d", i > 1 ? ", " : "", i);
+		appendStringInfoString(&countSql, ")");
+	}
+
+	char	   *errorMessage = NULL;
+	PGDuckConnection *connection = TryGetPGDuckConnection(&errorMessage);
+
+	if (connection == NULL)
+		return;
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(connection, countSql.data);
+
+	if (PGDuckResultHasError(result) || PQntuples(result) != 1)
+	{
+		elog(DEBUG1, "pg_lake remote estimate failed for \"%s\": %s",
+			 get_rel_name(fpinfo->table->relid), PQresultErrorMessage(result));
+		PQclear(result);
+		ReleasePGDuckConnection(connection);
+		return;
+	}
+
+	double		rows = strtod(PQgetvalue(result, 0, 0), NULL);
+	int			maxAttno = 0;
+	ListCell   *lc;
+
+	foreach(lc, retrievedAttrs)
+		maxAttno = Max(maxAttno, lfirst_int(lc));
+
+	fpinfo->remote_ndistinct_len = maxAttno + 1;
+	fpinfo->remote_ndistinct = palloc0(sizeof(double) * (maxAttno + 1));
+
+	int			column = 1;
+
+	foreach(lc, retrievedAttrs)
+	{
+		int			attno = lfirst_int(lc);
+
+		if (attno > 0)
+			fpinfo->remote_ndistinct[attno] =
+				Min(strtod(PQgetvalue(result, 0, column), NULL), rows);
+		column++;
+	}
+
+	PQclear(result);
+	ReleasePGDuckConnection(connection);
+
+	fpinfo->has_remote_estimate = true;
+	fpinfo->remote_rows = clamp_row_est(rows);
+
+	/*
+	 * The pushed-down quals are already applied, so the measured rows are the
+	 * relation's size from the planner's point of view.
+	 */
+	baserel->tuples = fpinfo->remote_rows;
+
+	elog(DEBUG1, "pg_lake remote estimate for \"%s\": %.0f rows",
+		 get_rel_name(fpinfo->table->relid), fpinfo->remote_rows);
+}
+
+
+/*
+ * PgLakeGetRelationStats gives the planner the distinct counts measured by
+ * EstimateRelSizeInPGDuck, as a pg_statistic tuple with only stadistinct
+ * set, so that estimate_num_groups sizes DISTINCT and GROUP BY over a
+ * pg_lake scan correctly.
+ */
+static bool
+PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
+					   AttrNumber attnum, VariableStatData *vardata)
+{
+	if (PrevGetRelationStatsHook &&
+		PrevGetRelationStatsHook(root, rte, attnum, vardata))
+		return true;
+
+	RelOptInfo *rel = vardata->rel;
+
+	if (rel == NULL || rel->reloptkind != RELOPT_BASEREL ||
+		rel->fdwroutine == NULL ||
+		rel->fdwroutine->GetForeignRelSize != postgresGetForeignRelSize ||
+		rel->fdw_private == NULL)
+		return false;
+
+	PgLakeRelationInfo *fpinfo = (PgLakeRelationInfo *) rel->fdw_private;
+
+	if (!fpinfo->has_remote_estimate || attnum <= 0 ||
+		attnum >= fpinfo->remote_ndistinct_len ||
+		fpinfo->remote_ndistinct[attnum] <= 0)
+		return false;
+
+	Datum		values[Natts_pg_statistic] = {0};
+	bool		nulls[Natts_pg_statistic] = {0};
+
+	values[Anum_pg_statistic_starelid - 1] = ObjectIdGetDatum(rte->relid);
+	values[Anum_pg_statistic_staattnum - 1] = Int16GetDatum(attnum);
+	values[Anum_pg_statistic_stainherit - 1] = BoolGetDatum(rte->inh);
+	values[Anum_pg_statistic_stanullfrac - 1] = Float4GetDatum(0.0);
+	values[Anum_pg_statistic_stawidth - 1] = Int32GetDatum(0);
+	values[Anum_pg_statistic_stadistinct - 1] =
+		Float4GetDatum((float4) fpinfo->remote_ndistinct[attnum]);
+	for (int i = 0; i < STATISTIC_NUM_SLOTS; i++)
+	{
+		values[Anum_pg_statistic_stakind1 - 1 + i] = Int16GetDatum(0);
+		values[Anum_pg_statistic_staop1 - 1 + i] = ObjectIdGetDatum(InvalidOid);
+		values[Anum_pg_statistic_stacoll1 - 1 + i] = ObjectIdGetDatum(InvalidOid);
+		nulls[Anum_pg_statistic_stanumbers1 - 1 + i] = true;
+		nulls[Anum_pg_statistic_stavalues1 - 1 + i] = true;
+	}
+
+	Relation	statistic = table_open(StatisticRelationId, AccessShareLock);
+
+	vardata->statsTuple = heap_form_tuple(RelationGetDescr(statistic),
+										  values, nulls);
+	table_close(statistic, AccessShareLock);
+
+	vardata->freefunc = heap_freetuple;
+	vardata->acl_ok = true;
+
+	return true;
+}
+
+
+
+/*
+ * PushdownRowEstimate returns the row estimate of a pushed-down scan, join
+ * or aggregate.
+ *
+ * A base relation with a remote estimate reports its measured rows; anything
+ * else keeps ESTIMATED_ROW_COUNT. A join or aggregate over measured inputs is
+ * capped at what its inputs can produce, so it is never costed above doing
+ * the same work locally on those inputs (an aggregate pushed down over a
+ * 50-row scan must not cost like 1000 rows).
+ */
+static double
+PushdownRowEstimate(RelOptInfo *foreignrel)
+{
+	PgLakeRelationInfo *fpinfo = (PgLakeRelationInfo *) foreignrel->fdw_private;
+
+	if (fpinfo->has_remote_estimate)
+		return fpinfo->remote_rows;
+
+	if (IS_SIMPLE_REL(foreignrel) || fpinfo->outerrel == NULL)
+		return ESTIMATED_ROW_COUNT;
+
+	double		inputRows = PushdownRowEstimate(fpinfo->outerrel);
+
+	if (fpinfo->innerrel != NULL)
+		inputRows *= PushdownRowEstimate(fpinfo->innerrel);
+
+	return Min(ESTIMATED_ROW_COUNT, clamp_row_est(inputRows));
+}
+
+/*
+ * InitRemoteEstimateHooks installs the planner statistics hook used by
+ * tables with the remote_estimate option.
+ */
+void
+InitRemoteEstimateHooks(void)
+{
+	PrevGetRelationStatsHook = get_relation_stats_hook;
+	get_relation_stats_hook = PgLakeGetRelationStats;
+}
+
 
 
 /*
@@ -3286,7 +3549,7 @@ estimate_path_cost_size(PlannerInfo *root,
 	 * We hard code the expected row count from the top-level foreign scan
 	 * node. See comments on ESTIMATED_ROW_COUNT for the reasoning.
 	 */
-	double		rows = ESTIMATED_ROW_COUNT;
+	double		rows = PushdownRowEstimate(foreignrel);
 	double		retrieved_rows = rows;
 	int			width = fpinfo->width;
 	int			disabled_nodes = 0;

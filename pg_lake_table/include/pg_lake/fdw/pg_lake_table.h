@@ -98,6 +98,17 @@ typedef struct PgLakeRelationInfo
 	Cost		rel_startup_cost;
 	Cost		rel_total_cost;
 
+	/*
+	 * Row count and per-column distinct counts of a base relation after its
+	 * pushed-down quals, measured in pgduck at plan time when the table sets
+	 * remote_estimate. remote_ndistinct is indexed by attribute number; zero
+	 * means not measured.
+	 */
+	bool		has_remote_estimate;
+	double		remote_rows;
+	double	   *remote_ndistinct;
+	int			remote_ndistinct_len;
+
 	/* Options extracted from catalogs. */
 	bool		use_remote_estimate;
 	Cost		fdw_startup_cost;
@@ -184,6 +195,7 @@ typedef void (*PgLakeForeignScanTupleHookType) (ForeignScanState *node,
 extern PGDLLEXPORT PgLakeForeignScanTupleHookType PgLakeForeignScanTupleHook;
 
 /* in postgres_fdw.c */
+extern void InitRemoteEstimateHooks(void);
 extern int	set_transmission_modes(void);
 extern void reset_transmission_modes(int nestlevel);
 extern void process_pending_request(AsyncRequest *areq);

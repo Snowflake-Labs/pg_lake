@@ -465,6 +465,7 @@ _PG_init(void)
 
 	InitializeDropTableHandler();
 	InitializeFullQueryPushdown();
+	InitRemoteEstimateHooks();
 
 	RegisterPgLakeCustomNodes();
 

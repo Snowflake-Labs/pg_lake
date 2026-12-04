@@ -1916,3 +1916,76 @@ def test_closing_a_cursor_drops_only_its_answers(
     assert rows[0][1] == 9
     assert catalog_reads == 0, f"expected no catalog read, got {catalog_reads}"
     pg_conn.commit()
+
+
+# A table with remote_estimate asks the catalog while the statement is
+# planned, before the portal that runs it exists.  The portal takes that
+# answer over, so planning and execution still read one version, and the next
+# statement reads the catalog anew.
+def test_remote_estimate_plans_and_runs_with_one_version(
+    pg_conn,
+    app_user,
+    s3,
+    extension,
+    with_default_location,
+    adjust_object_store_settings,
+    reader_catalog_prefix,
+):
+    schema = "test_osc_remote_estimate"
+    _reset_schema(pg_conn, schema)
+    key, body_early, body_late = _two_catalog_versions(
+        pg_conn, s3, schema, ["read_tbl"], 5, 4, reader_catalog_prefix
+    )
+    run_command(
+        f"ALTER FOREIGN TABLE {schema}.read_tbl OPTIONS (ADD remote_estimate 'true')",
+        pg_conn,
+    )
+    _put_catalog(s3, key, body_early)
+    pg_conn.commit()
+
+    # the plan is built from the rows the catalog's version has
+    run_command("SET LOCAL pg_lake_table.enable_full_query_pushdown TO off", pg_conn)
+    plan = run_query(f"EXPLAIN SELECT a FROM {schema}.read_tbl", pg_conn)
+    assert "rows=5 " in plan[0][0], plan
+    pg_conn.rollback()
+
+    count_query = f"SELECT count(*) FROM {schema}.read_tbl"
+
+    rows, catalog_reads = _run_counting_catalog_reads(pg_conn, count_query)
+    assert rows[0][0] == 5
+    assert catalog_reads == 1, f"expected one catalog read, got {catalog_reads}"
+
+    _put_catalog(s3, key, body_late)
+
+    rows, catalog_reads = _run_counting_catalog_reads(pg_conn, count_query)
+    assert rows[0][0] == 9
+    assert catalog_reads == 1, f"expected one catalog read, got {catalog_reads}"
+
+    # each statement of one message plans with the version it runs with
+    _put_catalog(s3, key, body_early)
+    catalog_reads = _count_catalog_reads(pg_conn, f"{count_query}; {count_query}")
+    assert catalog_reads == 2, f"expected two catalog reads, got {catalog_reads}"
+
+    # a cursor plans while DECLARE runs and keeps that version
+    catalog_reads = _count_catalog_reads(
+        pg_conn, f"DECLARE estimated_cursor CURSOR FOR {count_query}"
+    )
+    assert catalog_reads == 1, f"expected one catalog read, got {catalog_reads}"
+    _put_catalog(s3, key, body_late)
+    assert run_query("FETCH ALL FROM estimated_cursor", pg_conn)[0][0] == 5
+    pg_conn.commit()
+
+    # with the extended protocol the plan is built at Bind and run at Execute
+    notices = []
+    with psycopg.connect(default_connection_string(app_user)) as conn:
+        conn.add_notice_handler(
+            lambda diagnostic: notices.append(diagnostic.message_primary)
+        )
+        conn.execute("SET client_min_messages TO DEBUG1")
+        conn.commit()
+
+        row = conn.execute(f"{count_query} WHERE a >= %s", (0,)).fetchone()
+        assert row[0] == 9
+        catalog_reads = len([n for n in notices if CATALOG_READ_MESSAGE in n])
+        assert catalog_reads == 1, f"expected one catalog read, got {catalog_reads}"
+        conn.commit()
