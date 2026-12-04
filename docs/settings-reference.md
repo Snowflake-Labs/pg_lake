@@ -79,7 +79,7 @@ See [performance](performance.md) for how these affect queries.
 | `pg_lake_table.max_file_removals_per_vacuum`<span class="pglake-meta">Default `10000`, set by superuser</span> | Maximum file deletions in a single VACUUM run. |
 | `pg_lake_engine.orphaned_file_retention_period`<span class="pglake-meta">Default `10d`, set by superuser</span> | How long unreferenced files are kept before VACUUM deletes them. |
 | `pg_lake_engine.vacuum_file_remove_max_retries`<span class="pglake-meta">Default `145`, set by superuser</span> | Attempts to delete a file before giving up on it. |
-| `pg_lake_table.enable_delete_file_function`<span class="pglake-meta">Default `off`, set by superuser</span> | Allow `lake_file.delete()` to delete files. |
+| `pg_lake_table.enable_delete_file_function`<span class="pglake-meta">Default `on`, set by superuser</span> | Deprecated, to be removed. Grant `EXECUTE` on `lake_file.delete()` instead. |
 
 ## Catalogs
 
