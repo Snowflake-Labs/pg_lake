@@ -35,7 +35,13 @@
 typedef enum PruneType
 {
 	PARTIAL_MATCH,
-	FULL_MATCH
+	FULL_MATCH,
+
+	/*
+	 * like FULL_MATCH, but also from the bounds of nullable columns, so a
+	 * file may hold NULLs that do not match; only good for estimates
+	 */
+	ESTIMATE_FULL_MATCH
 }			PruneType;
 
 extern bool EnableDataFilePruning;

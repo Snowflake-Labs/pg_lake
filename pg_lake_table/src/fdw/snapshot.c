@@ -85,6 +85,45 @@ static int	NullSafeStrcmp(const char *a, const char *b);
 static bool TypesAreCompatible(PGType pgType, PGType icebergType);
 
 /*
+ * Whether the snapshot being created marks the data files every row of which
+ * passes the filters, which CreatePgLakeScanSnapshotForEstimate asks for.
+ * The marks come from ESTIMATE_FULL_MATCH, which can also mark a file that
+ * holds NULLs, so such a snapshot is for estimates and reads only.
+ */
+static bool MarkFullMatches = false;
+
+
+/*
+ * CreatePgLakeScanSnapshotForEstimate creates the snapshot of a single
+ * relation that the planner estimates a scan from.  Unlike a snapshot for a
+ * read, it marks the files whose statistics show every row passes the
+ * filters, so that their row counts can be taken as they are.
+ */
+PgLakeScanSnapshot *
+CreatePgLakeScanSnapshotForEstimate(RangeTblEntry *rte,
+									PlannerRelationRestriction * restriction)
+{
+	PgLakeScanSnapshot *snapshot = NULL;
+
+	MarkFullMatches = true;
+
+	PG_TRY();
+	{
+		snapshot = CreatePgLakeScanSnapshot(list_make1(rte),
+											list_make1(restriction), NULL,
+											false, InvalidOid);
+	}
+	PG_FINALLY();
+	{
+		MarkFullMatches = false;
+	}
+	PG_END_TRY();
+
+	return snapshot;
+}
+
+
+/*
  * CreatePgLakeScanSnapshot generates a current snapshot for a list
  * of pg_lake relation rtes, where a snapshot is a list
  * of files for each table.
@@ -240,6 +279,9 @@ CreateTableScanForRelation(Oid relationId, Snapshot snapshot, int uniqueRelation
 		 */
 		if (isResultRelation)
 			fullMatches = PruneDataFiles(relationId, prunedDataFiles, baseRestrictInfoList, FULL_MATCH);
+		else if (MarkFullMatches)
+			fullMatches = PruneDataFiles(relationId, prunedDataFiles, baseRestrictInfoList,
+										 ESTIMATE_FULL_MATCH);
 
 		/*
 		 * fullMatches is produced by filtering prunedDataFiles in order, so
@@ -715,6 +757,30 @@ CreateTableScanForIcebergMetadata(Oid relationId, IcebergTableMetadata * metadat
 
 	ConvertIcebergDataFilesToFileScan(retainedFiles, deleteFiles, fileConstants,
 									  fileScans, positionDeleteScans);
+
+	if (MarkFullMatches)
+	{
+		List	   *fullMatches = PruneDataFiles(relationId, retainedFiles,
+												 baseRestrictInfoList,
+												 ESTIMATE_FULL_MATCH);
+		ListCell   *fullMatchCell = list_head(fullMatches);
+
+		/* fullMatches is an ordered sublist of retainedFiles, as above */
+		foreach_ptr(DataFile, dataFile, retainedFiles)
+		{
+			if (fullMatchCell == NULL)
+				break;
+
+			if (lfirst(fullMatchCell) == dataFile)
+			{
+				PgLakeFileScan *fileScan =
+					list_nth(*fileScans, foreach_current_index(dataFile));
+
+				fileScan->allRowsMatch = true;
+				fullMatchCell = lnext(fullMatches, fullMatchCell);
+			}
+		}
+	}
 	*equalityDeleteReadGroups = PlanIcebergEqualityDeletes(metadata, retainedFiles, deleteFiles,
 														   *fileScans, equalityDeleteScans);
 }

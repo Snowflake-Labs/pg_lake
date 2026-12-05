@@ -19,6 +19,7 @@
 
 #include "nodes/pg_list.h"
 #include "pg_lake/iceberg/metadata_spec.h"
+#include "pg_lake/planner/restriction_collector.h"
 
 /*
  * PgLakeFileScan represents a single file to scan.
@@ -103,6 +104,8 @@ PgLakeScanSnapshot *CreatePgLakeScanSnapshot(List *rteList,
 											 ParamListInfo externalParams,
 											 bool includeChildren,
 											 Oid resultRelationId);
+PgLakeScanSnapshot *CreatePgLakeScanSnapshotForEstimate(RangeTblEntry *rte,
+														PlannerRelationRestriction * restriction);
 PgLakeTableScan *GetTableScanByRelationId(PgLakeScanSnapshot * snapshot, Oid relationId);
 extern PGDLLEXPORT List *GetFileScanPathList(List *fileScans, uint64 *rowCount, bool skipFullScans);
 void		SnapshotFilesScanned(PgLakeScanSnapshot * scanSnapshot, int *dataFileScans, int *deleteFileScans);

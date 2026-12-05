@@ -558,12 +558,19 @@ static void FinishForeignModify(PgLakeModifyState * modifyState);
 static void ErrorIfSystemColumnUsed(Oid relationId, AttrNumber attnum);
 static bool AdjustUniqueRelationIdentifiersViaAlias(Node *node, void *context);
 static bool RemoteEstimateEnabled(ForeignTable *table);
-static void EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
-									PgLakeRelationInfo * fpinfo);
+static void EstimateRelSizeFromMetadata(PlannerInfo *root, RelOptInfo *baserel,
+										PgLakeRelationInfo * fpinfo);
+static bool ContainsParamWalker(Node *node, void *context);
+static Bitmapset *ColumnsSizedByPlanner(PlannerInfo *root, RelOptInfo *baserel);
+static bool MeasureInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
+							PgLakeRelationInfo * fpinfo,
+							PgLakeScanSnapshot * snapshot,
+							bool countRows, Bitmapset *distinctAttrs,
+							double *rows);
 static bool PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
 								   AttrNumber attnum, VariableStatData *vardata);
 
-static double PushdownRowEstimate(RelOptInfo *foreignrel);
+static double PushdownRowEstimate(PlannerInfo *root, RelOptInfo *foreignrel);
 
 static get_relation_stats_hook_type PrevGetRelationStatsHook = NULL;
 static bool IsSimpleDelete(ModifyTableState *mtstate, Relation resultRel);
@@ -769,8 +776,9 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	 * have locally, in a way similar to ordinary tables.
 	 */
 	if (baserel->reloptkind == RELOPT_BASEREL &&
-		RemoteEstimateEnabled(fpinfo->table))
-		EstimateRelSizeInPGDuck(root, baserel, fpinfo);
+		RemoteEstimateEnabled(fpinfo->table) &&
+		IsIcebergTable(fpinfo->table->relid))
+		EstimateRelSizeFromMetadata(root, baserel, fpinfo);
 
 	if (fpinfo->use_remote_estimate)
 	{
@@ -859,24 +867,217 @@ RemoteEstimateEnabled(ForeignTable *table)
 
 
 /*
- * EstimateRelSizeInPGDuck measures, in pgduck, how many rows of a base
- * relation pass its pushed-down quals and how many distinct values each
- * fetched column has among them.
+ * EstimateRelSizeFromMetadata estimates how many rows of a base relation
+ * pass its pushed-down quals, and how many distinct values the columns the
+ * plan depends on have among them.
  *
  * Without it every pg_lake scan is planned at ESTIMATED_ROW_COUNT rows and
  * its columns have no statistics, so a join against a large heap table is
  * planned as a nested loop no matter how many rows the scan returns.
- * Measuring costs one aggregate query over the scan's files per planning, so
- * it is opt-in per table.
+ *
+ * The data files are pruned with the quals, as the scan prunes them. A file
+ * whose statistics show every row passes the quals counts its live rows from
+ * the Iceberg metadata. The other files can hold any number of matching rows
+ * (a compacted file holds many batches of a change log); they are counted in
+ * pgduck, reading only them, unless all of them together cannot take the
+ * estimate past ESTIMATED_ROW_COUNT, which is what the planner assumes
+ * anyway. Distinct counts are measured in the same query, only when the scan
+ * can return more than ESTIMATED_ROW_COUNT rows, and only for the columns
+ * used in joins, DISTINCT and GROUP BY, which are the ones the planner sizes
+ * groups and join selectivity from.
  *
  * Quals that still hold Params (generic plans) cannot be evaluated here; we
- * then keep the default estimate, as we do when the query fails. Inheritance
- * and partition children keep it too, so that each child is still costed
- * like the others for partition-wise plans.
+ * then keep the default estimate, as we do when a file has no row count or
+ * the query fails. Inheritance and partition children keep it too, so that
+ * each child is still costed like the others for partition-wise plans.
  */
 static void
-EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
-						PgLakeRelationInfo * fpinfo)
+EstimateRelSizeFromMetadata(PlannerInfo *root, RelOptInfo *baserel,
+							PgLakeRelationInfo * fpinfo)
+{
+	if (ContainsParamWalker((Node *) extract_actual_clauses(fpinfo->remote_conds,
+															false), NULL))
+		return;
+
+	RangeTblEntry *rte = planner_rt_fetch(baserel->relid, root);
+	PlannerRelationRestriction *restriction =
+		PgLakeMakeNode(PlannerRelationRestriction);
+
+	restriction->rte = rte;
+	restriction->baseRestrictionList = baserel->baserestrictinfo;
+
+	PgLakeScanSnapshot *snapshot =
+		CreatePgLakeScanSnapshotForEstimate(rte, restriction);
+	PgLakeTableScan *tableScan = linitial(snapshot->tableScans);
+
+	double		fullMatchRows = 0;
+	double		partialMatchRows = 0;
+	List	   *partialMatchScans = NIL;
+
+	foreach_ptr(PgLakeFileScan, fileScan, tableScan->fileScans)
+	{
+		if (fileScan->rowCount == ROW_COUNT_NOT_SET)
+			return;
+
+		double		liveRows = fileScan->rowCount - fileScan->deletedRowCount;
+
+		if (fileScan->allRowsMatch)
+			fullMatchRows += liveRows;
+		else
+		{
+			partialMatchRows += liveRows;
+			partialMatchScans = lappend(partialMatchScans, fileScan);
+		}
+	}
+
+	double		maxRows = fullMatchRows + partialMatchRows;
+	bool		countRows = partialMatchScans != NIL &&
+		maxRows > ESTIMATED_ROW_COUNT;
+	Bitmapset  *distinctAttrs = NULL;
+
+	if (maxRows > ESTIMATED_ROW_COUNT)
+		distinctAttrs = ColumnsSizedByPlanner(root, baserel);
+
+	double		rows;
+
+	if (countRows || distinctAttrs != NULL)
+	{
+		/*
+		 * Distinct counts need every file, and equality deletes are planned
+		 * against the full file list; otherwise only the files the metadata
+		 * cannot count are read.
+		 */
+		bool		readAllFiles = distinctAttrs != NULL ||
+			tableScan->equalityDeleteReadGroups != NIL;
+
+		if (!readAllFiles)
+			tableScan->fileScans = partialMatchScans;
+
+		double		measuredRows = 0;
+
+		if (!MeasureInPGDuck(root, baserel, fpinfo, snapshot, countRows,
+							 distinctAttrs, &measuredRows))
+			return;
+
+		if (!countRows)
+			rows = fullMatchRows;
+		else if (readAllFiles)
+			rows = measuredRows;
+		else
+			rows = fullMatchRows + measuredRows;
+	}
+	else
+	{
+		Selectivity partialSelectivity =
+			clauselist_selectivity(root, fpinfo->remote_conds, baserel->relid,
+								   JOIN_INNER, NULL);
+
+		rows = fullMatchRows + partialMatchRows * partialSelectivity;
+	}
+
+	fpinfo->has_remote_estimate = true;
+	fpinfo->remote_rows = clamp_row_est(rows);
+
+	if (fpinfo->remote_ndistinct != NULL)
+	{
+		for (int attno = 0; attno < fpinfo->remote_ndistinct_len; attno++)
+			fpinfo->remote_ndistinct[attno] =
+				Min(fpinfo->remote_ndistinct[attno], fpinfo->remote_rows);
+	}
+
+	/*
+	 * The pushed-down quals are already applied, so the estimated rows are
+	 * the relation's size from the planner's point of view.
+	 */
+	baserel->tuples = fpinfo->remote_rows;
+
+	elog(DEBUG1, "pg_lake remote estimate for \"%s\": %.0f rows",
+		 get_rel_name(fpinfo->table->relid), fpinfo->remote_rows);
+}
+
+
+/*
+ * ContainsParamWalker returns whether a node tree holds a Param.
+ */
+static bool
+ContainsParamWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Param))
+		return true;
+
+	return expression_tree_walker(node, ContainsParamWalker, context);
+}
+
+
+/*
+ * ColumnsSizedByPlanner returns the attribute numbers of the columns of a base
+ * relation whose distinct counts the planner uses for this query: the ones in
+ * join clauses, including equivalence classes that join it to another
+ * relation, and in DISTINCT and GROUP BY.
+ */
+static Bitmapset *
+ColumnsSizedByPlanner(PlannerInfo *root, RelOptInfo *baserel)
+{
+	Index		relid = baserel->relid;
+	List	   *exprs = NIL;
+
+	foreach_ptr(RestrictInfo, joinClause, baserel->joininfo)
+		exprs = lappend(exprs, joinClause->clause);
+
+	if (baserel->has_eclass_joins)
+	{
+		foreach_ptr(EquivalenceClass, eclass, root->eq_classes)
+		{
+			if (eclass->ec_has_const ||
+				!bms_is_member(relid, eclass->ec_relids) ||
+				bms_membership(eclass->ec_relids) != BMS_MULTIPLE)
+				continue;
+
+			foreach_ptr(EquivalenceMember, member, eclass->ec_members)
+				exprs = lappend(exprs, member->em_expr);
+		}
+	}
+
+	Query	   *parse = root->parse;
+
+	foreach_ptr(SortGroupClause, clause, parse->distinctClause)
+		exprs = lappend(exprs, get_sortgroupclause_expr(clause, parse->targetList));
+	foreach_ptr(SortGroupClause, clause, parse->groupClause)
+		exprs = lappend(exprs, get_sortgroupclause_expr(clause, parse->targetList));
+
+	Bitmapset  *varattnos = NULL;
+
+	pull_varattnos((Node *) exprs, relid, &varattnos);
+
+	/* pull_varattnos offsets by FirstLowInvalidHeapAttributeNumber */
+	Bitmapset  *attrs = NULL;
+	int			member = -1;
+
+	while ((member = bms_next_member(varattnos, member)) >= 0)
+	{
+		AttrNumber	attno = member + FirstLowInvalidHeapAttributeNumber;
+
+		if (attno > 0)
+			attrs = bms_add_member(attrs, attno);
+	}
+
+	return attrs;
+}
+
+
+/*
+ * MeasureInPGDuck runs one aggregate in pgduck over the scan of a base
+ * relation, reading the files of the given snapshot: count(*) into *rows if
+ * countRows, and approx_count_distinct for the columns in distinctAttrs into
+ * fpinfo->remote_ndistinct. Returns false if the query could not be run.
+ */
+static bool
+MeasureInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
+				PgLakeRelationInfo * fpinfo, PgLakeScanSnapshot * snapshot,
+				bool countRows, Bitmapset *distinctAttrs, double *rows)
 {
 	StringInfoData sql;
 	List	   *retrievedAttrs = NIL;
@@ -888,51 +1089,58 @@ EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
 							&retrievedAttrs, &paramsList);
 
 	if (paramsList != NIL)
-		return;
+		return false;
 
 	Query	   *scanQuery = ParseQuery(sql.data, NIL);
 
 	AdjustUniqueRelationIdentifiersViaAlias((Node *) scanQuery, NULL);
 	scanQuery = RewriteQueryTreeForPGDuck(scanQuery);
 
-	List	   *rteList = ReplacePgLakeTableWithReadTableFunc((Node *) scanQuery);
+	(void) ReplacePgLakeTableWithReadTableFunc((Node *) scanQuery);
 	char	   *sqlTemplate = PreparePGDuckSQLTemplate(scanQuery);
-
-	/* prune data files with the relation's quals, as the scan itself does */
-	PlannerRelationRestriction *restriction =
-		PgLakeMakeNode(PlannerRelationRestriction);
-
-	restriction->rte = planner_rt_fetch(baserel->relid, root);
-	restriction->baseRestrictionList = baserel->baserestrictinfo;
-
-	PgLakeScanSnapshot *snapshot =
-		CreatePgLakeScanSnapshot(rteList, list_make1(restriction), NULL, false,
-								 InvalidOid);
 	char	   *scanSql = ReplaceReadTableFunctionCalls(sqlTemplate, snapshot, false);
 
 	int			columnCount = list_length(retrievedAttrs);
-	StringInfoData countSql;
+	List	   *measuredAttrs = NIL;
+	StringInfoData measureSql;
 
-	initStringInfo(&countSql);
-	appendStringInfoString(&countSql, "SELECT count(*)");
-	for (int i = 1; i <= columnCount; i++)
-		appendStringInfo(&countSql, ", approx_count_distinct(c%d)", i);
-	appendStringInfo(&countSql, " FROM (%s) s", scanSql);
+	initStringInfo(&measureSql);
+	appendStringInfoString(&measureSql, "SELECT ");
+	if (countRows)
+		appendStringInfoString(&measureSql, "count(*)");
+	foreach_int(attno, retrievedAttrs)
+	{
+		/* system columns, such as ctid for a DELETE, have no distinct count */
+		if (attno <= 0 || !bms_is_member(attno, distinctAttrs))
+			continue;
+
+		appendStringInfo(&measureSql, "%sapprox_count_distinct(c%d)",
+						 countRows || measuredAttrs != NIL ? ", " : "",
+						 foreach_current_index(attno) + 1);
+		measuredAttrs = lappend_int(measuredAttrs, attno);
+	}
+
+	if (!countRows && measuredAttrs == NIL)
+		return false;
+
+	appendStringInfo(&measureSql, " FROM (%s) s", scanSql);
 	if (columnCount > 0)
 	{
-		appendStringInfoString(&countSql, " (");
+		appendStringInfoString(&measureSql, " (");
 		for (int i = 1; i <= columnCount; i++)
-			appendStringInfo(&countSql, "%sc%d", i > 1 ? ", " : "", i);
-		appendStringInfoString(&countSql, ")");
+			appendStringInfo(&measureSql, "%sc%d", i > 1 ? ", " : "", i);
+		appendStringInfoString(&measureSql, ")");
 	}
 
 	char	   *errorMessage = NULL;
 	PGDuckConnection *connection = TryGetPGDuckConnection(&errorMessage);
 
 	if (connection == NULL)
-		return;
+		return false;
 
-	PGresult   *result = ExecuteQueryOnPGDuckConnection(connection, countSql.data);
+	elog(DEBUG1, "pg_lake remote estimate measures: %s", measureSql.data);
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(connection, measureSql.data);
 
 	if (PGDuckResultHasError(result) || PQntuples(result) != 1)
 	{
@@ -940,51 +1148,39 @@ EstimateRelSizeInPGDuck(PlannerInfo *root, RelOptInfo *baserel,
 			 get_rel_name(fpinfo->table->relid), PQresultErrorMessage(result));
 		PQclear(result);
 		ReleasePGDuckConnection(connection);
-		return;
+		return false;
 	}
 
-	double		rows = strtod(PQgetvalue(result, 0, 0), NULL);
-	int			maxAttno = 0;
-	ListCell   *lc;
+	int			column = 0;
 
-	foreach(lc, retrievedAttrs)
-		maxAttno = Max(maxAttno, lfirst_int(lc));
+	if (countRows)
+		*rows = strtod(PQgetvalue(result, 0, column++), NULL);
 
-	fpinfo->remote_ndistinct_len = maxAttno + 1;
-	fpinfo->remote_ndistinct = palloc0(sizeof(double) * (maxAttno + 1));
-
-	int			column = 1;
-
-	foreach(lc, retrievedAttrs)
+	if (measuredAttrs != NIL)
 	{
-		int			attno = lfirst_int(lc);
+		int			maxAttno = 0;
 
-		if (attno > 0)
+		foreach_int(attno, measuredAttrs)
+			maxAttno = Max(maxAttno, attno);
+
+		fpinfo->remote_ndistinct_len = maxAttno + 1;
+		fpinfo->remote_ndistinct = palloc0(sizeof(double) * (maxAttno + 1));
+
+		foreach_int(attno, measuredAttrs)
 			fpinfo->remote_ndistinct[attno] =
-				Min(strtod(PQgetvalue(result, 0, column), NULL), rows);
-		column++;
+			strtod(PQgetvalue(result, 0, column++), NULL);
 	}
 
 	PQclear(result);
 	ReleasePGDuckConnection(connection);
 
-	fpinfo->has_remote_estimate = true;
-	fpinfo->remote_rows = clamp_row_est(rows);
-
-	/*
-	 * The pushed-down quals are already applied, so the measured rows are the
-	 * relation's size from the planner's point of view.
-	 */
-	baserel->tuples = fpinfo->remote_rows;
-
-	elog(DEBUG1, "pg_lake remote estimate for \"%s\": %.0f rows",
-		 get_rel_name(fpinfo->table->relid), fpinfo->remote_rows);
+	return true;
 }
 
 
 /*
  * PgLakeGetRelationStats gives the planner the distinct counts measured by
- * EstimateRelSizeInPGDuck, as a pg_statistic tuple with only stadistinct
+ * EstimateRelSizeFromMetadata, as a pg_statistic tuple with only stadistinct
  * set, so that estimate_num_groups sizes DISTINCT and GROUP BY over a
  * pg_lake scan correctly.
  */
@@ -1048,14 +1244,15 @@ PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
  * PushdownRowEstimate returns the row estimate of a pushed-down scan, join
  * or aggregate.
  *
- * A base relation with a remote estimate reports its measured rows; anything
- * else keeps ESTIMATED_ROW_COUNT. A join or aggregate over measured inputs is
- * capped at what its inputs can produce, so it is never costed above doing
+ * A base relation with a remote estimate reports its estimated rows; anything
+ * else keeps ESTIMATED_ROW_COUNT. A join or aggregate over estimated inputs
+ * is capped at what its inputs can produce, so it is never costed above doing
  * the same work locally on those inputs (an aggregate pushed down over a
- * 50-row scan must not cost like 1000 rows).
+ * 50-row scan must not cost like 1000 rows), and an aggregate without
+ * GROUP BY returns one row.
  */
 static double
-PushdownRowEstimate(RelOptInfo *foreignrel)
+PushdownRowEstimate(PlannerInfo *root, RelOptInfo *foreignrel)
 {
 	PgLakeRelationInfo *fpinfo = (PgLakeRelationInfo *) foreignrel->fdw_private;
 
@@ -1065,10 +1262,15 @@ PushdownRowEstimate(RelOptInfo *foreignrel)
 	if (IS_SIMPLE_REL(foreignrel) || fpinfo->outerrel == NULL)
 		return ESTIMATED_ROW_COUNT;
 
-	double		inputRows = PushdownRowEstimate(fpinfo->outerrel);
+	double		inputRows = PushdownRowEstimate(root, fpinfo->outerrel);
 
 	if (fpinfo->innerrel != NULL)
-		inputRows *= PushdownRowEstimate(fpinfo->innerrel);
+		inputRows *= PushdownRowEstimate(root, fpinfo->innerrel);
+
+	if (IS_UPPER_REL(foreignrel) && fpinfo->stage == UPPERREL_GROUP_AGG &&
+		root->parse->groupClause == NIL && root->parse->groupingSets == NIL &&
+		inputRows < ESTIMATED_ROW_COUNT)
+		return 1;
 
 	return Min(ESTIMATED_ROW_COUNT, clamp_row_est(inputRows));
 }
@@ -3535,7 +3737,7 @@ estimate_path_cost_size(PlannerInfo *root,
 	 * We hard code the expected row count from the top-level foreign scan
 	 * node. See comments on ESTIMATED_ROW_COUNT for the reasoning.
 	 */
-	double		rows = PushdownRowEstimate(foreignrel);
+	double		rows = PushdownRowEstimate(root, foreignrel);
 	double		retrieved_rows = rows;
 	int			width = fpinfo->width;
 	int			disabled_nodes = 0;

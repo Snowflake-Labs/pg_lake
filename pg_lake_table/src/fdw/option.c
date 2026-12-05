@@ -121,6 +121,7 @@ pg_lake_table_validator(PG_FUNCTION_ARGS)
 	bool		lowercaseColumnNames = false;
 
 	CopyDataFormat copyDataFormat = DATA_FORMAT_INVALID;
+	bool		remoteEstimate = false;
 	CopyDataCompression copyDataCompression = DATA_COMPRESSION_INVALID;
 
 	/* Build our options lists if we didn't yet. */
@@ -245,8 +246,7 @@ pg_lake_table_validator(PG_FUNCTION_ARGS)
 		}
 		else if (catalog == ForeignTableRelationId && strcmp(def->defname, "remote_estimate") == 0)
 		{
-			/* only accept boolean */
-			(void) defGetBoolean(def);
+			remoteEstimate = defGetBoolean(def);
 		}
 		else if (catalog == ForeignTableRelationId && strcmp(def->defname, "header") == 0)
 		{
@@ -495,6 +495,14 @@ pg_lake_table_validator(PG_FUNCTION_ARGS)
 		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR),
 						errmsg("\"%s\" option is only supported for iceberg "
 							   "format", LOWERCASE_COLUMN_NAMES_OPTION)));
+	}
+
+	/* the estimate is taken from Iceberg metadata */
+	if (remoteEstimate && copyDataFormat != DATA_FORMAT_ICEBERG)
+	{
+		ereport(ERROR, (errcode(ERRCODE_SYNTAX_ERROR),
+						errmsg("\"remote_estimate\" option is only supported for "
+							   "iceberg format")));
 	}
 
 	if (logFormat != NULL && copyDataFormat != DATA_FORMAT_LOG)

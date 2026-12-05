@@ -554,7 +554,7 @@ GenerateSyntheticTestQueryForRestrictInfo(int logLevel, RangeTblEntry *rte,
 
 	RangeTblEntry *rteCopy = copyObject(rte);
 
-	rte->perminfoindex = 1;
+	rteCopy->perminfoindex = 1;
 
 	query->rtable = list_make1(rteCopy);
 

@@ -212,11 +212,11 @@ PruneDataFiles(Oid relationId, List *dataFiles, List *baseRestrictInfoList, Prun
 		 *
 		 * For full match we say nothing matches,
 		 */
-		return pruneType == FULL_MATCH ? NIL : dataFiles;
+		return pruneType != PARTIAL_MATCH ? NIL : dataFiles;
 	}
 
 	/* special case for full match: no clauses means all match */
-	if (pruneType == FULL_MATCH && baseRestrictInfoList == NIL)
+	if (pruneType != PARTIAL_MATCH && baseRestrictInfoList == NIL)
 		return dataFiles;
 
 	/*
@@ -225,7 +225,7 @@ PruneDataFiles(Oid relationId, List *dataFiles, List *baseRestrictInfoList, Prun
 	 * match, since that also has no column filters but we still want pruning.
 	 */
 	if (columnsUsedInFilters == NIL)
-		return pruneType == FULL_MATCH ? NIL : dataFiles;
+		return pruneType != PARTIAL_MATCH ? NIL : dataFiles;
 
 	/*
 	 * predicate_refuted_by() expects the baseRestrictInfoList to have no

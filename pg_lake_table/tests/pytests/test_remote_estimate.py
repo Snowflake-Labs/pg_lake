@@ -45,13 +45,16 @@ def estimate_tables(superuser_conn, s3, extension):
         ALTER FOREIGN TABLE remote_estimate.changes
           OPTIONS (ADD remote_estimate 'false');
         -- batch 0: 50 keys, batch 1: 50000 keys,
-        -- batch 2: 20000 rows on only 10 keys
+        -- batch 2: 20000 rows on only 10 keys, batches 3 and 4: 3000 keys
         INSERT INTO remote_estimate.changes
           SELECT md5(i::text), 'D', 0 FROM generate_series(1, 50) i;
         INSERT INTO remote_estimate.changes
           SELECT md5(i::text), 'D', 1 FROM generate_series(1, 50000) i;
         INSERT INTO remote_estimate.changes
           SELECT md5((i % 10)::text), 'D', 2 FROM generate_series(1, 20000) i;
+        -- batches 3 and 4 share a file, as after compaction
+        INSERT INTO remote_estimate.changes
+          SELECT md5(i::text), 'D', 3 + i % 2 FROM generate_series(1, 6000) i;
         """,
         superuser_conn,
     )
@@ -92,10 +95,19 @@ def test_default_estimate(conn):
     assert rows == 1000
 
 
+def estimate_queries(query, conn):
+    """the queries planning a query sends to pgduck to estimate a scan"""
+    run_command("SET LOCAL client_min_messages TO DEBUG1", conn)
+    conn.notices.clear()
+    run_query("EXPLAIN " + query, conn)
+    run_command("SET LOCAL client_min_messages TO NOTICE", conn)
+    return [str(n) for n in conn.notices if "remote estimate measures:" in str(n)]
+
+
 def test_remote_estimate_rows(conn):
     set_remote_estimate(conn, "true")
 
-    # the measured count respects the pushed-down quals
+    # the count comes from the metadata of the files that pass the quals
     assert (
         foreign_scan_rows("SELECT * FROM remote_estimate.changes WHERE batch = 0", conn)
         == 50
@@ -104,7 +116,13 @@ def test_remote_estimate_rows(conn):
         foreign_scan_rows("SELECT * FROM remote_estimate.changes WHERE batch = 1", conn)
         == 50000
     )
-    assert foreign_scan_rows("SELECT * FROM remote_estimate.changes", conn) == 70050
+    assert foreign_scan_rows("SELECT * FROM remote_estimate.changes", conn) == 76050
+
+    # a file holding other batches too is counted in pgduck
+    assert (
+        foreign_scan_rows("SELECT * FROM remote_estimate.changes WHERE batch = 3", conn)
+        == 3000
+    )
 
 
 def test_remote_estimate_join_choice(conn):
@@ -158,3 +176,42 @@ def test_remote_estimate_invalid_value(conn):
         raise_error=False,
     )
     assert "requires a Boolean value" in error
+
+
+def test_remote_estimate_measures_only_what_the_plan_needs(conn):
+    set_remote_estimate(conn, "true")
+
+    # row counts come from metadata: a plain scan asks pgduck nothing
+    assert estimate_queries("SELECT * FROM remote_estimate.changes", conn) == []
+
+    # a scan that cannot exceed the default estimate needs no distinct count
+    assert estimate_queries(DELETE_QUERY.format(batch=0), conn) == []
+
+    # a larger one measures only the column the DISTINCT and join use, and
+    # takes the count of a fully matching file from metadata
+    queries = estimate_queries(DELETE_QUERY.format(batch=2), conn)
+    assert len(queries) == 1
+    assert queries[0].count("approx_count_distinct") == 1
+    assert "count(*)" not in queries[0]
+
+    # a file holding other batches too is counted, without distinct counts
+    # when the plan does not use them
+    queries = estimate_queries(
+        "SELECT * FROM remote_estimate.changes WHERE batch = 3", conn
+    )
+    assert len(queries) == 1
+    assert "count(*)" in queries[0]
+    assert "approx_count_distinct" not in queries[0]
+
+
+def test_remote_estimate_only_for_iceberg(conn):
+    error = run_command(
+        f"""
+        CREATE FOREIGN TABLE remote_estimate.csv_table (a int) SERVER pg_lake
+          OPTIONS (path 's3://{TEST_BUCKET}/remote_estimate/data.csv',
+                   format 'csv', remote_estimate 'true')
+        """,
+        conn,
+        raise_error=False,
+    )
+    assert '"remote_estimate" option is only supported for iceberg format' in error
