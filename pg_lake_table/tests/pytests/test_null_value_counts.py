@@ -9,8 +9,10 @@ Parquet file itself agree, whichever path wrote the file.
 
 import io
 import json
+from uuid import uuid4
 
 import fastavro
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from utils_pytest import (
@@ -106,6 +108,91 @@ def assert_null_counts_match_files(pg_conn, superuser_conn, s3, namespace, name)
         assert manifest[path] == catalog_counts, path
 
     return catalog
+
+
+def test_backfill_legacy_null_counts(
+    pg_conn, superuser_conn, s3, extension, with_default_location
+):
+    namespace = f"null_counts_backfill_{uuid4().hex}"
+    table = f"{namespace}.t"
+    key = f"{namespace}/legacy.parquet"
+    file_path = f"s3://{TEST_BUCKET}/{key}"
+    schema = pa.schema(
+        [
+            pa.field("id", pa.int32(), metadata={b"PARQUET:field_id": b"1"}),
+            pa.field("reading", pa.int32(), metadata={b"PARQUET:field_id": b"2"}),
+        ]
+    )
+    output = io.BytesIO()
+    pq.write_table(
+        pa.Table.from_pydict(
+            {"id": [1, 2, 3], "reading": [None, 42, None]}, schema=schema
+        ),
+        output,
+    )
+    s3.put_object(Bucket=TEST_BUCKET, Key=key, Body=output.getvalue())
+
+    def backfill():
+        return run_query(
+            f"SELECT lake_table.backfill_null_counts('{table}'::regclass, '{file_path}')",
+            pg_conn,
+        )[0][0]
+
+    try:
+        run_command(
+            f"""
+            CREATE SCHEMA {namespace};
+            CREATE TABLE {table} (id int, reading int) USING iceberg;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+        run_command(
+            f"""
+            CREATE PROCEDURE {namespace}.attach_test_files(regclass, text[])
+            AS 'pg_lake_table', 'add_files_to_table' LANGUAGE C;
+            """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        run_command(
+            f"""
+            CALL {namespace}.attach_test_files(
+                '{table}'::regclass, ARRAY['{file_path}']
+            );
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+        unknown = {file_path: {1: None, 2: None}}
+        assert catalog_null_counts(superuser_conn, table) == unknown
+        assert manifest_null_counts(pg_conn, s3, namespace, "t") == {file_path: {}}
+        superuser_conn.commit()
+
+        run_command("SAVEPOINT before_backfill", pg_conn)
+        assert backfill() == 2
+        run_command("ROLLBACK TO SAVEPOINT before_backfill", pg_conn)
+        pg_conn.commit()
+        assert catalog_null_counts(superuser_conn, table) == unknown
+        superuser_conn.commit()
+        assert manifest_null_counts(pg_conn, s3, namespace, "t") == {file_path: {}}
+
+        assert backfill() == 2
+        pg_conn.commit()
+        assert assert_null_counts_match_files(
+            pg_conn, superuser_conn, s3, namespace, "t"
+        ) == {file_path: {1: 0, 2: 2}}
+        superuser_conn.commit()
+
+        assert backfill() == 0
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        superuser_conn.rollback()
+        run_command(f"DROP SCHEMA IF EXISTS {namespace} CASCADE", pg_conn)
+        pg_conn.commit()
 
 
 def test_null_counts_on_every_write_path(

@@ -15,3 +15,9 @@ LANGUAGE C STRICT;
 CREATE FOREIGN DATA WRAPPER pg_lake_remote
   HANDLER pg_lake_table_handler
   VALIDATOR pg_lake_remote_validator;
+
+-- Recover missing null counts for one existing Iceberg data file.
+CREATE FUNCTION lake_table.backfill_null_counts(regclass, text)
+RETURNS integer
+AS 'MODULE_PATHNAME', 'pg_lake_backfill_null_counts'
+LANGUAGE C STRICT;

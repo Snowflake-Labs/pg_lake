@@ -77,6 +77,8 @@ typedef struct IcebergSnapshotBuilder
 	/* data or delete files to be removed */
 	List	   *removedEntries;
 
+	List	   *nullCountBackfills;
+
 	/* remove all data files (truncate) */
 	bool		removeAllEntries;
 
@@ -632,6 +634,7 @@ SnapshotOperationSummary(List *metadataOperations)
 					}
 					break;
 				}
+			case DATA_FILE_BACKFILL_NULL_COUNTS:
 			case DATA_FILE_MERGE_MANIFESTS:
 			case EXPIRE_OLD_SNAPSHOTS:
 				{
@@ -758,6 +761,10 @@ ProcessIcebergMetadataOperations(Oid relationId, List *metadataOperations,
 					 */
 					break;
 				}
+
+			case DATA_FILE_BACKFILL_NULL_COUNTS:
+				builder->nullCountBackfills = lappend(builder->nullCountBackfills, operation);
+				break;
 
 			case DATA_FILE_MERGE_MANIFESTS:
 				{
@@ -952,6 +959,139 @@ CreateManifestWriteContext(Oid relationId, IcebergTableMetadata * metadata,
 * delete files and appends them to the existing manifest files in the current
 * snapshot. If needed, we also apply manifest compaction.
 */
+/*
+ * Merge recovered counts into an existing entry. A conflicting known count
+ * must fail the transaction so the catalog and manifest cannot disagree.
+ */
+static bool
+ApplyManifestEntryNullCounts(IcebergManifestEntry * entry, List *recoveredCounts)
+{
+	size_t		originalLength = entry->data_file.null_value_counts_length;
+	size_t		length = originalLength;
+	ColumnStat *counts = entry->data_file.null_value_counts;
+	ListCell   *cell;
+
+	foreach(cell, recoveredCounts)
+	{
+		ParquetFieldNullCount *recovered = lfirst(cell);
+		size_t		index = 0;
+
+		for (; index < length; index++)
+		{
+			if (counts[index].column_id == recovered->fieldId)
+				break;
+		}
+
+		if (index < length)
+		{
+			if (counts[index].value != recovered->nullCount)
+				ereport(ERROR,
+						(errmsg("conflicting Iceberg null count for field %d in file \"%s\"",
+								recovered->fieldId, entry->data_file.file_path)));
+			continue;
+		}
+
+		if (length == originalLength)
+		{
+			counts = palloc(sizeof(ColumnStat) *
+							(originalLength + list_length(recoveredCounts)));
+			if (originalLength > 0)
+				memcpy(counts, entry->data_file.null_value_counts,
+					   sizeof(ColumnStat) * originalLength);
+		}
+
+		counts[length].column_id = recovered->fieldId;
+		counts[length].value = recovered->nullCount;
+		length++;
+	}
+
+	entry->data_file.null_value_counts = counts;
+	entry->data_file.null_value_counts_length = length;
+
+	return length != originalLength;
+}
+
+
+/*
+ * Rewrite data manifests containing affected live files. Read one manifest
+ * at a time and keep only the replacement manifest header in caller memory.
+ */
+static bool
+RewriteManifestsForNullCounts(List *manifests, List *backfills,
+							  IcebergSnapshot * newSnapshot, const char *metadataLocation,
+							  const char *snapshotUUID, int *manifestIndex,
+							  List *allTransforms, IcebergManifestWriteContext * writeContext)
+{
+	bool		rewritten = false;
+	List	   *remaining = list_copy(backfills);
+	ListCell   *manifestCell;
+
+	foreach(manifestCell, manifests)
+	{
+		IcebergManifest *manifest = lfirst(manifestCell);
+		MemoryContext perManifestContext =
+			AllocSetContextCreate(CurrentMemoryContext,
+								  "Iceberg null count manifest", ALLOCSET_DEFAULT_SIZES);
+		MemoryContext callerContext = MemoryContextSwitchTo(perManifestContext);
+		List	   *entries = ReadManifestEntries(manifest->manifest_path, true);
+		bool		changed = false;
+		ListCell   *entryCell;
+
+		foreach(entryCell, entries)
+		{
+			IcebergManifestEntry *entry = lfirst(entryCell);
+			ListCell   *operationCell;
+
+			if (entry->status == ICEBERG_MANIFEST_ENTRY_STATUS_DELETED)
+				continue;
+
+			foreach(operationCell, remaining)
+			{
+				TableMetadataOperation *operation = lfirst(operationCell);
+
+				if (strcmp(entry->data_file.file_path, operation->path) != 0)
+					continue;
+
+				if (ApplyManifestEntryNullCounts(entry, operation->backfilledNullCounts))
+					changed = true;
+
+				MemoryContextSwitchTo(callerContext);
+				remaining = foreach_delete_current(remaining, operationCell);
+				MemoryContextSwitchTo(perManifestContext);
+			}
+		}
+
+		MemoryContextSwitchTo(callerContext);
+
+		if (changed)
+		{
+			SetExistingStatusForOldSnapshotAddedEntries(entries, newSnapshot->snapshot_id);
+
+			char	   *newPath = GenerateRemoteManifestPath(metadataLocation,
+															 snapshotUUID, (*manifestIndex)++, "");
+			int64		manifestSize = UploadIcebergManifestToURI(entries, newPath,
+																  writeContext, manifest->partition_spec_id,
+																  ICEBERG_MANIFEST_FILE_CONTENT_DATA);
+
+			lfirst(manifestCell) = CreateNewIcebergManifest(newSnapshot,
+															manifest->partition_spec_id, allTransforms,
+															manifestSize, ICEBERG_MANIFEST_FILE_CONTENT_DATA,
+															newPath, entries);
+			rewritten = true;
+		}
+
+		MemoryContextDelete(perManifestContext);
+		if (remaining == NIL)
+			break;
+	}
+
+	if (remaining != NIL)
+		ereport(ERROR, (errmsg("could not find a live Iceberg data file for null count backfill")));
+
+	return rewritten;
+}
+
+
 static IcebergSnapshot *
 FinalizeNewSnapshot(IcebergSnapshotBuilder * builder, Oid relationId, const char *metadataLocation,
 					int32_t currentSchemaId, List *allTransforms, IcebergManifestWriteContext * writeContext, bool isVerbose)
@@ -1125,6 +1265,12 @@ FinalizeNewSnapshot(IcebergSnapshotBuilder * builder, Oid relationId, const char
 			}
 		}
 	}
+
+	if (builder->nullCountBackfills != NIL &&
+		RewriteManifestsForNullCounts(finalDataManifestList, builder->nullCountBackfills,
+									  newSnapshot, metadataLocation, snapshotUUID, &manifestIndex,
+									  allTransforms, writeContext))
+		createNewSnapshot = true;
 
 	if (applyManifestCompaction || (EnableManifestMergeOnWrite && HasMergeableManifests(finalDataManifestList)))
 	{
@@ -1396,6 +1542,7 @@ ShouldSkipMetadataChangeToIceberg(List *metadataOperationTypes)
 			case DATA_FILE_ADD:
 			case DATA_FILE_REMOVE:
 			case DATA_FILE_REMOVE_ALL:
+			case DATA_FILE_BACKFILL_NULL_COUNTS:
 			case DATA_FILE_MERGE_MANIFESTS:
 			case EXPIRE_OLD_SNAPSHOTS:
 			case TABLE_CREATE:

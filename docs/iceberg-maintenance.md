@@ -239,3 +239,23 @@ SELECT * FROM measurements_old WHERE station_name = 'Istanbul'
 EXCEPT
 SELECT * FROM measurements WHERE station_name = 'Istanbul';
 ```
+
+## Backfill null counts for an existing data file
+
+An Iceberg file written by an older pg_lake version can have null counts in
+its Parquet footer while the catalog and Iceberg manifest omit them. The table
+owner can recover those counts for one live data file at a time on a pg_lake
+Iceberg table in the PostgreSQL catalog.
+
+    SELECT lake_table.backfill_null_counts(
+        'sales.events'::regclass,
+        's3://my-bucket/sales/events/data/data_0.parquet'
+    );
+
+The function returns the number of catalog fields it updated. It fills only
+unknown counts that can be recovered from every row group. A recorded count of
+zero is preserved. The catalog and manifest changes commit together, and the
+original Parquet file stays in place. A repeat call returns zero if there are
+no further counts to recover.
+
+Run this function explicitly for each file you want to backfill.

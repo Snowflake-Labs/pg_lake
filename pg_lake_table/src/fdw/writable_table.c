@@ -16,6 +16,8 @@
  */
 
 #include "postgres.h"
+#include "nodes/pg_list.h"
+#include "pg_lake/util/catalog_type.h"
 #include "storage/lock.h"
 #include "storage/lmgr.h"
 #include "utils/hsearch.h"
@@ -1911,4 +1913,43 @@ TryLockTableForUpdate(Oid relationId)
 						 ADV_LOCKTAG_CLASS_PG_LAKE_TABLE_UPDATE);
 
 	return LockAcquire(&tag, ExclusiveLock, sessionLock, dontWait);
+}
+
+/*
+ * Backfill one caller-selected data file. Hold the normal metadata locks
+ * through commit and queue exactly the catalog fields that changed.
+ */
+PG_FUNCTION_INFO_V1(pg_lake_backfill_null_counts);
+
+Datum
+pg_lake_backfill_null_counts(PG_FUNCTION_ARGS)
+{
+	Oid			relationId = PG_GETARG_OID(0);
+	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+	LockRelationOid(relationId, RowExclusiveLock);
+
+	if (!object_ownercheck(RelationRelationId, relationId, GetUserId()))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must own the Iceberg table to backfill null counts")));
+
+	if (GetPgLakeTableType(relationId) != PG_LAKE_ICEBERG_TABLE_TYPE ||
+		GetIcebergCatalogType(relationId) != POSTGRES_CATALOG)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("null count backfill requires a pg_lake Iceberg table in the PostgreSQL catalog")));
+
+	LockTableForUpdate(relationId);
+	LockIcebergPgLakeCatalogForUpdate(relationId);
+
+	if (!DataFileHasUnknownNullCounts(relationId, path))
+		PG_RETURN_INT32(0);
+
+	List	   *recovered = ReadParquetFooterNullCounts(path);
+	List	   *updated = FillUnknownDataFileNullCounts(relationId, path, recovered);
+
+	TrackIcebergNullCountBackfill(relationId, path, updated);
+
+	PG_RETURN_INT32(list_length(updated));
 }

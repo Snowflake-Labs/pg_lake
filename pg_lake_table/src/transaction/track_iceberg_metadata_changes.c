@@ -374,6 +374,48 @@ GetTrackedIcebergMetadataOperations(void)
 	return TrackedIcebergMetadataOperationsHash;
 }
 
+
+/*
+ * Keep queued operations immutable once stored. Savepoints share their
+ * payloads, so appending must create a new list for the current tracker.
+ */
+void
+TrackIcebergNullCountBackfill(Oid relationId, const char *path, List *recoveredCounts)
+{
+	if (recoveredCounts == NIL)
+		return;
+
+	TrackIcebergMetadataChangesInTx(relationId,
+									list_make1_int(DATA_FILE_BACKFILL_NULL_COUNTS));
+
+	TableMetadataOperationTracker *tracker =
+		TrackedIcebergMetadataOperationsHash == NULL ? NULL :
+		hash_search(TrackedIcebergMetadataOperationsHash, &relationId, HASH_FIND, NULL);
+
+	if (tracker == NULL)
+		elog(ERROR, "no Iceberg metadata tracker for null count backfill on relation %u",
+			 relationId);
+
+	MemoryContext callerContext = MemoryContextSwitchTo(TopTransactionContext);
+	TableMetadataOperation *operation = palloc0(sizeof(TableMetadataOperation));
+	ListCell   *cell;
+
+	operation->type = DATA_FILE_BACKFILL_NULL_COUNTS;
+	operation->path = pstrdup(path);
+	foreach(cell, recoveredCounts)
+	{
+		ParquetFieldNullCount *recovered = lfirst(cell);
+		ParquetFieldNullCount *copy = palloc(sizeof(ParquetFieldNullCount));
+
+		*copy = *recovered;
+		operation->backfilledNullCounts = lappend(operation->backfilledNullCounts, copy);
+	}
+
+	tracker->nullCountBackfills = lappend(list_copy(tracker->nullCountBackfills), operation);
+	MemoryContextSwitchTo(callerContext);
+}
+
+
 void
 RecordRestCatalogStagedTable(Oid relationId, const char *uuid)
 {
@@ -1262,6 +1304,10 @@ ApplyTrackedIcebergMetadataChanges(bool isVerbose)
 			if (effectiveAgeInSecs == 0)
 				opTracker->relationSnapshotExpirationRequested = true;
 		}
+
+		if (opTracker->nullCountBackfills != NIL)
+			metadataOperations = list_concat_copy(metadataOperations,
+												  opTracker->nullCountBackfills);
 
 		/* explicit manifest merge operation */
 		if (opTracker->relationManifestMergeRequested)

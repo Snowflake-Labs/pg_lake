@@ -32,6 +32,7 @@ typedef struct TableMetadataOperationTracker
 	bool		relationPartitionByChanged;
 	bool		relationDataFileChanged;
 	bool		relationManifestMergeRequested;
+	List	   *nullCountBackfills;
 	bool		relationSnapshotExpirationRequested;
 	bool		relationDataFilesRemoveAllSeen;
 
@@ -66,6 +67,8 @@ extern PGDLLEXPORT bool EnableAppendOnlyCommitFastPath;
 extern PGDLLEXPORT void ConsumeTrackedIcebergMetadataChanges(bool isVerbose);
 extern PGDLLEXPORT void PostAllRestCatalogRequests(void);
 extern PGDLLEXPORT void TrackIcebergMetadataChangesInTx(Oid relationId, List *metadataOperationTypes);
+extern void TrackIcebergNullCountBackfill(Oid relationId, const char *path,
+										  List *recoveredCounts);
 extern PGDLLEXPORT void RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationType,
 													 const char *body);
 extern PGDLLEXPORT void ResetTrackedIcebergMetadataOperation(void);
