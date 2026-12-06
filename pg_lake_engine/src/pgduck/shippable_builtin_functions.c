@@ -311,8 +311,6 @@ static const PGDuckShippableFunction ShippableBuiltinProcs[] =
 	{"ceiling", 'f', 1, {"float8"}, NULL},
 	{"ceiling", 'f', 1, {"numeric"}, NULL},
 	{"degrees", 'f', 1, {"float8"}, NULL},
-	/* div rewrites to fdiv */
-	{"div", 'f', 2, {"numeric", "numeric"}, NULL},
 	{"exp", 'f', 1, {"float8"}, NULL},
 	{"exp", 'f', 1, {"numeric"}, NULL},
 	{"floor", 'f', 1, {"float8"}, NULL},
@@ -323,8 +321,6 @@ static const PGDuckShippableFunction ShippableBuiltinProcs[] =
 	{"log", 'f', 1, {"numeric"}, NULL},
 	{"log10", 'f', 1, {"float8"}, NULL},
 	{"log10", 'f', 1, {"numeric"}, NULL},
-	/* mod rewrites to fmod */
-	{"mod", 'f', 2, {"numeric", "numeric"}, NULL},
 	{"pi", 'f', 0, {}, NULL},
 	{"power", 'f', 2, {"float8", "float8"}, NULL},
 	{"power", 'f', 2, {"numeric", "numeric"}, NULL},

@@ -33,7 +33,7 @@ test_agg_cases = [
     ("ceiling(double)", "WHERE ceiling(col_double) > 1", '"ceiling"(', True),
     ("ceiling(numeric)", "WHERE ceiling(col_numeric) > 1", '"ceiling"(', True),
     ("degrees", "WHERE degrees(col_double) > 1", '"degrees"(', True),
-    ("div", "WHERE div(col_numeric,2) = 0", '"fdiv"(', True),
+    ("div", "WHERE div(col_numeric,2) = 0", '"fdiv"(', False),
     # ("exp", "WHERE exp(col_double) > 1", '"exp"(', True),
     # ("exp", "WHERE exp(col_numeric) > 1", '"exp"(', True),
     ("floor(double)", "WHERE floor(col_double) > 0", '"floor"(', True),
@@ -54,7 +54,7 @@ test_agg_cases = [
     ),
     ("ln(double)", "WHERE col_double > 0 and ln(col_double) > 0", '"ln"(', True),
     ("ln(numeric)", "WHERE col_numeric > 0 and ln(col_numeric) > 0", '"ln"(', True),
-    ("mod", "WHERE mod(col_numeric, 3) > 0", '"fmod"(', True),
+    ("mod", "WHERE mod(col_numeric, 3) > 0", '"fmod"(', False),
     ("pi", "WHERE col_numeric * pi() > 0", '"pi"(', True),
     ("power(double)", "WHERE power(col_double, 2) > 0", '"power"(', True),
     ("power(numeric)", "WHERE power(col_numeric, 2) > 0", '"power"(', True),
@@ -238,6 +238,49 @@ def test_math_pushdown(
     assert_query_results_on_tables(
         query, pg_conn, ["math_f_pushdowntbl"], ["math_f_pushdown_heap"]
     )
+
+
+def test_numeric_div_mod_matches_heap(pg_conn, s3, extension):
+    try:
+        run_command(
+            """
+            CREATE SCHEMA numeric_div_mod;
+            CREATE TABLE numeric_div_mod.heap_data (
+                id integer, n numeric(20, 4), m numeric(20, 4)
+            );
+            INSERT INTO numeric_div_mod.heap_data VALUES
+                (1, -7, 2),
+                (2, 7, -2),
+                (3, -2.5, 3),
+                (4, 5.5, 2),
+                (5, 123456789012345.6789, 10);
+            CREATE TABLE numeric_div_mod.iceberg_data
+                (LIKE numeric_div_mod.heap_data) USING iceberg;
+            INSERT INTO numeric_div_mod.iceberg_data
+                SELECT * FROM numeric_div_mod.heap_data;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+        for query in (
+            "SELECT id, div(n, m)::text, mod(n, m)::text "
+            "FROM numeric_div_mod.iceberg_data ORDER BY id",
+            "SELECT id FROM numeric_div_mod.iceberg_data "
+            "WHERE div(n, m) = -3 ORDER BY id",
+            "SELECT id FROM numeric_div_mod.iceberg_data "
+            "WHERE mod(n, m) < 0 ORDER BY id",
+        ):
+            assert_query_results_on_tables(
+                query,
+                pg_conn,
+                ["numeric_div_mod.iceberg_data"],
+                ["numeric_div_mod.heap_data"],
+            )
+    finally:
+        pg_conn.rollback()
+        run_command("DROP SCHEMA IF EXISTS numeric_div_mod CASCADE", pg_conn)
+        pg_conn.commit()
 
 
 # create the table on both Postgres
