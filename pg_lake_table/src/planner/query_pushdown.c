@@ -92,10 +92,16 @@ typedef struct IsShippableContext
 	bool		srfAllowed;
 
 	/*
-	 * whether the current subtree is in a CASE or COALESCE, which PostgreSQL
-	 * evaluates only in part
+	 * whether the current subtree is in a CASE or COALESCE, or in an AND or
+	 * OR outside a condition, which PostgreSQL evaluates only in part
 	 */
-	bool		underCaseOrCoalesce;
+	bool		evaluatedInPart;
+
+	/*
+	 * whether the current subtree is a WHERE or JOIN condition, whose casts
+	 * PostgreSQL's planner evaluates for its estimates anyway
+	 */
+	bool		inCondition;
 
 	/* whether the current query has unnest (special case in DuckDB) */
 	bool		hasUnnest;
@@ -144,6 +150,7 @@ static PlannedStmt *LakeTablePlanner(Query *parse, const char *queryString,
 );
 static bool AdjustParseTreeForPgLake(Node *node, void *context);
 static bool ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context);
+static bool ProcessNotShippableJoinTreeNode(Node *node, IsShippableContext * context);
 static bool AddMissingRTEAliasaes(Node *node, void *context);
 static bool TargetListHasOnlyResjunk(List *targetList);
 static bool AllInheritorsAreLakeTable(Oid relationId);
@@ -697,9 +704,9 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 	/*
 	 * We compute a text cast of a nested type that does not depend on the
 	 * rows when the scan starts, so only its result has to be shippable. Not
-	 * in a CASE or COALESCE, where PostgreSQL might not run it at all.
+	 * where PostgreSQL evaluates only in part, and might not run it at all.
 	 */
-	if (IsA(node, CoerceViaIO) && !context->underCaseOrCoalesce &&
+	if (IsA(node, CoerceViaIO) && !context->evaluatedInPart &&
 		IsComputableIOCast((CoerceViaIO *) node))
 	{
 		bool		notShippable = ExpressionHasCollation(node, context);
@@ -746,7 +753,17 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 			RecordNotShippableObject(context, InvalidOid, InvalidOid, NOT_SHIPPABLE_SQL_EMPTY_TARGET_LIST);
 		}
 
-		if (query_tree_walker(query, ProcessNotShippableExpressionWalker, context, QTW_EXAMINE_RTES_BEFORE))
+		/* a subquery's own clauses are conditions only as its FROM says */
+		bool		inCondition = context->inCondition;
+
+		context->inCondition = false;
+
+		bool		notShippable = query_tree_walker(query, ProcessNotShippableExpressionWalker,
+													 context, QTW_EXAMINE_RTES_BEFORE);
+
+		context->inCondition = inCondition;
+
+		if (notShippable)
 			return true;
 
 		/*
@@ -995,23 +1012,69 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 									NOT_SHIPPABLE_TYPE);
 	}
 
-	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr))
-	{
-		bool		underCaseOrCoalesce = context->underCaseOrCoalesce;
+	if (IsA(node, FromExpr) || IsA(node, JoinExpr))
+		return ProcessNotShippableJoinTreeNode(node, context);
 
-		context->underCaseOrCoalesce = true;
+	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
+		(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR &&
+		 !context->inCondition))
+	{
+		bool		evaluatedInPart = context->evaluatedInPart;
+
+		context->evaluatedInPart = true;
 
 		bool		notShippable = expression_tree_walker(node,
 														  ProcessNotShippableExpressionWalker,
 														  context);
 
-		context->underCaseOrCoalesce = underCaseOrCoalesce;
+		context->evaluatedInPart = evaluatedInPart;
 		return notShippable;
 	}
 
 	return expression_tree_walker(node,
 								  ProcessNotShippableExpressionWalker,
 								  context);
+}
+
+
+/*
+ * ProcessNotShippableJoinTreeNode walks a FROM list or a JOIN, and its
+ * condition as one: PostgreSQL's planner evaluates a computable cast in a
+ * WHERE or JOIN condition for its estimates anyway, also under AND and OR.
+ */
+static bool
+ProcessNotShippableJoinTreeNode(Node *node, IsShippableContext * context)
+{
+	Node	   *quals;
+
+	if (IsA(node, FromExpr))
+	{
+		FromExpr   *fromExpr = (FromExpr *) node;
+
+		if (ProcessNotShippableExpressionWalker((Node *) fromExpr->fromlist, context))
+			return true;
+
+		quals = fromExpr->quals;
+	}
+	else
+	{
+		JoinExpr   *joinExpr = castNode(JoinExpr, node);
+
+		if (ProcessNotShippableExpressionWalker(joinExpr->larg, context) ||
+			ProcessNotShippableExpressionWalker(joinExpr->rarg, context))
+			return true;
+
+		quals = joinExpr->quals;
+	}
+
+	bool		inCondition = context->inCondition;
+
+	context->inCondition = true;
+
+	bool		notShippable = ProcessNotShippableExpressionWalker(quals, context);
+
+	context->inCondition = inCondition;
+	return notShippable;
 }
 
 

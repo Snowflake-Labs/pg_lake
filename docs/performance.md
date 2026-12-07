@@ -23,9 +23,11 @@ on the rows DuckDB returns. So do casts between text and arrays, composite types
 since DuckDB writes and reads them as text in another format, unless they do not depend on
 the rows, such as a cast of a constant or of a query parameter: pg_lake computes those once,
 when the query starts, and sends DuckDB the value. So an invalid value fails the query even if
-no row reaches the cast, as PostgreSQL's planner does for one in a `WHERE` clause. In a `CASE`
-or `COALESCE`, which PostgreSQL evaluates only in part, such a cast still runs on the rows.
-Otherwise results are always the same; only the speed differs.
+no row reaches the cast, as PostgreSQL's planner does for one in a `WHERE` or `JOIN` condition.
+In a `CASE` or `COALESCE`, and in an `AND` or `OR` outside such a condition, which PostgreSQL
+evaluates only in part, such a cast still runs on the rows, and so does a cast of a constant
+that spells a multi-dimensional array, since pg_lake sends an array to DuckDB as a list of one
+dimension. Otherwise results are always the same; only the speed differs.
 
 There are two levels of pushdown:
 
