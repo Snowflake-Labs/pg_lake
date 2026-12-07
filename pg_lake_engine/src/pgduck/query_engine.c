@@ -53,9 +53,13 @@ typedef struct FindQueryEngineContext
 
 static bool FindQueryEngineWalker(Node *node, FindQueryEngineContext * context);
 static void CheckSameQueryEngine(QueryEngine queryEngine, QueryEngine otherEngine);
-static PGDuckConnection * GetExternalEngineConnection(Oid serverId, Oid userId);
+static PGDuckConnection * GetExternalEngineConnection(Oid serverId, Oid userId,
+													  const char *timeZoneName);
+static bool EngineReportsTimeZone(PGDuckConnection * connection,
+								  const char *timeZoneName);
 static List *GetExternalEngineUserOptions(Oid userId, Oid serverId);
-static char *BuildExternalEngineConninfo(ForeignServer *server, List *userOptions);
+static char *BuildExternalEngineConninfo(ForeignServer *server, List *userOptions,
+										 const char *timeZoneName);
 static void AppendConninfoOption(StringInfo conninfo, const char *keyword,
 								 const char *value);
 
@@ -281,6 +285,11 @@ GetQueryEngineName(QueryEngine queryEngine)
  * external engine is reached with the user mapping of the user that the
  * tables are read as, or of the current user if it is InvalidOid, like
  * ExecCheckPermissions does.
+ *
+ * An external engine gets a TimeZone that it took before when we connect,
+ * and a SET if it does not report that zone then: the first time this backend
+ * uses the zone on the engine, and on engines that ignore the options of a
+ * connection.
  */
 PGDuckConnection *
 GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
@@ -294,14 +303,33 @@ GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
 	}
 
 	Oid			userId = OidIsValid(queryEngine.userId) ? queryEngine.userId : GetUserId();
+	const char *timeZoneName = setSessionTimeZone ?
+		GetQueryEngineTimeZoneName(queryEngine.serverId) : NULL;
+	PGDuckConnection *connection = GetExternalEngineConnection(queryEngine.serverId,
+															   userId, timeZoneName);
 
-	return GetExternalEngineConnection(queryEngine.serverId, userId);
+	if (setSessionTimeZone && !EngineReportsTimeZone(connection, timeZoneName))
+	{
+		PG_TRY();
+		{
+			SetQueryEngineTimeZone(connection, queryEngine.serverId);
+		}
+		PG_CATCH();
+		{
+			ReleasePGDuckConnection(connection);
+			PG_RE_THROW();
+		}
+		PG_END_TRY();
+	}
+
+	return connection;
 }
 
 
 /*
  * GetExternalEngineConnection returns a new connection to the external query
- * engine of the given foreign server, as the given user.
+ * engine of the given foreign server, as the given user, which asks the engine
+ * for the given TimeZone unless it is NULL.
  *
  * Like postgres_fdw, non-superusers have to authenticate with the password
  * from their user mapping, unless a superuser set password_required to false
@@ -310,7 +338,7 @@ GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
  * name of their choosing.
  */
 static PGDuckConnection *
-GetExternalEngineConnection(Oid serverId, Oid userId)
+GetExternalEngineConnection(Oid serverId, Oid userId, const char *timeZoneName)
 {
 	ForeignServer *server = GetForeignServer(serverId);
 	List	   *userOptions = GetExternalEngineUserOptions(userId, serverId);
@@ -323,7 +351,8 @@ GetExternalEngineConnection(Oid serverId, Oid userId)
 				 errmsg("password is required"),
 				 errdetail("Non-superusers must provide a password in the user mapping.")));
 
-	char	   *conninfo = BuildExternalEngineConninfo(server, userOptions);
+	char	   *conninfo = BuildExternalEngineConninfo(server, userOptions,
+													   timeZoneName);
 	char	   *errorMessage = NULL;
 	PGDuckConnection *connection =
 		TryGetPGDuckConnectionWithConninfo(conninfo, server->servername,
@@ -347,6 +376,20 @@ GetExternalEngineConnection(Oid serverId, Oid userId)
 	}
 
 	return connection;
+}
+
+
+/*
+ * EngineReportsTimeZone returns whether the engine reported the given TimeZone
+ * when the connection started, as PostgreSQL reports its TimeZone.
+ */
+static bool
+EngineReportsTimeZone(PGDuckConnection * connection, const char *timeZoneName)
+{
+	const char *reportedZoneName = PQparameterStatus(connection->conn, "TimeZone");
+
+	return timeZoneName != NULL && reportedZoneName != NULL &&
+		pg_strcasecmp(reportedZoneName, timeZoneName) == 0;
 }
 
 
@@ -392,9 +435,15 @@ GetExternalEngineUserOptions(Oid userId, Oid serverId)
  *
  * We parse the server conninfo and write it back out as keyword/value pairs,
  * since it may be a URI, to which we could not append the user mapping.
+ *
+ * A TimeZone that is not NULL is added to the options of the server. Options
+ * in the conninfo replace those of a service file and of PGOPTIONS, so without
+ * them the TimeZone is added to PGOPTIONS, or left out if a service file could
+ * have options.
  */
 static char *
-BuildExternalEngineConninfo(ForeignServer *server, List *userOptions)
+BuildExternalEngineConninfo(ForeignServer *server, List *userOptions,
+							const char *timeZoneName)
 {
 	char	   *serverConninfo = GetStringOption(server->options, "conninfo", true);
 	char	   *errorMessage = NULL;
@@ -416,13 +465,54 @@ BuildExternalEngineConninfo(ForeignServer *server, List *userOptions)
 
 	initStringInfo(&conninfo);
 
+	char	   *engineOptions = NULL;
+	bool		namesService = getenv("PGSERVICE") != NULL;
+
 	for (PQconninfoOption *connOption = connOptions; connOption->keyword != NULL; connOption++)
 	{
-		if (connOption->val != NULL)
-			AppendConninfoOption(&conninfo, connOption->keyword, connOption->val);
+		if (connOption->val == NULL)
+			continue;
+
+		if (strcmp(connOption->keyword, "options") == 0)
+		{
+			engineOptions = pstrdup(connOption->val);
+			continue;
+		}
+
+		if (strcmp(connOption->keyword, "service") == 0)
+			namesService = true;
+
+		AppendConninfoOption(&conninfo, connOption->keyword, connOption->val);
 	}
 
 	PQconninfoFree(connOptions);
+
+	if (timeZoneName != NULL && (engineOptions != NULL || !namesService))
+	{
+		const char *baseOptions = engineOptions != NULL ? engineOptions : getenv("PGOPTIONS");
+		StringInfoData options;
+
+		initStringInfo(&options);
+
+		if (baseOptions != NULL && baseOptions[0] != '\0')
+			appendStringInfo(&options, "%s ", baseOptions);
+
+		appendStringInfoString(&options, "-c TimeZone=");
+
+		/* the engine splits options at white space, unless escaped */
+		for (const char *zoneChar = timeZoneName; *zoneChar != '\0'; zoneChar++)
+		{
+			if (*zoneChar == '\\' || isspace((unsigned char) *zoneChar))
+				appendStringInfoChar(&options, '\\');
+
+			appendStringInfoChar(&options, *zoneChar);
+		}
+
+		engineOptions = options.data;
+	}
+
+	if (engineOptions != NULL)
+		AppendConninfoOption(&conninfo, "options", engineOptions);
 
 	ListCell   *optionCell = NULL;
 

@@ -61,14 +61,15 @@ static bool WaitForLastResultWithTimeout(PGconn *conn, TimestampTz endtime,
 typedef struct PGDuckTimeZoneEntry PGDuckTimeZoneEntry;
 
 static void LogPGDuckErrorClass(const char *errorClass);
-static void SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection);
+static void SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId);
 static void EnsurePGDuckDefaultTimeZone(PGDuckConnection * pgDuckConnection);
 static bool PGDuckTimeZoneMatchesDefault(const char *timeZoneName);
 static bool TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection,
 								 const char *timeZoneName, bool readBack);
 static const char *GetPGDuckTimeZoneName(void);
-static PGDuckTimeZoneEntry * FindRememberedPGDuckTimeZone(const char *sessionZoneName);
-static void RememberPGDuckTimeZone(const char *sessionZoneName,
+static PGDuckTimeZoneEntry * FindRememberedPGDuckTimeZone(Oid serverId,
+														  const char *sessionZoneName);
+static void RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
 								   const char *engineZoneName);
 
 /* query engine settings */
@@ -96,12 +97,14 @@ typedef struct PgDuckServerConnectionHashEntry
 }			PgDuckServerConnectionHashEntry;
 
 /*
- * Query engine zone to set for a session TimeZone this backend has used.
- * A NULL engineZoneName means pgduck_server's default TimeZone already has
- * the same meaning, so no SET is needed.
+ * Query engine zone to set for a session TimeZone this backend has used on a
+ * query engine. A NULL engineZoneName means the engine's default TimeZone
+ * already has the same meaning, so no SET is needed.
  */
 struct PGDuckTimeZoneEntry
 {
+	/* foreign server of the query engine, or InvalidOid for pgduck_server */
+	Oid			serverId;
 	char	   *sessionZoneName;
 	char	   *engineZoneName;
 };
@@ -203,7 +206,7 @@ GetPGDuckConnectionWithSessionTimeZone(void)
 
 	PG_TRY();
 	{
-		SetPGDuckTimeZone(pgDuckConnection);
+		SetPGDuckTimeZone(pgDuckConnection, InvalidOid);
 	}
 	PG_CATCH();
 	{
@@ -277,6 +280,38 @@ TryGetPGDuckConnectionWithConninfo(const char *conninfo, const char *serverName,
 
 
 /*
+ * SetQueryEngineTimeZone sets the session's TimeZone on a connection to the
+ * external query engine of the given foreign server, as
+ * GetPGDuckConnectionWithSessionTimeZone does for pgduck_server. Whether an
+ * engine accepted a zone is kept per engine, since one engine's answer does
+ * not hold for another.
+ */
+void
+SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
+{
+	SetPGDuckTimeZone(pgDuckConnection, serverId);
+}
+
+
+/*
+ * GetQueryEngineTimeZoneName returns the TimeZone that SetQueryEngineTimeZone
+ * set on the external query engine of the given foreign server for the
+ * session's TimeZone, for a new connection to ask for, or NULL if it has not
+ * set one yet. A PostgreSQL engine refuses a connection that asks for a zone
+ * that it does not know, so a connection only asks for a zone that the engine
+ * took.
+ */
+const char *
+GetQueryEngineTimeZoneName(Oid serverId)
+{
+	PGDuckTimeZoneEntry *remembered =
+		FindRememberedPGDuckTimeZone(serverId, pg_get_timezone_name(session_timezone));
+
+	return remembered != NULL ? remembered->engineZoneName : NULL;
+}
+
+
+/*
  * TrackPGDuckConnection adds a new connection to the hash, so that it is
  * closed when the (sub)transaction that opened it ends.
  */
@@ -312,16 +347,21 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
  *
  * pgduck_server's default TimeZone is read once per backend so connections in
  * a matching session TimeZone (such as UTC against Etc/UTC) skip the SET.
- * Because pgduck_server ignores failed SET commands, non-matching zones read
- * the setting back the first time this backend uses them and send only the
- * SET on later connections. Both caches assume pgduck_server's TimeZone
+ * An external query engine, of the given server, does not skip the SET for
+ * a matching default: it is reached as the remote user of a user mapping,
+ * whose default zone can differ from another's.
+ * Because pgduck_server ignores failed SET commands, and PostgreSQL rejects
+ * an unknown zone as an invalid value, non-matching zones read the setting
+ * back the first time this backend uses them on an engine and send only the
+ * SET on later connections. Both caches assume an engine's TimeZone
  * configuration does not change during the backend's lifetime.
  */
 static void
-SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection)
+SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
 {
 	const char *sessionZoneName = pg_get_timezone_name(session_timezone);
-	PGDuckTimeZoneEntry *remembered = FindRememberedPGDuckTimeZone(sessionZoneName);
+	PGDuckTimeZoneEntry *remembered = FindRememberedPGDuckTimeZone(serverId,
+																   sessionZoneName);
 
 	if (remembered != NULL)
 	{
@@ -330,26 +370,29 @@ SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection)
 		return;
 	}
 
-	EnsurePGDuckDefaultTimeZone(pgDuckConnection);
+	bool		useDefault = !OidIsValid(serverId);
+
+	if (useDefault)
+		EnsurePGDuckDefaultTimeZone(pgDuckConnection);
 
 	const char *engineZoneName = GetPGDuckTimeZoneName();
 
 	if (engineZoneName != NULL)
 	{
-		if (PGDuckTimeZoneMatchesDefault(engineZoneName))
+		if (useDefault && PGDuckTimeZoneMatchesDefault(engineZoneName))
 		{
-			RememberPGDuckTimeZone(sessionZoneName, NULL);
+			RememberPGDuckTimeZone(serverId, sessionZoneName, NULL);
 			return;
 		}
 
 		if (TrySetPGDuckTimeZone(pgDuckConnection, engineZoneName, true))
 		{
-			RememberPGDuckTimeZone(sessionZoneName, engineZoneName);
+			RememberPGDuckTimeZone(serverId, sessionZoneName, engineZoneName);
 			return;
 		}
 	}
 
-	bool		utcMatchesDefault = PGDuckTimeZoneMatchesDefault("UTC");
+	bool		utcMatchesDefault = useDefault && PGDuckTimeZoneMatchesDefault("UTC");
 
 	if (!utcMatchesDefault || engineZoneName != NULL)
 	{
@@ -367,7 +410,8 @@ SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection)
 			 errdetail("Time-zone-dependent results on lake tables may differ "
 					   "from PostgreSQL.")));
 
-	RememberPGDuckTimeZone(sessionZoneName, utcMatchesDefault ? NULL : "UTC");
+	RememberPGDuckTimeZone(serverId, sessionZoneName,
+						   utcMatchesDefault ? NULL : "UTC");
 }
 
 
@@ -444,6 +488,19 @@ TrySetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, const char *timeZoneNa
 								   readBack ? "; SELECT current_setting('TimeZone')" : "");
 	PGresult   *result = ExecuteQueryOnPGDuckConnection(pgDuckConnection, command);
 
+	/* PostgreSQL rejects a zone that it does not know as an invalid value */
+	if (PQresultStatus(result) == PGRES_FATAL_ERROR)
+	{
+		const char *sqlState = PQresultErrorField(result, PG_DIAG_SQLSTATE);
+
+		if (sqlState != NULL &&
+			strcmp(sqlState, unpack_sql_state(ERRCODE_INVALID_PARAMETER_VALUE)) == 0)
+		{
+			PQclear(result);
+			return false;
+		}
+	}
+
 	CheckPGDuckResult(pgDuckConnection, result);
 
 	bool		isSet = !readBack ||
@@ -489,10 +546,11 @@ GetPGDuckTimeZoneName(void)
 
 /*
  * FindRememberedPGDuckTimeZone returns the cached entry for the given session
- * TimeZone in this backend, or NULL if it has not been used yet.
+ * TimeZone on the query engine of the given server in this backend, or NULL
+ * if it has not been used there yet.
  */
 static PGDuckTimeZoneEntry *
-FindRememberedPGDuckTimeZone(const char *sessionZoneName)
+FindRememberedPGDuckTimeZone(Oid serverId, const char *sessionZoneName)
 {
 	ListCell   *entryCell = NULL;
 
@@ -500,7 +558,8 @@ FindRememberedPGDuckTimeZone(const char *sessionZoneName)
 	{
 		PGDuckTimeZoneEntry *entry = lfirst(entryCell);
 
-		if (strcmp(entry->sessionZoneName, sessionZoneName) == 0)
+		if (entry->serverId == serverId &&
+			strcmp(entry->sessionZoneName, sessionZoneName) == 0)
 			return entry;
 	}
 
@@ -509,15 +568,18 @@ FindRememberedPGDuckTimeZone(const char *sessionZoneName)
 
 
 /*
- * RememberPGDuckTimeZone records the query engine zone to set for the given
- * session TimeZone, or NULL when pgduck_server's default already matches it.
+ * RememberPGDuckTimeZone records the zone to set on the query engine of the
+ * given server for the given session TimeZone, or NULL when the engine's
+ * default already matches it.
  */
 static void
-RememberPGDuckTimeZone(const char *sessionZoneName, const char *engineZoneName)
+RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
+					   const char *engineZoneName)
 {
 	MemoryContext oldContext = MemoryContextSwitchTo(TopMemoryContext);
 	PGDuckTimeZoneEntry *entry = palloc0(sizeof(PGDuckTimeZoneEntry));
 
+	entry->serverId = serverId;
 	entry->sessionZoneName = pstrdup(sessionZoneName);
 	entry->engineZoneName = engineZoneName != NULL ? pstrdup(engineZoneName) : NULL;
 
