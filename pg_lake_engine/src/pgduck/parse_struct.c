@@ -209,8 +209,7 @@ ParseStructType(StructParserState * parse)
 							   parse->position)));
 
 	/* are we an array? */
-	myType->isArray =
-		parse->position[1] == '[' && parse->position[2] == ']';
+	myType->isArray = SkipArrayTypeSuffix(parse->position + 1) != NULL;
 
 	/*
 	 * Now that we got this close let's assign a base name; this is not
@@ -659,14 +658,12 @@ ParseDuckDBFieldType(char **sourceString, bool *isArray)
 	 * We must parse out as well whether this field type is a list or an
 	 * array. TODO: do we need to detect/parse dimensions here as well?
 	 */
+	const char *afterSuffix = SkipArrayTypeSuffix(parseInput);
 
-	if (parseInput[0] == '[' && parseInput[1] == ']')
-	{
-		*isArray = true;
-		parseInput += 2;
-	}
-	else
-		*isArray = false;
+	*isArray = afterSuffix != NULL;
+
+	if (afterSuffix != NULL)
+		parseInput = (char *) afterSuffix;
 
 	*sourceString = parseInput;
 	return ret;

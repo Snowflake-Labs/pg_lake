@@ -120,6 +120,8 @@ extern PGDLLEXPORT DuckDBType GetDuckDBTypeByName(const char *name);
 extern PGDLLEXPORT Oid GetOrCreatePGTypeForDuckDBTypeName(const char *name, int *typeMod);
 extern PGDLLEXPORT bool IsStructType(const char *typeName);
 extern PGDLLEXPORT bool IsArrayType(const char *typeName);
+extern PGDLLEXPORT bool ContainsFixedSizeArrayType(const char *typeName);
+extern PGDLLEXPORT const char *SkipArrayTypeSuffix(const char *typeName);
 extern PGDLLEXPORT bool IsMapType(const char *typeName);
 extern PGDLLEXPORT const char *QuoteDuckDBFieldName(char *fieldName);
 extern PGDLLEXPORT PGType GetAttributePGType(Oid relationId, AttrNumber attrNo);
