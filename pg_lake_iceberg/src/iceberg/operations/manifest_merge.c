@@ -474,7 +474,7 @@ MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * cur
 
 		List	   *manifestEntries = ReadManifestEntries(newManifest->manifest_path, true);
 
-		InheritManifestSequenceNumbers(newManifest, manifestEntries);
+		InheritManifestEntryFields(newManifest, manifestEntries);
 
 		/*
 		 * set the status of entries to EXISTING if they are from the old
@@ -550,7 +550,7 @@ RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapsho
 
 	List	   *manifestEntries = ReadManifestEntries((*manifest)->manifest_path, true);
 
-	InheritManifestSequenceNumbers(*manifest, manifestEntries);
+	InheritManifestEntryFields(*manifest, manifestEntries);
 
 	List	   *newManifestEntries = NIL;
 

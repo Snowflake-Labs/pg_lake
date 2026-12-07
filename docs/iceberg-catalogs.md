@@ -355,6 +355,7 @@ The catalog commits the changes before PostgreSQL does, so:
   around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
   and are lost if PostgreSQL fails to commit after the catalog did.
 - An external table cannot be dropped in a transaction that modified it.
+- A transaction cannot modify two external tables attached to the same catalog table.
 - `PREPARE TRANSACTION` is not supported for such a transaction.
 - If the catalog answers the commit with a server error, or not at all, the changes may or may
   not be in the catalog, and the transaction fails with `SQLSTATE 08007`. Check the table's
@@ -383,6 +384,9 @@ transaction failed, stay in object storage, as they do for other Iceberg writers
 not remove orphan files, expire snapshots or compact these tables yet.
 
 Dropping the table only removes it from PostgreSQL.
+
+A catalog table that belongs to a writable REST catalog table of the same database cannot be
+written through an external table, since pg_lake keeps the files of that table in its own catalogs.
 
 pg_lake reads manifests and manifest lists that are uncompressed or compressed with deflate
 (Iceberg's default, `gzip`) or snappy. A table whose manifests are compressed with zstd or

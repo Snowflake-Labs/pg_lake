@@ -58,6 +58,7 @@
 
 #include "access/xact.h"
 #include "catalog/dependency.h"
+#include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "commands/extension.h"
 #include "foreign/foreign.h"
@@ -120,6 +121,9 @@ static bool XactWritesExternalTables = false;
 static Oid	XactCatalogServerId = InvalidOid;
 static char *XactCatalogName = NULL;
 
+/* external tables the transaction writes, see ErrorIfOtherRelationForCatalogTable */
+static List *XactExternalTableIds = NIL;
+
 /*
  * Relations the transaction wrote to, and the first command that changed the
  * PostgreSQL catalogs, checked once it writes an external table. Not undone
@@ -160,6 +164,7 @@ static void ErrorIfUnsupportedPartitioning(Oid relationId,
 										   IcebergTableMetadata * metadata);
 static struct ExternalTableFiles *GetExternalTableFiles(Oid relationId);
 static void ErrorIfOtherCatalog(Oid relationId);
+static void ErrorIfOtherRelationForCatalogTable(Oid relationId);
 static void ErrorIfUnsupportedWriteSchema(Oid relationId, IcebergTableMetadata * metadata);
 static void ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field);
 static bool IsPostgresTableWrite(Oid relationId);
@@ -297,6 +302,8 @@ PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData)
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
+	ErrorIfOtherRelationForCatalogTable(relationId);
+	ErrorIfPgLakeManagesCatalogTable(relationId);
 
 	/* the catalog chooses where the data files go */
 	ValidateStorageURL(metadata->location);
@@ -671,6 +678,7 @@ ResetExternalRestCatalogTableChanges(void)
 	XactWritesExternalTables = false;
 	XactCatalogServerId = InvalidOid;
 	XactCatalogName = NULL;
+	XactExternalTableIds = NIL;
 	XactWrittenRelationIds = NIL;
 	XactPostgresDDLCommand = NULL;
 	ExternalTableFileLists = NIL;
@@ -924,6 +932,82 @@ ErrorIfOtherCatalog(Oid relationId)
 						   XactCatalogName, GetForeignServer(XactCatalogServerId)->servername,
 						   get_rel_name(relationId), catalogName,
 						   GetForeignServer(serverId)->servername)));
+}
+
+
+/*
+ * ErrorIfOtherRelationForCatalogTable errors if the transaction already
+ * writes another relation attached to the same catalog table. Both commits
+ * would build on the snapshot the transaction read, so the second would
+ * always conflict with the first.
+ */
+static void
+ErrorIfOtherRelationForCatalogTable(Oid relationId)
+{
+	if (list_member_oid(XactExternalTableIds, relationId))
+		return;
+
+	char	   *namespaceName = GetRestCatalogNamespace(relationId);
+	char	   *tableName = GetRestCatalogTableName(relationId);
+
+	foreach_oid(otherRelationId, XactExternalTableIds)
+	{
+		if (strcmp(GetRestCatalogNamespace(otherRelationId), namespaceName) == 0 &&
+			strcmp(GetRestCatalogTableName(otherRelationId), tableName) == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot modify external REST catalog tables \"%s\" and \"%s\" "
+							"in one transaction", get_rel_name(otherRelationId),
+							get_rel_name(relationId)),
+					 errdetail("Both are attached to catalog table %s.%s.",
+							   namespaceName, tableName)));
+	}
+
+	MemoryContext oldContext = MemoryContextSwitchTo(TopTransactionContext);
+
+	XactExternalTableIds = lappend_oid(XactExternalTableIds, relationId);
+	MemoryContextSwitchTo(oldContext);
+}
+
+
+/*
+ * ErrorIfPgLakeManagesCatalogTable errors if the catalog table of an
+ * external table belongs to a writable REST catalog table of this database.
+ * pg_lake keeps the files of that table in its own catalogs, which a commit
+ * through the external table would leave behind, and writing it that way
+ * would skip the privileges on it.
+ */
+void
+ErrorIfPgLakeManagesCatalogTable(Oid relationId)
+{
+	char	   *namespaceName = GetRestCatalogNamespace(relationId);
+	char	   *tableName = GetRestCatalogTableName(relationId);
+
+	/* writable REST catalog tables use their schema and table name */
+	Oid			namespaceId = get_namespace_oid(namespaceName, true);
+
+	if (!OidIsValid(namespaceId))
+		return;
+
+	Oid			internalRelationId = get_relname_relid(tableName, namespaceId);
+
+	if (!OidIsValid(internalRelationId) ||
+		!IsPgLakeIcebergForeignTableById(internalRelationId) ||
+		GetIcebergCatalogType(internalRelationId) != REST_CATALOG_READ_WRITE)
+		return;
+
+	if (strcmp(GetRestCatalogName(internalRelationId), GetRestCatalogName(relationId)) != 0 ||
+		strcmp(GetRestCatalogOptionsForRelation(internalRelationId)->baseUri,
+			   GetRestCatalogOptionsForRelation(relationId)->baseUri) != 0)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("catalog table %s.%s of external REST catalog table \"%s\" belongs to "
+					"table \"%s\"", namespaceName, tableName, get_rel_name(relationId),
+					get_rel_name(internalRelationId)),
+			 errdetail("pg_lake keeps the files of \"%s\" in its own catalogs.",
+					   get_rel_name(internalRelationId))));
 }
 
 

@@ -54,6 +54,7 @@
 #include "pg_lake/iceberg/api.h"
 #include "pg_lake/iceberg/catalog.h"
 #include "pg_lake/util/catalog_type.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/parquet/field.h"
 #include "pg_lake/parsetree/columns.h"
 #include "pg_lake/permissions/roles.h"
@@ -518,6 +519,12 @@ ProcessPgLakeCopyFrom(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 
 	if (PgLakeCopyValidityCheckHook)
 		PgLakeCopyValidityCheckHook(relationId);
+
+	/*
+	 * This handler runs before the one in pg_lake_table that records COPY
+	 * writes, and CopyFrom does not go through the executor.
+	 */
+	RecordTableWriteInTx(relationId);
 
 	/* check read-only transaction and parallel mode */
 	if (XactReadOnly)

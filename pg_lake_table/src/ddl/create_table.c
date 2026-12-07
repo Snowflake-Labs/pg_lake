@@ -1104,6 +1104,9 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			/* Keep in sync with the writable-table call below. */
 			RecordIcebergCatalogServerDependency(readOnlyRelId, createStmt->options);
 
+			if (hasRestCatalogOption && !HasReadOnlyOption(createStmt->options))
+				ErrorIfPgLakeManagesCatalogTable(readOnlyRelId);
+
 			if (createInCatalog)
 				CreateExternalRestCatalogTableInCatalog(readOnlyRelId,
 														createStmt->base.tableElts);

@@ -35,7 +35,7 @@ NAMESPACE = "external_writable"
 
 
 @pytest.fixture(scope="module")
-def rest_catalog(installcheck, pg_conn, s3, polaris_session):
+def rest_catalog(installcheck, extension, pg_conn, s3, polaris_session):
     if installcheck:
         yield None
         return
@@ -528,6 +528,10 @@ def test_writes_with_postgres_tables_rejected(
 
     run_command(f'CREATE TABLE "{NAMESPACE}".heap (a int)', pg_conn)
     run_command(f'CREATE TABLE "{NAMESPACE}".internal (a int) USING iceberg', pg_conn)
+    run_command(
+        f"COPY (SELECT 1 AS a) TO 's3://{TEST_BUCKET}/external_writable/heap.csv'",
+        pg_conn,
+    )
     pg_conn.commit()
 
     try:
@@ -556,6 +560,24 @@ def test_writes_with_postgres_tables_rejected(
             pg_conn.cursor().copy_expert(
                 f'COPY "{NAMESPACE}".heap FROM STDIN', io.StringIO("1\n")
             )
+        pg_conn.rollback()
+
+        # COPY from object storage takes pg_lake_copy's path, in either order
+        copy_from_url = f"""COPY "{NAMESPACE}".heap
+            FROM 's3://{TEST_BUCKET}/external_writable/heap.csv'"""
+
+        run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
+        error = run_command(copy_from_url, pg_conn, raise_error=False)
+        assert "in a transaction that modifies external REST catalog tables" in str(
+            error
+        )
+        pg_conn.rollback()
+
+        run_command(copy_from_url, pg_conn)
+        error = run_command(
+            f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn, raise_error=False
+        )
+        assert 'after writing to table "heap"' in str(error)
         pg_conn.rollback()
 
         # and neither can it change the PostgreSQL catalogs or TRUNCATE
@@ -645,6 +667,106 @@ def test_drop_after_write_rejected(pg_conn, shared_table):
     conn.close()
 
     assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2")]
+
+
+def test_two_relations_for_one_catalog_table_rejected(pg_conn, shared_table):
+    """Both commits would build on the same snapshot, so the second would
+    always conflict."""
+    table, pg_name = shared_table
+
+    run_command(
+        f"""CREATE TABLE "{NAMESPACE}".second_pointer () USING iceberg
+            WITH (catalog='rest', external='true',
+                  catalog_table_name='{table.name()[-1]}')""",
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    try:
+        run_command(f"INSERT INTO {pg_name} VALUES (64, 'pg-64')", pg_conn)
+        error = run_command(
+            f"""INSERT INTO "{NAMESPACE}".second_pointer VALUES (65, 'pg-65')""",
+            pg_conn,
+            raise_error=False,
+        )
+        assert "Both are attached to catalog table" in str(error)
+        pg_conn.rollback()
+    finally:
+        pg_conn.rollback()
+        run_command(f'DROP TABLE "{NAMESPACE}".second_pointer', pg_conn)
+        pg_conn.commit()
+
+    assert catalog_rows(table) == [(1, "spark-1"), (2, "spark-2")]
+
+
+def test_pg_lake_table_cannot_be_external(
+    pg_conn, app_user, rest_catalog, set_polaris_gucs, installcheck
+):
+    """A writable REST catalog table keeps its files in our catalogs, so it
+    cannot also be written through an external table."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    run_command(
+        f"""CREATE TABLE "{NAMESPACE}".owned (id bigint, val text)
+            USING iceberg WITH (catalog='rest')""",
+        pg_conn,
+    )
+    run_command(f"""INSERT INTO "{NAMESPACE}".owned VALUES (1, 'a')""", pg_conn)
+    pg_conn.commit()
+
+    conn = open_pg_conn(app_user)
+    conn.autocommit = True
+    run_command(
+        f"""CREATE TABLE "{NAMESPACE}".elsewhere (id bigint, val text)
+            USING iceberg WITH (catalog='rest', external='true')""",
+        conn,
+    )
+    conn.close()
+
+    try:
+        error = run_command(
+            f"""CREATE TABLE "{NAMESPACE}".alias () USING iceberg
+                WITH (catalog='rest', external='true', catalog_table_name='owned')""",
+            pg_conn,
+            raise_error=False,
+        )
+        assert 'belongs to table "owned"' in str(error)
+        pg_conn.rollback()
+
+        # nor by pointing an external table at it afterwards
+        run_command(
+            f"""ALTER TABLE "{NAMESPACE}".elsewhere
+                OPTIONS (SET catalog_table_name 'owned')""",
+            pg_conn,
+        )
+        for statement in [
+            f"""INSERT INTO "{NAMESPACE}".elsewhere VALUES (2, 'b')""",
+            f'DELETE FROM "{NAMESPACE}".elsewhere',
+            f'TRUNCATE "{NAMESPACE}".elsewhere',
+        ]:
+            error = run_command(statement, pg_conn, raise_error=False)
+            assert 'belongs to table "owned"' in str(error), statement
+            pg_conn.rollback()
+            run_command(
+                f"""ALTER TABLE "{NAMESPACE}".elsewhere
+                    OPTIONS (SET catalog_table_name 'owned')""",
+                pg_conn,
+            )
+        pg_conn.rollback()
+
+        run_command(f"""INSERT INTO "{NAMESPACE}".owned VALUES (2, 'b')""", pg_conn)
+        pg_conn.commit()
+        res = run_query(f'SELECT * FROM "{NAMESPACE}".owned ORDER BY id', pg_conn)
+        assert res == [[1, "a"], [2, "b"]]
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        run_command(
+            f'DROP TABLE IF EXISTS "{NAMESPACE}".owned, "{NAMESPACE}".elsewhere',
+            pg_conn,
+        )
+        pg_conn.commit()
 
 
 def test_alter_after_write_rejected(pg_conn, shared_table):

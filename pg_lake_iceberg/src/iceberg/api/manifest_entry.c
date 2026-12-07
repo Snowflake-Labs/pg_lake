@@ -119,18 +119,26 @@ FetchManifestEntries(IcebergManifest * manifest, ManifestEntryPredicateFn manife
 
 
 /*
- * InheritManifestSequenceNumbers sets the sequence numbers that the added
- * entries of a manifest leave out to the manifest's, as the Iceberg spec
- * says to. An entry we write into another manifest as existing or deleted
- * has to carry them, and other writers, such as pyiceberg, leave them out.
+ * InheritManifestEntryFields sets the snapshot id and sequence numbers that
+ * the added entries of a manifest leave out to the manifest's, as the Iceberg
+ * spec says to. An entry we write into another manifest as existing or
+ * deleted has to carry them, and other writers, such as pyiceberg, leave the
+ * sequence numbers out, and Java writers with snapshot id inheritance the
+ * snapshot id.
  */
 void
-InheritManifestSequenceNumbers(IcebergManifest * manifest, List *manifestEntries)
+InheritManifestEntryFields(IcebergManifest * manifest, List *manifestEntries)
 {
 	foreach_ptr(IcebergManifestEntry, manifestEntry, manifestEntries)
 	{
 		if (manifestEntry->status != ICEBERG_MANIFEST_ENTRY_STATUS_ADDED)
 			continue;
+
+		if (!manifestEntry->has_snapshot_id)
+		{
+			manifestEntry->snapshot_id = manifest->added_snapshot_id;
+			manifestEntry->has_snapshot_id = true;
+		}
 
 		if (!manifestEntry->has_sequence_number)
 		{
