@@ -57,6 +57,10 @@ static PGDuckConnection * GetExternalEngineConnection(Oid serverId, Oid userId,
 													  const char *timeZoneName);
 static bool ConnectionHasTimeZone(PGDuckConnection * connection,
 								  const char *timeZoneName);
+static bool KeptConnectionBroke(PGDuckConnection * connection);
+static PGDuckConnection * ReplaceKeptConnection(PGDuckConnection * connection,
+												QueryEngine queryEngine,
+												bool setSessionTimeZone);
 static List *GetExternalEngineUserOptions(Oid userId, Oid serverId,
 										  Oid *userMappingId);
 static char *BuildExternalEngineConninfo(ForeignServer *server, List *userOptions,
@@ -312,19 +316,128 @@ GetQueryEngineConnection(QueryEngine queryEngine, bool setSessionTimeZone)
 
 	if (setSessionTimeZone && !ConnectionHasTimeZone(connection, timeZoneName))
 	{
+		MemoryContext context = CurrentMemoryContext;
+		volatile bool broke = false;
+
 		PG_TRY();
 		{
 			SetQueryEngineTimeZone(connection, queryEngine.serverId);
+
+			/* it answered, so it didn't break while it was kept */
+			connection->kept = false;
 		}
 		PG_CATCH();
 		{
-			ReleasePGDuckConnection(connection);
-			PG_RE_THROW();
+			MemoryContextSwitchTo(context);
+
+			/* a cancel stays one, whatever happened to the connection */
+			if (geterrcode() == ERRCODE_QUERY_CANCELED ||
+				!KeptConnectionBroke(connection))
+			{
+				ReleasePGDuckConnection(connection);
+				PG_RE_THROW();
+			}
+
+			FlushErrorState();
+			broke = true;
 		}
 		PG_END_TRY();
+
+		/* a new connection asks for the session's zone when it starts */
+		if (broke)
+			connection = ReplaceKeptConnection(connection, queryEngine, true);
 	}
 
 	return connection;
+}
+
+
+/*
+ * KeptConnectionBroke returns whether a command failed because the connection
+ * it was sent on was kept from an earlier query, and broke while it was idle,
+ * such as when a NAT or a load balancer dropped it. The check before a kept
+ * connection is reused only notices one that the engine closed.
+ */
+static bool
+KeptConnectionBroke(PGDuckConnection * connection)
+{
+	return connection->kept && PQstatus(connection->conn) == CONNECTION_BAD;
+}
+
+
+/*
+ * ReplaceKeptConnection closes a connection that KeptConnectionBroke found
+ * broken, and returns another connection to the same engine, on which the
+ * failed command can run again. As postgres_fdw does on the first use of a
+ * kept connection in a transaction, the command runs again once: a failure
+ * on the connection returned is not retried.
+ */
+static PGDuckConnection *
+ReplaceKeptConnection(PGDuckConnection * connection, QueryEngine queryEngine,
+					  bool setSessionTimeZone)
+{
+	/* a broken connection is closed, not kept */
+	ReleasePGDuckConnection(connection);
+
+	PGDuckConnection *newConnection = GetQueryEngineConnection(queryEngine,
+															   setSessionTimeZone);
+
+	newConnection->kept = false;
+	return newConnection;
+}
+
+
+/*
+ * WaitForFirstScanResult waits for the first result of the query of a scan,
+ * which only reads, and if the connection was kept and turned out broken
+ * before any row came back, sends the query again on a new connection and
+ * waits for that one.
+ */
+PGresult *
+WaitForFirstScanResult(PGDuckConnection * *connection, QueryEngine queryEngine,
+					   bool setSessionTimeZone, char *query, int numParams,
+					   const char **parameterValues)
+{
+	MemoryContext context = CurrentMemoryContext;
+	PGresult   *volatile result = NULL;
+	volatile bool broke = false;
+
+	PG_TRY();
+	{
+		result = WaitForResult(*connection);
+	}
+	PG_CATCH();
+	{
+		MemoryContextSwitchTo(context);
+
+		/* a cancel stays one, whatever happened to the connection */
+		if (geterrcode() == ERRCODE_QUERY_CANCELED ||
+			!KeptConnectionBroke(*connection))
+			PG_RE_THROW();
+
+		FlushErrorState();
+		broke = true;
+	}
+	PG_END_TRY();
+
+	if (!broke && result != NULL && PQresultStatus(result) == PGRES_FATAL_ERROR &&
+		KeptConnectionBroke(*connection))
+	{
+		PQclear(result);
+		result = NULL;
+		broke = true;
+	}
+
+	if (!broke)
+	{
+		/* it answered, so a later failure isn't one of a kept connection */
+		(*connection)->kept = false;
+		return result;
+	}
+
+	*connection = ReplaceKeptConnection(*connection, queryEngine, setSessionTimeZone);
+	SendQueryWithParams(*connection, query, numParams, parameterValues);
+	return WaitForResult(*connection);
 }
 
 

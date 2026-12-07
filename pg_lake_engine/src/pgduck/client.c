@@ -442,6 +442,7 @@ TakeCachedQueryEngineConnection(Oid serverId, Oid userId, Oid userMappingId,
 						HASH_FIND, NULL);
 
 		pgDuckConnection->timeZoneName = timeZoneName;
+		pgDuckConnection->kept = true;
 		entry->cacheKey = cacheEntry->key;
 		entry->cacheGeneration = cacheEntry->generation;
 		cacheEntry->connectionsInUse++;
@@ -724,6 +725,7 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
 			serverName != NULL ?
 			MemoryContextStrdup(PgDuckConnectionMemoryContext, serverName) : NULL;
 		entry->pgDuckConnection.timeZoneName = NULL;
+		entry->pgDuckConnection.kept = false;
 		entry->cacheKey.serverId = InvalidOid;
 		entry->cacheKey.userId = InvalidOid;
 		entry->cacheGeneration = 0;
@@ -1055,7 +1057,13 @@ ReleasePGDuckConnectionToCache(PGDuckConnection * pgDuckConnection, bool keepIfI
 	{
 		cacheEntry->connectionsInUse--;
 
+		/*
+		 * Keep at most one idle connection per server and user: each holds a
+		 * backend on the engine and an external file descriptor, out of the
+		 * budget that postgres_fdw and dblink use too.
+		 */
 		if (keepIfIdle && !cacheEntry->invalidated &&
+			cacheEntry->idleConnections == NIL &&
 			cacheEntry->generation == cacheGeneration &&
 			PQstatus(conn) == CONNECTION_OK &&
 			PQtransactionStatus(conn) == PQTRANS_IDLE)
@@ -1240,9 +1248,12 @@ ExecuteOptionalCommandInPGDuck(char *command)
  * On a send failure we error instead of reconnecting and re-sending:
  * PQsendQuery can report failure after the query already reached the server,
  * so re-sending a write (e.g. a COPY ... TO that creates a data file) could
- * execute it twice. Every caller gets a fresh connection right before this,
- * so there is nothing to rescue by resending; the transaction just aborts and
- * retries.
+ * execute it twice. A connection to pgduck_server is a fresh one, so there is
+ * nothing to rescue by resending; the transaction just aborts and retries. A
+ * connection to an external query engine can be kept from an earlier query:
+ * the SET of the session's TimeZone and the query of a scan, which only read,
+ * run again once on a new connection when it broke while it was idle (see
+ * WaitForFirstScanResult).
  */
 PGresult *
 ExecuteQueryOnPGDuckConnection(PGDuckConnection * pgDuckConnection,

@@ -47,6 +47,12 @@ typedef struct PGDuckConnection
 	 */
 	char	   *timeZoneName;
 
+	/*
+	 * whether the connection was kept from an earlier query, so that its
+	 * first command may find that it broke while it was idle
+	 */
+	bool		kept;
+
 }			PGDuckConnection;
 
 /* a cached connection to an external query engine */

@@ -163,6 +163,8 @@ typedef struct PgLakeScanState
 	/* for remote query execution */
 	QueryEngine queryEngine;	/* query engine of the scanned relations */
 	PGDuckConnection *conn;		/* connection for the scan */
+	char	   *sent_query;		/* the query last sent, to send it again */
+	bool		received_result;	/* whether its first result came back */
 	bool		prepared_statement_sent;	/* have we executed the prepared
 											 * statement? */
 	int			numParams;		/* number of parameters passed to query */
@@ -3527,8 +3529,14 @@ send_prepared_statement(ForeignScanState *node)
 		MemoryContextSwitchTo(oldcontext);
 	}
 
+	/* WaitForFirstScanResult may send it again on a new connection */
+	if (fsstate->sent_query != NULL)
+		pfree(fsstate->sent_query);
+	fsstate->sent_query = MemoryContextStrdup(econtext->ecxt_per_query_memory, query);
+	fsstate->received_result = false;
+
 	/* if sending fails, throws error */
-	SendQueryWithParams(fsstate->conn, query, numParams, values);
+	SendQueryWithParams(fsstate->conn, fsstate->sent_query, numParams, values);
 
 	/* Mark the cursor as created, and show no tuples have been retrieved */
 	fsstate->prepared_statement_sent = true;
@@ -3569,7 +3577,16 @@ fetch_more_data(ForeignScanState *node)
 		 */
 		for (;;)
 		{
-			res = WaitForResult(fsstate->conn);
+			if (fsstate->received_result)
+				res = WaitForResult(fsstate->conn);
+			else
+			{
+				res = WaitForFirstScanResult(&fsstate->conn, fsstate->queryEngine, true,
+											 fsstate->sent_query, fsstate->numParams,
+											 fsstate->param_values);
+				fsstate->received_result = true;
+			}
+
 			if (res == NULL || PQresultStatus(res) != PGRES_TUPLES_OK ||
 				PQntuples(res) != 0)
 				break;

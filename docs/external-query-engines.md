@@ -135,12 +135,14 @@ connection attempt that hangs.
 
 Each scan of an engine table uses its own connection, so a query that scans several tables of
 an engine on their own uses several. As with `postgres_fdw`, a session keeps a connection when
-its scan ends, and reuses it for later scans of the same server by the same user, in the same
-transaction or later ones. Connections are not shared between users, even through the `PUBLIC`
-user mapping. A connection is closed instead when the engine closed it, when its query still
-runs as the scan ends, for example after a `LIMIT`, and when its transaction aborts, as after
-a cancel request. A connection to a server or with a user mapping that changed is closed and
-replaced. With `keep_connections` set to `false` on a server, each scan connects and
+its scan ends, one for each server and user, and reuses it for later scans of the same server
+by the same user, in the same transaction or later ones. Connections are not shared between
+users, even through the `PUBLIC` user mapping. A connection is closed instead when the engine
+closed it, when its query still runs as the scan ends, for example after a `LIMIT`, and when its
+transaction aborts, as after a cancel request. A connection to a server or with a user mapping
+that changed is closed and replaced. When a kept connection turns out broken as a scan starts
+on it, as when a firewall dropped it while it was idle, the scan runs its query again, once, on
+a new connection. With `keep_connections` set to `false` on a server, each scan connects and
 disconnects.
 
 ```sql

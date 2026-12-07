@@ -58,3 +58,8 @@ extern PGDLLEXPORT QueryEngine GetQueryEngineForQuery(Query *query);
 extern PGDLLEXPORT char *GetQueryEngineName(QueryEngine queryEngine);
 extern PGDLLEXPORT PGDuckConnection * GetQueryEngineConnection(QueryEngine queryEngine,
 															   bool setSessionTimeZone);
+extern PGDLLEXPORT PGresult *WaitForFirstScanResult(PGDuckConnection * *connection,
+													QueryEngine queryEngine,
+													bool setSessionTimeZone,
+													char *query, int numParams,
+													const char **parameterValues);
