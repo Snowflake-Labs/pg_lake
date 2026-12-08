@@ -89,6 +89,60 @@ StatementDefinesSecret(const char *queryString)
 
 
 /*
+ * RedactURLQueries returns text with the query string of every URL in it
+ * replaced by "?<redacted>", since presigned URLs carry their signature
+ * there and DuckDB accepts S3 credentials as URL parameters.
+ *
+ * Returns text itself when no URL has a query string.  Otherwise the
+ * result is written to buf, truncated to bufSize.
+ */
+static const char *
+RedactURLQueries(const char *text, char *buf, size_t bufSize)
+{
+	static const char *urlTerminators = " \t\r\n\"'<>";
+	const char *cursor = text;
+	size_t		written = 0;
+	bool		redacted = false;
+
+	while (true)
+	{
+		const char *scheme = strstr(cursor, "://");
+
+		if (scheme == NULL)
+			break;
+
+		const char *urlEnd = scheme + strcspn(scheme, urlTerminators);
+		const char *query = memchr(scheme, '?', urlEnd - scheme);
+
+		if (query == NULL)
+		{
+			cursor = urlEnd;
+			continue;
+		}
+
+		redacted = true;
+		written += snprintf(buf + written, bufSize - written,
+							"%.*s?<redacted>", (int) (query - cursor), cursor);
+		cursor = urlEnd;
+
+		if (written >= bufSize - 1)
+		{
+			written = bufSize - 1;
+			break;
+		}
+	}
+
+	if (!redacted)
+		return text;
+
+	if (written < bufSize - 1)
+		snprintf(buf + written, bufSize - written, "%s", cursor);
+
+	return buf;
+}
+
+
+/*
  * QueryStringForLog returns the form of a statement that may be written
  * to the log.
  *
@@ -96,7 +150,8 @@ StatementDefinesSecret(const char *queryString)
  * may log every statement at DEBUG.  CREATE SECRET states an access key
  * and an STS session token in plain text, so for those the argument list
  * is dropped: the verb and the secret's name are what make the line
- * worth having, and neither is sensitive.
+ * worth having, and neither is sensitive.  URL query strings are
+ * replaced by "?<redacted>" in all statements.
  *
  * Returns queryString itself when there is nothing to redact, so the
  * common path neither copies nor allocates.  Otherwise the redacted text
@@ -105,18 +160,36 @@ StatementDefinesSecret(const char *queryString)
 const char *
 QueryStringForLog(const char *queryString, char *buf, size_t bufSize)
 {
-	if (queryString == NULL || !StatementDefinesSecret(queryString))
+	if (queryString == NULL)
 		return queryString;
 
-	const char *arguments = strchr(queryString, '(');
+	if (StatementDefinesSecret(queryString))
+	{
+		const char *arguments = strchr(queryString, '(');
 
-	if (arguments == NULL)
-		return queryString;
+		if (arguments != NULL)
+		{
+			snprintf(buf, bufSize, "%.*s(<redacted>)",
+					 (int) (arguments - queryString), queryString);
+			return buf;
+		}
+	}
 
-	snprintf(buf, bufSize, "%.*s(<redacted>)",
-			 (int) (arguments - queryString), queryString);
+	return RedactURLQueries(queryString, buf, bufSize);
+}
 
-	return buf;
+
+/*
+ * MessageForLog returns an error message with URL query strings
+ * replaced, following the same buffer rules as QueryStringForLog.
+ */
+const char *
+MessageForLog(const char *message, char *buf, size_t bufSize)
+{
+	if (message == NULL)
+		return message;
+
+	return RedactURLQueries(message, buf, bufSize);
 }
 
 
