@@ -192,6 +192,21 @@ CREATE SERVER polaris TYPE 'rest'
            location_prefix 's3://lake-bucket');
 ```
 
+The tables of a catalog server are [unmanaged](#write-tables-shared-with-other-engines) unless
+the server has `managed 'true'`: pg_lake reads and writes them through the catalog, but does
+not own them, run DDL on them or maintain them. `CREATE SERVER` without the option says so in a
+notice. Add `managed 'true'` to let pg_lake [create and own tables](#create-tables-in-an-external-catalog)
+in the catalog:
+
+```sql
+CREATE SERVER polaris TYPE 'rest'
+  FOREIGN DATA WRAPPER iceberg_catalog
+  OPTIONS (rest_endpoint 'https://polaris.example.com/api/catalog',
+           location_prefix 's3://lake-bucket', managed 'true');
+```
+
+Catalog servers created before pg_lake 3.8 got `managed 'true'` when the extension was updated.
+
 | Option | Where | Description |
 |:--|:--|:--|
 | `rest_endpoint` | server | Base URL of the REST catalog API. |
@@ -200,7 +215,7 @@ CREATE SERVER polaris TYPE 'rest'
 | `warehouse` | server | Warehouse to name when pg_lake asks the catalog for its prefix (`GET /v1/config?warehouse=...`). Polaris and Lakekeeper need it to advertise a prefix: use the catalog name on Polaris and the warehouse name on Lakekeeper, which returns the warehouse ID. `catalog_name` still wins if set. |
 | `oauth_endpoint` | server | OAuth2 token endpoint URL, if the catalog does not serve it at `<rest_endpoint>/v1/oauth/tokens`. |
 | `enable_vended_credentials` | server | Ask the catalog for temporary storage credentials instead of using pgduck_server's own. |
-| `external` | server | Make every writable table of this catalog an [external table](#write-tables-shared-with-other-engines), for catalogs whose tables pg_lake should never own or maintain. Cannot be set while the server has other writable tables. |
+| `managed` | server | Let pg_lake own and maintain the writable tables of this catalog. Without it, every writable table of the catalog is [unmanaged](#write-tables-shared-with-other-engines), for catalogs whose tables pg_lake should never own or maintain. Cannot be removed or set to `false` while the server has managed tables. |
 | `scope` | server or user mapping | OAuth2 scope. Default `PRINCIPAL_ROLE:ALL`. The user mapping wins if both set it. |
 | `client_id`, `client_secret` | user mapping | OAuth2 client credentials. |
 
@@ -304,14 +319,14 @@ read by their field IDs too, so a nested field renamed, or dropped and added aga
 source catalog reads from the right field of every file.
 
 A `read_only` table cannot be written to. To write to a table that other engines also write,
-attach it with `external` instead.
+attach it with `managed = false` instead.
 
 ### Write tables shared with other engines
 
 {: .note }
 Writing to tables shared with other engines is experimental.
 
-A table attached with `external = true` reads like a `read_only` one: the catalog is the only
+An unmanaged table, attached with `managed = false`, reads like a `read_only` one: the catalog is the only
 place its state lives, and PostgreSQL keeps just the pointer to it. pg_lake can also write it.
 A transaction that modifies the table commits one new snapshot to the catalog when it commits,
 as a child of the snapshot the transaction read, on condition that nobody changed the table in
@@ -319,7 +334,7 @@ between:
 
 ```sql
 CREATE TABLE events () USING iceberg
-WITH (catalog = 'polaris', external = true,
+WITH (catalog = 'polaris', managed = false,
       catalog_name = 'sales', catalog_namespace = 'analytics',
       catalog_table_name = 'events');
 
@@ -329,13 +344,11 @@ DELETE FROM events WHERE ts < now() - interval '90 days';
 COMMIT;
 ```
 
-When the catalog server has `external 'true'`, its tables are external without the table
-option, and `external = false` is rejected:
+On a catalog server without `managed 'true'`, tables are unmanaged without the table option,
+and `managed = true` is rejected:
 
 ```sql
-ALTER SERVER polaris OPTIONS (ADD external 'true');
-
--- an external table
+-- an unmanaged table
 CREATE TABLE events () USING iceberg WITH (catalog = 'polaris');
 ```
 
@@ -347,7 +360,7 @@ such as `varchar(10)`, is rejected. Partitioning and a location cannot be set ye
 ```sql
 -- creates analytics.events in the catalog, then attaches it
 CREATE TABLE analytics.events (id bigint NOT NULL, payload text) USING iceberg
-WITH (catalog = 'polaris', external = true);
+WITH (catalog = 'polaris', managed = false);
 ```
 
 A transaction reads the table at the snapshot the catalog has when the transaction first reads
@@ -359,14 +372,14 @@ Run it again to apply it to the new snapshot.
 
 The catalog commits the changes before PostgreSQL does, so:
 
-- A transaction that modifies external tables cannot also write tables that commit through
+- A transaction that modifies unmanaged tables cannot also write tables that commit through
   PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
-  attaching an external table. Temporary tables and their DDL are allowed. All external tables
+  attaching an unmanaged table. Temporary tables and their DDL are allowed. All unmanaged tables
   a transaction modifies must be in the same catalog, and commit together. Writes that go
   around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
   and are lost if PostgreSQL fails to commit after the catalog did.
-- An external table cannot be dropped in a transaction that modified it.
-- A transaction cannot modify two external tables attached to the same catalog table.
+- An unmanaged table cannot be dropped in a transaction that modified it.
+- A transaction cannot modify two unmanaged tables attached to the same catalog table.
 - `PREPARE TRANSACTION` is not supported for such a transaction.
 - If the catalog answers the commit with a server error, or not at all, the changes may or may
   not be in the catalog, and the transaction fails with `SQLSTATE 08007`. Check the table's
@@ -385,7 +398,7 @@ Other limits:
 - Deletes and updates add position delete files rather than rewrite data files.
 
 When the catalog server has `enable_vended_credentials`, pg_lake reads and writes the files of
-an external table with the credentials the catalog vends for it, before the first write of each
+an unmanaged table with the credentials the catalog vends for it, before the first write of each
 statement and again at commit, so the catalog has to vend credentials that allow writing to
 the table's location. In Polaris, that takes the `TABLE_WRITE_DATA` privilege on the table.
 pgduck_server then needs no credentials of its own for the table's storage.
@@ -397,7 +410,7 @@ not remove orphan files, expire snapshots or compact these tables yet.
 Dropping the table only removes it from PostgreSQL.
 
 A catalog table that belongs to a writable REST catalog table of the same database cannot be
-written through an external table, since pg_lake keeps the files of that table in its own catalogs.
+written through an unmanaged table, since pg_lake keeps the files of that table in its own catalogs.
 
 pg_lake reads manifests and manifest lists that are uncompressed or compressed with deflate
 (Iceberg's default, `gzip`) or snappy. A table whose manifests are compressed with zstd or
@@ -472,8 +485,9 @@ name such as `xmin` or `ctid`.
 Writing to an external catalog is still experimental, both with catalog servers and with the
 built-in `rest` catalog.
 
-Without `read_only`, pg_lake creates the table in the catalog and owns it: it writes the data
-and metadata, and other engines can read it through the catalog.
+Without `read_only`, on the built-in `rest` catalog or a catalog server with `managed 'true'`,
+pg_lake creates the table in the catalog and owns it: it writes the data and metadata, and
+other engines can read it through the catalog.
 
 ```sql
 CREATE TABLE order_summary USING iceberg

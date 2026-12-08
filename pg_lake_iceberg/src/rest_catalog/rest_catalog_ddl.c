@@ -43,6 +43,7 @@
 
 #include "pg_extension_base/extension_ids.h"
 #include "pg_lake/extensions/pg_lake_iceberg.h"
+#include "pg_lake/parsetree/options.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/util/catalog_type.h"
 
@@ -390,6 +391,20 @@ ValidateIcebergCatalogServerDDL(ProcessUtilityParams * processUtilityParams,
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("iceberg_catalog server requires TYPE 'rest'")));
+
+		/*
+		 * Tables of a server without managed 'true' keep their state only in
+		 * the catalog, which is the default since pg_lake may not be allowed
+		 * to maintain the tables of every catalog.
+		 */
+		if (GetOption(stmt->options, "managed") == NULL)
+			ereport(NOTICE,
+					(errmsg("tables of catalog server \"%s\" are not managed by pg_lake",
+							stmt->servername),
+					 errdetail("pg_lake reads and writes them through the catalog, "
+							   "and does not run DDL or maintenance on them."),
+					 errhint("Add the option managed 'true' to let pg_lake manage "
+							 "the tables of the server.")));
 	}
 	else if (IsA(parsetree, RenameStmt))
 	{
@@ -479,17 +494,17 @@ ValidateIcebergCatalogServerDDL(ProcessUtilityParams * processUtilityParams,
 			DefElem    *def = (DefElem *) lfirst(lc);
 
 			/*
-			 * A server with external 'true' only has tables whose state lives
-			 * in the catalog, so it cannot get that option while it has
-			 * tables pg_lake keeps the files of.
+			 * A server without managed 'true' only has tables whose state
+			 * lives in the catalog, so it cannot lose that option while it
+			 * has tables pg_lake keeps the files of.
 			 */
-			if (pg_strcasecmp(def->defname, "external") == 0 &&
-				def->defaction != DEFELEM_DROP && defGetBoolean(def) &&
+			if (pg_strcasecmp(def->defname, "managed") == 0 &&
+				(def->defaction == DEFELEM_DROP || !defGetBoolean(def)) &&
 				ServerHasDependentRestIcebergTable(server->serverid, true))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("cannot set \"external\" on server \"%s\" while it has "
-								"writable iceberg tables that are not external",
+						 errmsg("cannot unset \"managed\" on server \"%s\" while it has "
+								"managed iceberg tables",
 								stmt->servername)));
 		}
 

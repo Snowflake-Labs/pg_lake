@@ -573,7 +573,7 @@ ApplyDeleteFile(Relation rel, char *sourcePath, int64 sourceRowCount, int64 live
 		 * Copy-on-write with row IDs is not yet supported. We'd want to
 		 * preserve the row IDs similar to compaction.
 		 *
-		 * Nor on external REST catalog tables, since the position deletes the
+		 * Nor on unmanaged REST catalog tables, since the position deletes the
 		 * rewrite has to apply are in the catalog's snapshot rather than in
 		 * ours, and other engines may have added them.
 		 */

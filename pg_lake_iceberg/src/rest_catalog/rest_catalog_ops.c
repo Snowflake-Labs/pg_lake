@@ -2278,7 +2278,7 @@ RemoveVendedCredentialsCacheEntry(VendedCredentialsCacheEntry * entry)
  *    rather than clobbering one another.
  *
  * Only tables whose state the catalog holds are served: read-only and
- * external REST tables, which pg_lake reads and writes but never deletes
+ * unmanaged REST tables, which pg_lake reads and writes but never deletes
  * files of.  pg_lake owns the files of an internal writable table, and
  * owning files means deleting them: a DROP only
  * queues its files, and the queue holds them for

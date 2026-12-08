@@ -499,7 +499,7 @@ BuildSnapshotOnExternalTableMetadata(Oid relationId, IcebergTableMetadata * meta
 		builder->regeneratePartitionSpec || builder->expireOldSnapshots)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("only data changes can be made to an external REST catalog table")));
+				 errmsg("only data changes can be made to an unmanaged REST catalog table")));
 
 	bool		writableRestCatalogTable = false;
 	IcebergManifestWriteContext *manifestWriteContext =

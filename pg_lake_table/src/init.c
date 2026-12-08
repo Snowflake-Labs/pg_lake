@@ -505,7 +505,7 @@ CheckTargetFileSizeMB(int *newval, void **extra, GucSource source)
 
 /*
  * RecordUtilityWrites records the changes a utility statement makes that
- * PostgreSQL commits, so that a transaction that writes external REST catalog
+ * PostgreSQL commits, so that a transaction that writes unmanaged REST catalog
  * tables cannot also make them. COPY and TRUNCATE write tables without going
  * through the executor, so the ExecutorStart hook does not see them, and
  * other commands change the catalogs.
@@ -575,12 +575,12 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 			 */
 		case T_CreateStmt:
 			if (IsTemporaryOrExternalTable(((CreateStmt *) parsetree)->relation) ||
-				IsExternalRestCatalogTableCreate(((CreateStmt *) parsetree)->options))
+				IsUnmanagedRestCatalogTableCreate(((CreateStmt *) parsetree)->options))
 				return false;
 			break;
 
 		case T_CreateForeignTableStmt:
-			if (IsExternalRestCatalogTableCreate(((CreateForeignTableStmt *) parsetree)->options))
+			if (IsUnmanagedRestCatalogTableCreate(((CreateForeignTableStmt *) parsetree)->options))
 				return false;
 			break;
 
@@ -589,7 +589,7 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 				IntoClause *into = ((CreateTableAsStmt *) parsetree)->into;
 
 				if (into->rel->relpersistence == RELPERSISTENCE_TEMP ||
-					IsExternalRestCatalogTableCreate(into->options))
+					IsUnmanagedRestCatalogTableCreate(into->options))
 					return false;
 				break;
 			}
@@ -646,7 +646,7 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 
 /*
  * IsTemporaryOrExternalTable returns whether the relation is a temporary
- * table or an external REST catalog table, whose DDL only changes the
+ * table or an unmanaged REST catalog table, whose DDL only changes the
  * pointer to the catalog table.
  */
 static bool

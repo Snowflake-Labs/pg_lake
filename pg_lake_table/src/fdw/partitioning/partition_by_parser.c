@@ -574,7 +574,7 @@ IsTimeOrTimestampType(Oid typeOid)
 
 /*
  * IsPartitionedForWrites returns whether new data files of the table go into
- * partitions: by its partition_by option, or for an external REST catalog
+ * partitions: by its partition_by option, or for an unmanaged REST catalog
  * table, by the default spec in the catalog.
  */
 bool

@@ -36,7 +36,7 @@
  * remember to warm, is what makes each storage entry point covered by
  * construction.
  *
- * Only read-only and external REST tables are served; see
+ * Only read-only and unmanaged REST tables are served; see
  * IcebergProvideStorageCredentials for why internal writable tables wait.
  *
  * Three limitations are inherent to a shared pgduck_server holding global,

@@ -2317,7 +2317,7 @@ def test_vended_credentials_for_external_writes(
         run_command(
             f"""CREATE TABLE {schema}.{table} ()
                 USING iceberg
-                WITH (catalog='rest', external='true', catalog_table_name='{table}')""",
+                WITH (catalog='rest', managed='false', catalog_table_name='{table}')""",
             superuser_conn,
         )
         superuser_conn.commit()

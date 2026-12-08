@@ -122,7 +122,7 @@ def create_lakekeeper_server(conn, name, location_prefix=LAKEKEEPER_LOCATION_PRE
         CREATE SERVER {name} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
             OPTIONS (rest_endpoint '{LAKEKEEPER_URI}',
                      warehouse '{server_params.LAKEKEEPER_WAREHOUSE}',
-                     rest_auth_type 'none'{prefix_option});
+                     rest_auth_type 'none', managed 'true'{prefix_option});
         GRANT USAGE ON FOREIGN SERVER {name} TO PUBLIC;
         """,
         conn,

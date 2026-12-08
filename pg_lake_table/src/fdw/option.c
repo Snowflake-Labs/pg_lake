@@ -623,7 +623,7 @@ InitPgLakeIcebergOptions(void)
 		{"partition_by", ForeignTableRelationId},
 		{"catalog", ForeignTableRelationId},
 		{"read_only", ForeignTableRelationId},
-		{EXTERNAL_CATALOG_TABLE_OPTION, ForeignTableRelationId},
+		{MANAGED_CATALOG_TABLE_OPTION, ForeignTableRelationId},
 
 		{"catalog_name", ForeignTableRelationId},
 		{"catalog_table_name", ForeignTableRelationId},
@@ -869,10 +869,10 @@ pg_lake_iceberg_validator(PG_FUNCTION_ARGS)
 			readOnlyExternalCatalogTable = defGetBoolean(def);
 		}
 		else if (catalog == ForeignTableRelationId &&
-				 strcmp(def->defname, EXTERNAL_CATALOG_TABLE_OPTION) == 0)
+				 strcmp(def->defname, MANAGED_CATALOG_TABLE_OPTION) == 0)
 		{
 			/* only accept boolean */
-			externalCatalogTable = defGetBoolean(def);
+			externalCatalogTable = !defGetBoolean(def);
 		}
 		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, LOWERCASE_COLUMN_NAMES_OPTION) == 0)
@@ -987,8 +987,8 @@ pg_lake_iceberg_validator(PG_FUNCTION_ARGS)
 		!IsExternalRestCatalogType(icebergCatalogType))
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("\"%s\" option is only valid for catalog=\"rest\"",
-						EXTERNAL_CATALOG_TABLE_OPTION)));
+				 errmsg("\"%s\" = false is only valid for catalog=\"rest\"",
+						MANAGED_CATALOG_TABLE_OPTION)));
 	if (catalog == ForeignTableRelationId && icebergCatalogType == OBJECT_STORE_READ_ONLY &&
 		!readOnlyExternalCatalogTable)
 		icebergCatalogType = OBJECT_STORE_READ_WRITE;
@@ -1026,7 +1026,7 @@ pg_lake_iceberg_validator(PG_FUNCTION_ARGS)
 			/*
 			 * catalog_name, catalog_namespace, and catalog_table_name are
 			 * required for tables of an external catalog: read-only
-			 * catalog=rest and catalog=object_store, and external=true.
+			 * catalog=rest and catalog=object_store, and managed=false.
 			 *
 			 * In practice these are always auto-populated by create_table.c,
 			 * but we check here as a safety net.

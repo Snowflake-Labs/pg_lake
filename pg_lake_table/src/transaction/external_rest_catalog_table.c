@@ -16,7 +16,7 @@
  */
 
 /*
- * Writes to external REST catalog tables (external='true').
+ * Writes to unmanaged REST catalog tables (managed='false').
  *
  * This is pg_lake as one of several Iceberg writers of a table. The REST
  * catalog is the only place the table's state lives, so a write is a commit
@@ -182,7 +182,7 @@ static char *TableChangeJson(Oid relationId, IcebergTableMetadata * metadata,
 
 /*
  * IsWritableExternalRestCatalogTable returns whether the relation is a REST
- * catalog table with external='true'.
+ * catalog table with managed='false'.
  */
 bool
 IsWritableExternalRestCatalogTable(Oid relationId)
@@ -204,7 +204,7 @@ CreateExternalRestCatalogTableInCatalog(Oid relationId, List *tableElements)
 	if (IsTransactionBlock())
 		ereport(ERROR,
 				(errcode(ERRCODE_ACTIVE_SQL_TRANSACTION),
-				 errmsg("cannot create external REST catalog table \"%s\" in a transaction block",
+				 errmsg("cannot create unmanaged REST catalog table \"%s\" in a transaction block",
 						get_rel_name(relationId)),
 				 errdetail("The REST catalog creates the table on its own, "
 						   "so it cannot be part of a larger transaction.")));
@@ -246,7 +246,7 @@ CreateExternalRestCatalogTableInCatalog(Oid relationId, List *tableElements)
 													 columnMapping->pgType.postgresTypeMod),
 							format_type_with_typemod(icebergType.postgresTypeOid,
 													 icebergType.postgresTypeMod)),
-					 errhint("Use type %s for an external REST catalog table.",
+					 errhint("Use type %s for an unmanaged REST catalog table.",
 							 format_type_with_typemod(icebergType.postgresTypeOid,
 													  icebergType.postgresTypeMod))));
 
@@ -279,7 +279,7 @@ PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData)
 	if (GetBoolOption(foreignTable->options, "row_ids", false))
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("row_ids are not supported on external REST catalog tables")));
+				 errmsg("row_ids are not supported on unmanaged REST catalog tables")));
 
 	IcebergTableMetadata *metadata = ReadExternalTableMetadata(relationId);
 
@@ -290,7 +290,7 @@ PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData)
 	if (metadata->format_version != 2)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("writing to external REST catalog table \"%s\" with Iceberg format "
+				 errmsg("writing to unmanaged REST catalog table \"%s\" with Iceberg format "
 						"version %d is not supported", get_rel_name(relationId),
 						metadata->format_version),
 				 errdetail("Only format version 2 tables can be written.")));
@@ -433,7 +433,7 @@ CopyExternalTableOperation(TableMetadataOperation * operation, HTAB *deletedFrom
 		default:
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("only data changes can be made to an external REST catalog table")));
+					 errmsg("only data changes can be made to an unmanaged REST catalog table")));
 	}
 }
 
@@ -516,7 +516,7 @@ ErrorIfPathTooLong(const char *path)
 	if (strlen(path) >= MAXPGPATH)
 		ereport(ERROR,
 				(errcode(ERRCODE_NAME_TOO_LONG),
-				 errmsg("file path of external REST catalog table is too long: %s", path)));
+				 errmsg("file path of unmanaged REST catalog table is too long: %s", path)));
 }
 
 
@@ -636,9 +636,9 @@ CommitExternalRestCatalogTableChanges(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 				 multipleTables ?
-				 errmsg("could not commit to external REST catalog tables due to a "
+				 errmsg("could not commit to unmanaged REST catalog tables due to a "
 						"concurrent change") :
-				 errmsg("could not commit to external REST catalog table \"%s\" due to "
+				 errmsg("could not commit to unmanaged REST catalog table \"%s\" due to "
 						"a concurrent change", tableName),
 				 errdetail("Another writer changed the table after this transaction read it."),
 				 errhint("Retry the transaction.")));
@@ -652,9 +652,9 @@ CommitExternalRestCatalogTableChanges(void)
 		ereport(ERROR,
 				(errcode(ERRCODE_TRANSACTION_RESOLUTION_UNKNOWN),
 				 multipleTables ?
-				 errmsg("the commit to external REST catalog tables may or may not "
+				 errmsg("the commit to unmanaged REST catalog tables may or may not "
 						"have been applied") :
-				 errmsg("the commit to external REST catalog table \"%s\" may or may "
+				 errmsg("the commit to unmanaged REST catalog table \"%s\" may or may "
 						"not have been applied", tableName),
 				 errdetail("The REST catalog did not confirm or reject the commit."),
 				 errhint("Check the current snapshot of the table in the catalog "
@@ -695,7 +695,7 @@ ErrorIfPrepareWithExternalTableChanges(void)
 	if (XactWritesExternalTables)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot prepare a transaction that modified external REST "
+				 errmsg("cannot prepare a transaction that modified unmanaged REST "
 						"catalog tables")));
 }
 
@@ -714,7 +714,7 @@ ErrorIfDropWithExternalTableChanges(Oid relationId)
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("cannot drop external REST catalog table \"%s\" in a transaction "
+				 errmsg("cannot drop unmanaged REST catalog table \"%s\" in a transaction "
 						"that modified it", get_rel_name(relationId)),
 				 errdetail("The changes are committed to the REST catalog at the end of "
 						   "the transaction, which needs the table."),
@@ -738,7 +738,7 @@ ErrorIfAlterWithExternalTableChanges(Oid relationId)
 
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
-				 errmsg("cannot alter external REST catalog table \"%s\" in a transaction "
+				 errmsg("cannot alter unmanaged REST catalog table \"%s\" in a transaction "
 						"that modified it", get_rel_name(relationId)),
 				 errhint("Alter the table in a separate transaction.")));
 	}
@@ -791,8 +791,8 @@ RecordTableWriteInTx(Oid relationId)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("cannot write to table \"%s\" in a transaction that modifies "
-							"external REST catalog tables", get_rel_name(relationId)),
-					 errdetail("The REST catalog commits the changes to external tables, so "
+							"unmanaged REST catalog tables", get_rel_name(relationId)),
+					 errdetail("The REST catalog commits the changes to unmanaged tables, so "
 							   "the transaction cannot include writes that commit through "
 							   "PostgreSQL."),
 					 errhint("Write to the table in a separate transaction.")));
@@ -820,9 +820,9 @@ RecordPostgresDDLInTx(const char *commandName)
 	if (XactWritesExternalTables)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot run %s in a transaction that modifies external REST "
+				 errmsg("cannot run %s in a transaction that modifies unmanaged REST "
 						"catalog tables", commandName),
-				 errdetail("The REST catalog commits the changes to external tables, so "
+				 errdetail("The REST catalog commits the changes to unmanaged tables, so "
 						   "the transaction cannot include changes that commit through "
 						   "PostgreSQL."),
 				 errhint("Run %s in a separate transaction.", commandName)));
@@ -874,10 +874,10 @@ ErrorIfXactWrotePostgresTables(Oid relationId)
 	if (XactPostgresDDLCommand != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot modify external REST catalog table \"%s\" after running %s "
+				 errmsg("cannot modify unmanaged REST catalog table \"%s\" after running %s "
 						"in the same transaction",
 						get_rel_name(relationId), XactPostgresDDLCommand),
-				 errdetail("The REST catalog commits the changes to external tables, so "
+				 errdetail("The REST catalog commits the changes to unmanaged tables, so "
 						   "the transaction cannot include changes that commit through "
 						   "PostgreSQL."),
 				 errhint("Run %s in a separate transaction.", XactPostgresDDLCommand)));
@@ -893,10 +893,10 @@ ErrorIfXactWrotePostgresTables(Oid relationId)
 
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot modify external REST catalog table \"%s\" after writing to "
+				 errmsg("cannot modify unmanaged REST catalog table \"%s\" after writing to "
 						"table \"%s\" in the same transaction",
 						get_rel_name(relationId), get_rel_name(writtenRelationId)),
-				 errdetail("The REST catalog commits the changes to external tables, so "
+				 errdetail("The REST catalog commits the changes to unmanaged tables, so "
 						   "the transaction cannot include writes that commit through "
 						   "PostgreSQL."),
 				 errhint("Write to the table in a separate transaction.")));
@@ -925,7 +925,7 @@ ErrorIfOtherCatalog(Oid relationId)
 	if (serverId != XactCatalogServerId || strcmp(catalogName, XactCatalogName) != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot modify external REST catalog tables of different catalogs "
+				 errmsg("cannot modify unmanaged REST catalog tables of different catalogs "
 						"in one transaction"),
 				 errdetail("The transaction modifies tables of catalog \"%s\" of server "
 						   "\"%s\", and table \"%s\" is in catalog \"%s\" of server \"%s\".",
@@ -956,7 +956,7 @@ ErrorIfOtherRelationForCatalogTable(Oid relationId)
 			strcmp(GetRestCatalogTableName(otherRelationId), tableName) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("cannot modify external REST catalog tables \"%s\" and \"%s\" "
+					 errmsg("cannot modify unmanaged REST catalog tables \"%s\" and \"%s\" "
 							"in one transaction", get_rel_name(otherRelationId),
 							get_rel_name(relationId)),
 					 errdetail("Both are attached to catalog table %s.%s.",
@@ -1003,7 +1003,7 @@ ErrorIfPgLakeManagesCatalogTable(Oid relationId)
 
 	ereport(ERROR,
 			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-			 errmsg("catalog table %s.%s of external REST catalog table \"%s\" belongs to "
+			 errmsg("catalog table %s.%s of unmanaged REST catalog table \"%s\" belongs to "
 					"table \"%s\"", namespaceName, tableName, get_rel_name(relationId),
 					get_rel_name(internalRelationId)),
 			 errdetail("pg_lake keeps the files of \"%s\" in its own catalogs.",
@@ -1051,7 +1051,7 @@ ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field)
 			if (strncmp(field->field.scalar.typeName, "fixed", strlen("fixed")) == 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("writing to external REST catalog table \"%s\" is not supported",
+						 errmsg("writing to unmanaged REST catalog table \"%s\" is not supported",
 								get_rel_name(relationId)),
 						 errdetail("Column \"%s\" has Iceberg type %s.", name,
 								   field->field.scalar.typeName)));
@@ -1083,7 +1083,7 @@ ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field)
 	if (nestedRequired)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("writing to external REST catalog table \"%s\" is not supported",
+				 errmsg("writing to unmanaged REST catalog table \"%s\" is not supported",
 						get_rel_name(relationId)),
 				 errdetail("Column \"%s\" has a required nested field.", name)));
 }
@@ -1115,7 +1115,7 @@ ErrorIfUnsupportedPartitioning(Oid relationId, IcebergTableMetadata * metadata)
 			if (!PartitionTransformCanPrune(specField->transform) || !hasSourceColumn)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("writing to external REST catalog table \"%s\" is not supported",
+						 errmsg("writing to unmanaged REST catalog table \"%s\" is not supported",
 								get_rel_name(relationId)),
 						 errdetail("Partition field \"%s\" of partition spec %d %s.",
 								   specField->name, spec->spec_id,
@@ -1187,7 +1187,7 @@ UsedPartitionTransformList(Oid relationId, IcebergTableMetadata * metadata)
 
 /*
  * GetExternalTableDefaultSpec returns the default partition spec of an
- * external REST catalog table, as of the snapshot the transaction reads.
+ * unmanaged REST catalog table, as of the snapshot the transaction reads.
  */
 IcebergPartitionSpec *
 GetExternalTableDefaultSpec(Oid relationId)

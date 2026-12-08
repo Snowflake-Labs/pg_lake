@@ -60,7 +60,7 @@ GetIcebergCatalogType(Oid relationId)
 	{
 		return REST_CATALOG_READ_ONLY;
 	}
-	else if (hasRestCatalogOption && HasExternalCatalogTableOption(options))
+	else if (hasRestCatalogOption && HasUnmanagedCatalogTableOption(options))
 	{
 		return REST_CATALOG_EXTERNAL_READ_WRITE;
 	}
@@ -124,13 +124,13 @@ HasReadOnlyOption(List *options)
 
 
 /*
- * HasExternalCatalogTableOption returns true if the options contain
- * external='true'.
+ * HasUnmanagedCatalogTableOption returns true if the options contain
+ * managed='false'.
  */
 bool
-HasExternalCatalogTableOption(List *options)
+HasUnmanagedCatalogTableOption(List *options)
 {
-	return GetBoolOption(options, EXTERNAL_CATALOG_TABLE_OPTION, false);
+	return !GetBoolOption(options, MANAGED_CATALOG_TABLE_OPTION, true);
 }
 
 

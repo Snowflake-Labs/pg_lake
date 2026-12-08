@@ -637,7 +637,7 @@ def test_server_option_overrides_guc(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS ({options_sql})
+            OPTIONS (managed 'true', {options_sql})
         """,
         superuser_conn,
     )
@@ -873,6 +873,7 @@ def test_catalog_name_auto_detected_from_v1_config(
             CREATE SERVER {USER_SERVER} TYPE 'rest'
                 FOREIGN DATA WRAPPER iceberg_catalog
                 OPTIONS (
+                    managed 'true',
                     rest_endpoint 'http://127.0.0.1:{port}',
                     location_prefix 's3://{TEST_BUCKET}/'
                 )
@@ -1076,6 +1077,7 @@ def test_rest_auth_type_none_sends_no_authorization_header(
             CREATE SERVER {SERVER_NAME} TYPE 'rest'
                 FOREIGN DATA WRAPPER iceberg_catalog
                 OPTIONS (
+                    managed 'true',
                     rest_endpoint 'http://127.0.0.1:{port}',
                     rest_auth_type 'none',
                     location_prefix 's3://{TEST_BUCKET}/'
@@ -1163,7 +1165,7 @@ def test_rest_endpoint_path_is_honored(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}', location_prefix '{VALID_PREFIX}')
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}', location_prefix '{VALID_PREFIX}')
         """,
         superuser_conn,
     )
@@ -1258,7 +1260,7 @@ def test_user_mapping_credential_overrides_guc(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix '{VALID_PREFIX}')
         """,
         superuser_conn,
@@ -1346,7 +1348,7 @@ def test_reject_modify_different_rest_catalogs_in_single_transaction(
             f"""
             CREATE SERVER {name} TYPE 'rest'
                 FOREIGN DATA WRAPPER iceberg_catalog
-                OPTIONS (rest_endpoint '{endpoint}')
+                OPTIONS (managed 'true', rest_endpoint '{endpoint}')
             """,
             superuser_conn,
         )
@@ -1456,7 +1458,7 @@ def test_multi_table_single_transaction_on_same_server(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -1626,7 +1628,7 @@ def test_alter_user_mapping_credentials_invalidates_token_cache(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -1784,7 +1786,7 @@ def test_drop_server_with_dependent_iceberg_table(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}')
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}')
         """,
         superuser_conn,
     )
@@ -1877,7 +1879,7 @@ def test_drop_owned_by_with_dependent_iceberg_table(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}')
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}')
         """,
         superuser_conn,
     )
@@ -1977,7 +1979,7 @@ def test_drop_server_blocks_on_active_query(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}')
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}')
         """,
         superuser_conn,
     )
@@ -2093,7 +2095,7 @@ def test_writable_table_on_server_with_catalog_name(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      catalog_name '{server_params.PG_DATABASE}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
@@ -2212,7 +2214,7 @@ def test_drop_table_inside_rolled_back_savepoint_preserves_rest_table(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      catalog_name '{server_params.PG_DATABASE}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
@@ -2312,7 +2314,7 @@ def test_table_on_legacy_snowflake_server_keeps_its_server(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      catalog_name '{server_params.PG_DATABASE}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
@@ -2427,7 +2429,7 @@ def test_savepoint_loops_do_not_grow_memory(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint 'http://localhost:{server_params.POLARIS_PORT}/api/catalog',
+            OPTIONS (managed 'true', rest_endpoint 'http://localhost:{server_params.POLARIS_PORT}/api/catalog',
                      catalog_name '{server_params.PG_DATABASE}',
                      location_prefix 's3://{TEST_BUCKET}');
         CREATE USER MAPPING FOR PUBLIC SERVER {SERVER_NAME}
@@ -2534,7 +2536,7 @@ def test_alter_server_add_catalog_name_does_not_reroute_writable_table(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -2619,7 +2621,7 @@ def test_alter_server_rest_endpoint_blocked_with_dependent_tables(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -2721,7 +2723,7 @@ def test_drop_user_mapping_in_isolation_succeeds(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -2801,7 +2803,7 @@ def test_drop_user_mapping_then_drop_table_in_same_txn_succeeds(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -2877,7 +2879,7 @@ def test_drop_user_mapping_then_drop_table_in_separate_txn_fails_clearly(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -2997,7 +2999,7 @@ def test_server_owner_dropping_another_users_mapping_does_not_capture_credential
             f"""
             CREATE SERVER {SERVER_NAME} TYPE 'rest'
                 FOREIGN DATA WRAPPER iceberg_catalog
-                OPTIONS (rest_endpoint '{endpoint}',
+                OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                          location_prefix 's3://{TEST_BUCKET}')
             """,
             superuser_conn,
@@ -3124,7 +3126,7 @@ def test_drop_server_cascade_does_not_wedge(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -3210,7 +3212,7 @@ def test_alter_user_mapping_drop_credential_blocked_with_dependent_tables(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -3281,7 +3283,7 @@ def test_alter_user_mapping_set_credential_allowed_with_dependent_tables(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -3344,7 +3346,7 @@ def test_drop_user_mapping_allowed_without_dependent_tables(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      location_prefix 's3://{TEST_BUCKET}')
         """,
         superuser_conn,
@@ -3417,7 +3419,7 @@ def test_table_catalog_name_overrides_server(
         f"""
         CREATE SERVER {SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      catalog_name 'nonexistent_catalog')
         """,
         superuser_conn,

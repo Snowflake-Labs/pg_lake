@@ -853,26 +853,27 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		}
 
 		/*
-		 * A server with external='true' holds only tables whose state lives
+		 * A server without managed 'true' holds only tables whose state lives
 		 * in the catalog, since pg_lake may not be allowed to maintain the
 		 * tables of that catalog.
 		 */
-		if (RestCatalogServerHasExternalTables(catalog) &&
+		if (RestCatalogServerHasUnmanagedTables(catalog) &&
 			!HasReadOnlyOption(createStmt->options))
 		{
-			DefElem    *externalOption =
-				GetOption(createStmt->options, EXTERNAL_CATALOG_TABLE_OPTION);
+			DefElem    *managedOption =
+				GetOption(createStmt->options, MANAGED_CATALOG_TABLE_OPTION);
 
-			if (externalOption == NULL)
+			if (managedOption == NULL)
 				createStmt->options =
 					lappend(createStmt->options,
-							makeDefElem(EXTERNAL_CATALOG_TABLE_OPTION,
-										(Node *) makeString("true"), -1));
-			else if (!defGetBoolean(externalOption))
+							makeDefElem(MANAGED_CATALOG_TABLE_OPTION,
+										(Node *) makeString("false"), -1));
+			else if (defGetBoolean(managedOption))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("catalog server \"%s\" only has external tables", catalog),
-						 errdetail("The server has the option external 'true'.")));
+						 errmsg("catalog server \"%s\" only has unmanaged tables", catalog),
+						 errhint("Set the server option managed to 'true' to let "
+								 "pg_lake manage the tables of the server.")));
 		}
 	}
 
@@ -888,12 +889,12 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * catalogs. When the table is queried, its metadata is fetched on
 		 * demand from the external catalog.
 		 *
-		 * An external=true REST table attaches to its catalog table the same
+		 * A managed=false REST table attaches to its catalog table the same
 		 * way. It differs only in that pg_lake may also write it.
 		 */
 		bool		attachesToCatalogTable =
 			HasReadOnlyOption(createStmt->options) ||
-			(hasRestCatalogOption && HasExternalCatalogTableOption(createStmt->options));
+			(hasRestCatalogOption && HasUnmanagedCatalogTableOption(createStmt->options));
 
 		/*
 		 * Snowflake stores unquoted identifiers in uppercase, so a table

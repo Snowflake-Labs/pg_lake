@@ -108,7 +108,7 @@ static const IcebergCatalogOptionDesc iceberg_catalog_option_descs[] = {
 	{"enable_vended_credentials", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, enableVendedCredentials),
 		0,
 	CATALOG_OPT_CTX_SERVER},
-	{"external", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, externalTables),
+	{"managed", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, managedTables),
 		0,
 	CATALOG_OPT_CTX_SERVER},
 	{"location_prefix", CATALOG_OPT_LOCATION_PREFIX, offsetof(RestCatalogOptions, locationPrefix),
@@ -281,7 +281,7 @@ ApplyCatalogOptionValue(RestCatalogOptions * opts,
  *
  *   - ForeignServerRelationId:  CREATE SERVER / ALTER SERVER OPTIONS.
  *     Anything non-credential: rest_endpoint, rest_auth_type,
- *     oauth_endpoint, scope, enable_vended_credentials, external,
+ *     oauth_endpoint, scope, enable_vended_credentials, managed,
  *     location_prefix, catalog_name, warehouse.
  *
  *   - UserMappingRelationId:    CREATE USER MAPPING / ALTER USER MAPPING
@@ -370,13 +370,14 @@ ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server)
 
 
 /*
- * RestCatalogServerHasExternalTables returns whether catalog names a
- * user-created iceberg_catalog server with external='true', whose tables
- * all keep their state in the catalog. It reads only the server options, so
- * it needs no credentials.
+ * RestCatalogServerHasUnmanagedTables returns whether catalog names a
+ * user-created iceberg_catalog server whose tables all keep their state in
+ * the catalog, which is the case unless the server has managed 'true'. The
+ * built-in servers always have managed tables. It reads only the server
+ * options, so it needs no credentials.
  */
 bool
-RestCatalogServerHasExternalTables(const char *catalog)
+RestCatalogServerHasUnmanagedTables(const char *catalog)
 {
 	if (catalog == NULL || IsCatalogOwnedByExtension(catalog) ||
 		IsBuiltinCatalogServerName(catalog))
@@ -388,28 +389,28 @@ RestCatalogServerHasExternalTables(const char *catalog)
 		strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
 		return false;
 
-	return GetBoolOption(server->options, "external", false);
+	return !GetBoolOption(server->options, "managed", false);
 }
 
 
 /*
- * IsExternalRestCatalogTableCreate returns whether CREATE TABLE with the
- * given options attaches or creates an external REST catalog table, by its
- * own external option or that of the catalog server it names. Options
+ * IsUnmanagedRestCatalogTableCreate returns whether CREATE TABLE with the
+ * given options attaches or creates an unmanaged REST catalog table, by its
+ * own managed option or that of the catalog server it names. Options
  * without a catalog may not be for an Iceberg table at all.
  */
 bool
-IsExternalRestCatalogTableCreate(List *options)
+IsUnmanagedRestCatalogTableCreate(List *options)
 {
-	DefElem    *externalOption = GetOption(options, EXTERNAL_CATALOG_TABLE_OPTION);
+	DefElem    *managedOption = GetOption(options, MANAGED_CATALOG_TABLE_OPTION);
 
-	if (externalOption != NULL)
-		return defGetBoolean(externalOption);
+	if (managedOption != NULL)
+		return !defGetBoolean(managedOption);
 
 	if (HasReadOnlyOption(options))
 		return false;
 
-	return RestCatalogServerHasExternalTables(GetStringOption(options, "catalog", false));
+	return RestCatalogServerHasUnmanagedTables(GetStringOption(options, "catalog", false));
 }
 
 

@@ -1,5 +1,5 @@
 """
-Tests for external=true REST catalog tables: the REST catalog is the
+Tests for managed=false REST catalog tables: the REST catalog is the
 authority for the table, and pg_lake keeps only a pointer to it, like a
 read_only table. pyiceberg plays the other engine that commits to the
 same table.
@@ -71,7 +71,7 @@ def external_append(table, rows):
 
 @pytest.fixture
 def shared_table(request, rest_catalog, pg_conn, set_polaris_gucs, installcheck):
-    """A table another engine created, attached with external=true."""
+    """A table another engine created, attached with managed=false."""
     if installcheck:
         pytest.skip("needs the test Polaris server")
 
@@ -87,7 +87,7 @@ def shared_table(request, rest_catalog, pg_conn, set_polaris_gucs, installcheck)
         f"""
         CREATE TABLE "{NAMESPACE}"."{table_name}" ()
         USING iceberg
-        WITH (catalog='rest', external='true')
+        WITH (catalog='rest', managed='false')
         """,
         pg_conn,
     )
@@ -101,13 +101,13 @@ def shared_table(request, rest_catalog, pg_conn, set_polaris_gucs, installcheck)
     rest_catalog.drop_table(f"{NAMESPACE}.{table_name}")
 
 
-def test_external_option_requires_rest(pg_conn, with_default_location, installcheck):
+def test_managed_option_requires_rest(pg_conn, with_default_location, installcheck):
     error = run_command(
-        """CREATE TABLE external_not_rest (a int) USING iceberg WITH (external='true')""",
+        """CREATE TABLE external_not_rest (a int) USING iceberg WITH (managed='false')""",
         pg_conn,
         raise_error=False,
     )
-    assert '"external" option is only valid for catalog="rest"' in str(error)
+    assert '"managed" = false is only valid for catalog="rest"' in str(error)
     pg_conn.rollback()
 
 
@@ -405,7 +405,7 @@ def test_insert_select_pushdown(pg_conn, rest_catalog, shared_table, set_polaris
     conn = autocommit_conn()
     run_command(
         f"""CREATE TABLE {target_name} (id bigint, val text) USING iceberg
-            WITH (catalog='rest', external='true')""",
+            WITH (catalog='rest', managed='false')""",
         conn,
     )
 
@@ -550,9 +550,10 @@ def test_writes_with_postgres_tables_rejected(
         ]:
             run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
             error = run_command(statement, pg_conn, raise_error=False)
-            assert "in a transaction that modifies external REST catalog tables" in str(
-                error
-            ), statement
+            assert (
+                "in a transaction that modifies unmanaged REST catalog tables"
+                in str(error)
+            ), (statement)
             pg_conn.rollback()
 
         run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
@@ -568,7 +569,7 @@ def test_writes_with_postgres_tables_rejected(
 
         run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
         error = run_command(copy_from_url, pg_conn, raise_error=False)
-        assert "in a transaction that modifies external REST catalog tables" in str(
+        assert "in a transaction that modifies unmanaged REST catalog tables" in str(
             error
         )
         pg_conn.rollback()
@@ -589,9 +590,9 @@ def test_writes_with_postgres_tables_rejected(
             run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10')", pg_conn)
             error = run_command(statement, pg_conn, raise_error=False)
             expected = (
-                f"cannot run {command} in a transaction that modifies external"
+                f"cannot run {command} in a transaction that modifies unmanaged"
                 if command
-                else "in a transaction that modifies external REST catalog tables"
+                else "in a transaction that modifies unmanaged REST catalog tables"
             )
             assert expected in str(error), statement
             pg_conn.rollback()
@@ -606,7 +607,7 @@ def test_writes_with_postgres_tables_rejected(
         # attaching an external table is fine
         run_command(
             f"""CREATE TABLE "{NAMESPACE}".attached_twice () USING iceberg
-                WITH (catalog='rest', external='true',
+                WITH (catalog='rest', managed='false',
                       catalog_table_name='{table.name()[-1]}')""",
             pg_conn,
         )
@@ -676,7 +677,7 @@ def test_two_relations_for_one_catalog_table_rejected(pg_conn, shared_table):
 
     run_command(
         f"""CREATE TABLE "{NAMESPACE}".second_pointer () USING iceberg
-            WITH (catalog='rest', external='true',
+            WITH (catalog='rest', managed='false',
                   catalog_table_name='{table.name()[-1]}')""",
         pg_conn,
     )
@@ -719,7 +720,7 @@ def test_pg_lake_table_cannot_be_external(
     conn.autocommit = True
     run_command(
         f"""CREATE TABLE "{NAMESPACE}".elsewhere (id bigint, val text)
-            USING iceberg WITH (catalog='rest', external='true')""",
+            USING iceberg WITH (catalog='rest', managed='false')""",
         conn,
     )
     conn.close()
@@ -727,7 +728,7 @@ def test_pg_lake_table_cannot_be_external(
     try:
         error = run_command(
             f"""CREATE TABLE "{NAMESPACE}".alias () USING iceberg
-                WITH (catalog='rest', external='true', catalog_table_name='owned')""",
+                WITH (catalog='rest', managed='false', catalog_table_name='owned')""",
             pg_conn,
             raise_error=False,
         )
@@ -781,7 +782,7 @@ def test_alter_after_write_rejected(pg_conn, shared_table):
         conn,
         raise_error=False,
     )
-    assert "cannot alter external REST catalog table" in str(error)
+    assert "cannot alter unmanaged REST catalog table" in str(error)
     run_command("ROLLBACK", conn)
     conn.close()
 
@@ -806,7 +807,7 @@ def test_schema_change_by_other_engine(pg_conn, shared_table):
     run_command(f"DROP TABLE {pg_name}", conn)
     run_command(
         f"""CREATE TABLE {pg_name} () USING iceberg
-            WITH (catalog='rest', external='true', catalog_table_name='{table.name()[-1]}')""",
+            WITH (catalog='rest', managed='false', catalog_table_name='{table.name()[-1]}')""",
         conn,
     )
     run_command(f"INSERT INTO {pg_name} VALUES (70, 'pg-70', 'x')", conn)
@@ -867,7 +868,7 @@ def test_partitioned_table_writes(
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
 
@@ -969,7 +970,7 @@ def test_unused_partition_spec_does_not_block_writes(
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
         run_command(f"INSERT INTO {pg_name} VALUES (3, 'pg')", conn)
@@ -1016,7 +1017,7 @@ def test_rewrite_other_engine_manifests(rest_catalog, set_polaris_gucs, installc
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
 
@@ -1038,11 +1039,11 @@ def test_rewrite_other_engine_manifests(rest_catalog, set_polaris_gucs, installc
         rest_catalog.drop_table(f"{NAMESPACE}.inherited")
 
 
-def test_external_option_cannot_change(pg_conn, shared_table, with_default_location):
+def test_managed_option_cannot_change(pg_conn, shared_table, with_default_location):
     table, pg_name = shared_table
 
     error = run_command(
-        f"ALTER FOREIGN TABLE {pg_name} OPTIONS (SET external 'false')",
+        f"ALTER FOREIGN TABLE {pg_name} OPTIONS (SET managed 'true')",
         pg_conn,
         raise_error=False,
     )
@@ -1056,12 +1057,12 @@ def test_external_option_cannot_change(pg_conn, shared_table, with_default_locat
     )
     pg_conn.commit()
     error = run_command(
-        f"""ALTER FOREIGN TABLE "{NAMESPACE}".owned OPTIONS (ADD external 'true',
+        f"""ALTER FOREIGN TABLE "{NAMESPACE}".owned OPTIONS (ADD managed 'false',
             ADD catalog_namespace '{NAMESPACE}', ADD catalog_table_name 'owned')""",
         pg_conn,
         raise_error=False,
     )
-    assert 'Changing option "external" is not supported' in str(error)
+    assert 'Changing option "managed" is not supported' in str(error)
     pg_conn.rollback()
 
     run_command(f'DROP TABLE "{NAMESPACE}".owned', pg_conn)
@@ -1081,7 +1082,7 @@ def test_create_table_in_catalog(pg_conn, rest_catalog, set_polaris_gucs, instal
     conn = autocommit_conn()
     run_command(
         f"""CREATE TABLE {pg_name} (id bigint NOT NULL, val text)
-            USING iceberg WITH (catalog='rest', external='true')""",
+            USING iceberg WITH (catalog='rest', managed='false')""",
         conn,
     )
     run_command(f"INSERT INTO {pg_name} VALUES (1, 'pg-1')", conn)
@@ -1098,7 +1099,7 @@ def test_create_table_in_catalog(pg_conn, rest_catalog, set_polaris_gucs, instal
     run_command(f"DROP TABLE {pg_name}", conn)
     run_command(
         f"""CREATE TABLE {pg_name} (id bigint NOT NULL, val text)
-            USING iceberg WITH (catalog='rest', external='true')""",
+            USING iceberg WITH (catalog='rest', managed='false')""",
         conn,
     )
     res = run_query(f"SELECT count(*) FROM {pg_name}", conn)
@@ -1123,13 +1124,13 @@ def test_more_write_paths(pg_conn, rest_catalog, set_polaris_gucs, installcheck)
     try:
         run_command(
             f"""CREATE TABLE {first_name} USING iceberg
-                WITH (catalog='rest', external='true')
+                WITH (catalog='rest', managed='false')
                 AS SELECT s::bigint AS id, 'ctas-' || s AS val FROM generate_series(1, 3) s""",
             conn,
         )
         run_command(
             f"""CREATE TABLE {second_name} (id bigint, val text)
-                USING iceberg WITH (catalog='rest', external='true')""",
+                USING iceberg WITH (catalog='rest', managed='false')""",
             conn,
         )
         first = rest_catalog.load_table(f"{NAMESPACE}.more_first")
@@ -1227,7 +1228,7 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
         for statement in [
@@ -1266,7 +1267,7 @@ def test_decimal_columns_keep_precision(rest_catalog, set_polaris_gucs, installc
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
         run_command(f"INSERT INTO {pg_name} VALUES (1, 12.34, 1.234567)", conn)
@@ -1319,7 +1320,7 @@ def test_unsupported_write_schema_rejected(
 
     try:
         run_command(
-            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', external='true')",
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
         error = run_command(
@@ -1412,7 +1413,7 @@ def test_commit_answered_503_is_not_retried(
 
         run_command(
             f"""CREATE TABLE {pg_name} () USING iceberg
-                WITH (catalog='{server}', external='true',
+                WITH (catalog='{server}', managed='false',
                       catalog_namespace='{NAMESPACE}', catalog_table_name='commit_503')""",
             conn,
         )
@@ -1446,7 +1447,7 @@ def test_create_table_in_catalog_rejected(
     conn = autocommit_conn()
     error = run_command(
         f"""CREATE TABLE "{NAMESPACE}".bad_type (id bigint, val varchar(10))
-            USING iceberg WITH (catalog='rest', external='true')""",
+            USING iceberg WITH (catalog='rest', managed='false')""",
         conn,
         raise_error=False,
     )
@@ -1456,7 +1457,7 @@ def test_create_table_in_catalog_rejected(
     # the catalog would create it outside the transaction
     error = run_command(
         f"""CREATE TABLE "{NAMESPACE}".in_block (id bigint)
-            USING iceberg WITH (catalog='rest', external='true')""",
+            USING iceberg WITH (catalog='rest', managed='false')""",
         pg_conn,
         raise_error=False,
     )
@@ -1467,20 +1468,21 @@ def test_create_table_in_catalog_rejected(
     assert "bad_type" not in tables and "in_block" not in tables
 
 
-def test_external_catalog_server(
+def test_unmanaged_catalog_server(
     pg_conn, superuser_conn, app_user, rest_catalog, set_polaris_gucs, installcheck
 ):
-    """On a catalog server with external 'true', every writable table is
-    external, since pg_lake may not be allowed to maintain its tables."""
+    """The tables of a catalog server are unmanaged unless the server has
+    managed 'true', since pg_lake may not be allowed to maintain them."""
     if installcheck:
         pytest.skip("needs the test Polaris server")
 
-    server = "external_only_server"
-    internal_server = "external_later_server"
+    server = "unmanaged_server"
+    managed_server = "managed_server"
     creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
     endpoint = f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}/api/catalog"
 
-    for name, extra in [(server, ", external 'true'"), (internal_server, "")]:
+    del superuser_conn.notices[:]
+    for name, extra in [(server, ""), (managed_server, ", managed 'true'")]:
         run_command(
             f"""
             CREATE SERVER {name} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
@@ -1495,19 +1497,23 @@ def test_external_catalog_server(
         )
     superuser_conn.commit()
 
+    # only the server without the option tells that its tables are unmanaged
+    notices = [n for n in superuser_conn.notices if "not managed by pg_lake" in n]
+    assert len(notices) == 1 and f'"{server}"' in notices[0]
+
     schema = Schema(
         NestedField(1, "id", LongType(), required=True),
         NestedField(2, "val", StringType(), required=False),
     )
-    table = rest_catalog.create_table(f"{NAMESPACE}.on_external_server", schema=schema)
+    table = rest_catalog.create_table(f"{NAMESPACE}.on_unmanaged_server", schema=schema)
     external_append(table, [(1, "spark-1")])
-    pg_name = f'"{NAMESPACE}".on_external_server'
+    pg_name = f'"{NAMESPACE}".on_unmanaged_server'
 
     conn = open_pg_conn(app_user)
     conn.autocommit = True
 
     try:
-        # attaching without external='true' still gives an external table
+        # attaching without managed='false' still gives an unmanaged table
         run_command(
             f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='{server}')",
             pg_conn,
@@ -1516,10 +1522,10 @@ def test_external_catalog_server(
         res = run_query(
             f"""SELECT option_value FROM pg_foreign_table,
                        pg_options_to_table(ftoptions)
-                WHERE ftrelid = '{pg_name}'::regclass AND option_name = 'external'""",
+                WHERE ftrelid = '{pg_name}'::regclass AND option_name = 'managed'""",
             pg_conn,
         )
-        assert res == [["true"]]
+        assert res == [["false"]]
 
         run_command(f"INSERT INTO {pg_name} VALUES (2, 'pg-2')", pg_conn)
         pg_conn.commit()
@@ -1531,74 +1537,124 @@ def test_external_catalog_server(
         assert res == [[0]]
         pg_conn.commit()
 
-        # and it is an attach, so it can follow a write to an external table
+        # and it is an attach, so it can follow a write to an unmanaged table
         run_command(f"INSERT INTO {pg_name} VALUES (3, 'pg-3')", pg_conn)
         run_command(
-            f"""CREATE TABLE "{NAMESPACE}".on_external_server_again () USING iceberg
-                WITH (catalog='{server}', catalog_table_name='on_external_server')""",
+            f"""CREATE TABLE "{NAMESPACE}".on_unmanaged_server_again () USING iceberg
+                WITH (catalog='{server}', catalog_table_name='on_unmanaged_server')""",
             pg_conn,
         )
         pg_conn.rollback()
 
-        # a table with columns is created in the catalog as an external table
+        # a table with columns is created in the catalog as an unmanaged table
         run_command(
-            f"""CREATE TABLE "{NAMESPACE}".created_on_external_server (id bigint)
+            f"""CREATE TABLE "{NAMESPACE}".created_on_unmanaged_server (id bigint)
                 USING iceberg WITH (catalog='{server}')""",
             conn,
         )
         run_command(
-            f"""INSERT INTO "{NAMESPACE}".created_on_external_server VALUES (1)""", conn
+            f"""INSERT INTO "{NAMESPACE}".created_on_unmanaged_server VALUES (1)""",
+            conn,
         )
-        created = rest_catalog.load_table(f"{NAMESPACE}.created_on_external_server")
+        created = rest_catalog.load_table(f"{NAMESPACE}.created_on_unmanaged_server")
         assert [row["id"] for row in created.scan().to_arrow().to_pylist()] == [1]
 
         error = run_command(
-            f"""CREATE TABLE "{NAMESPACE}".not_external (id bigint)
-                USING iceberg WITH (catalog='{server}', external='false')""",
+            f"""CREATE TABLE "{NAMESPACE}".managed_on_unmanaged_server (id bigint)
+                USING iceberg WITH (catalog='{server}', managed='true')""",
             conn,
             raise_error=False,
         )
-        assert f'catalog server "{server}" only has external tables' in str(error)
+        assert f'catalog server "{server}" only has unmanaged tables' in str(error)
 
         # read_only tables are fine
         run_command(
-            f"""CREATE TABLE "{NAMESPACE}".read_only_on_external_server () USING iceberg
+            f"""CREATE TABLE "{NAMESPACE}".read_only_on_unmanaged_server () USING iceberg
                 WITH (catalog='{server}', read_only='true',
-                      catalog_table_name='on_external_server')""",
+                      catalog_table_name='on_unmanaged_server')""",
             conn,
         )
 
-        # a server with tables pg_lake keeps the files of cannot become external
+        # a server with tables pg_lake keeps the files of stays managed
         run_command(
-            f"""CREATE TABLE "{NAMESPACE}".internal_on_server (id bigint)
-                USING iceberg WITH (catalog='{internal_server}')""",
+            f"""CREATE TABLE "{NAMESPACE}".managed_on_server (id bigint)
+                USING iceberg WITH (catalog='{managed_server}')""",
             conn,
         )
-        error = run_command(
-            f"ALTER SERVER {internal_server} OPTIONS (ADD external 'true')",
+        res = run_query(
+            f"""SELECT count(*) FROM pg_foreign_table, pg_options_to_table(ftoptions)
+                WHERE ftrelid = '"{NAMESPACE}".managed_on_server'::regclass
+                  AND option_name = 'managed'""",
             superuser_conn,
-            raise_error=False,
         )
-        assert "while it has writable iceberg tables that are not external" in str(
-            error
-        )
-        superuser_conn.rollback()
+        assert res == [[0]]
+        for alter in ["SET managed 'false'", "DROP managed"]:
+            error = run_command(
+                f"ALTER SERVER {managed_server} OPTIONS ({alter})",
+                superuser_conn,
+                raise_error=False,
+            )
+            assert "while it has managed iceberg tables" in str(error), alter
+            superuser_conn.rollback()
     finally:
         pg_conn.rollback()
         superuser_conn.rollback()
         for name in [
-            "on_external_server",
-            "on_external_server_again",
-            "created_on_external_server",
-            "read_only_on_external_server",
-            "internal_on_server",
+            "on_unmanaged_server",
+            "on_unmanaged_server_again",
+            "created_on_unmanaged_server",
+            "read_only_on_unmanaged_server",
+            "managed_on_server",
         ]:
             run_command(f'DROP TABLE IF EXISTS "{NAMESPACE}".{name}', conn)
         conn.close()
         run_command(
-            f"DROP SERVER IF EXISTS {server}, {internal_server} CASCADE", superuser_conn
+            f"DROP SERVER IF EXISTS {server}, {managed_server} CASCADE", superuser_conn
         )
         superuser_conn.commit()
-        for name in ["on_external_server", "created_on_external_server"]:
+        for name in ["on_unmanaged_server", "created_on_unmanaged_server"]:
             if rest_catalog.table_exists(f"{NAMESPACE}.{name}"):
                 rest_catalog.drop_table(f"{NAMESPACE}.{name}")
+
+
+def test_upgrade_keeps_catalog_servers_managed(superuser_conn):
+    """Updating pg_lake_iceberg from 3.7 adds managed 'true' to the catalog
+    servers that have no managed option, so their tables stay managed."""
+    dbname = "upgrade_managed_servers"
+    superuser_conn.autocommit = True
+    run_command(f"DROP DATABASE IF EXISTS {dbname} WITH (FORCE)", superuser_conn)
+    run_command(f"CREATE DATABASE {dbname}", superuser_conn)
+
+    conn = open_pg_conn_to_db(dbname)
+    conn.autocommit = True
+    try:
+        run_command(
+            f"""
+            CREATE EXTENSION pg_lake_iceberg VERSION '3.7' CASCADE;
+            CREATE SERVER before_upgrade TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
+                OPTIONS (rest_endpoint 'http://localhost:1/api/catalog');
+            CREATE SERVER unmanaged_before_upgrade TYPE 'rest'
+                FOREIGN DATA WRAPPER iceberg_catalog
+                OPTIONS (rest_endpoint 'http://localhost:1/api/catalog', managed 'false');
+            ALTER EXTENSION pg_lake_iceberg UPDATE;
+            """,
+            conn,
+        )
+        res = run_query(
+            """SELECT srvname, option_value
+               FROM pg_foreign_server
+               JOIN pg_foreign_data_wrapper fdw ON fdw.oid = srvfdw
+               LEFT JOIN LATERAL pg_options_to_table(srvoptions) o
+                 ON o.option_name = 'managed'
+               WHERE fdw.fdwname = 'iceberg_catalog' AND srvname LIKE '%before_upgrade'
+               ORDER BY srvname""",
+            conn,
+        )
+        assert [tuple(r) for r in res] == [
+            ("before_upgrade", "true"),
+            ("unmanaged_before_upgrade", "false"),
+        ]
+    finally:
+        conn.close()
+        run_command(f"DROP DATABASE IF EXISTS {dbname} WITH (FORCE)", superuser_conn)
+        superuser_conn.autocommit = False

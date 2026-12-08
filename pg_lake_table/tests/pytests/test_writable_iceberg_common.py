@@ -300,7 +300,7 @@ def create_iceberg_user_server_rest_table(
         CREATE SERVER {USER_SERVER_NAME} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
             OPTIONS (rest_endpoint '{endpoint}',
-                     location_prefix 's3://{TEST_BUCKET}')
+                     location_prefix 's3://{TEST_BUCKET}', managed 'true')
         """,
         superuser_conn,
     )

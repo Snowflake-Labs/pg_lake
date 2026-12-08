@@ -47,7 +47,7 @@ IcebergRegisterCallbacks(void)
 
 /*
  * RecordTableWritesExecutorStart records the result relations of a
- * statement, so a transaction that writes external REST catalog tables
+ * statement, so a transaction that writes unmanaged REST catalog tables
  * cannot also write to tables that commit through PostgreSQL.
  */
 static void

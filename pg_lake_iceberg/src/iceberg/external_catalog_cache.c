@@ -30,7 +30,7 @@
  * runs inside it. A cursor, including the one a PL/pgSQL FOR loop opens, is
  * a portal of its own and asks again when it opens, like a READ COMMITTED
  * query in a volatile function takes a new snapshot. A table that pg_lake
- * writes as external='true' is held for the whole transaction, since its
+ * writes as managed='false' is held for the whole transaction, since its
  * commit builds on the snapshot the transaction read.
  *
  * A REST catalog answers per table, so we hold the metadata location of each

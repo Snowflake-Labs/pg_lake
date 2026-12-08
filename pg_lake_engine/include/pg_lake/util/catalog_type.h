@@ -87,7 +87,7 @@ typedef enum IcebergCatalogType
 	OBJECT_STORE_READ_WRITE = 5,
 
 	/*
-	 * catalog='rest', external=True The REST catalog is the authority, as for
+	 * catalog='rest', managed=False: the REST catalog is the authority, as for
 	 * REST_CATALOG_READ_ONLY: we keep only a pointer to the catalog table and
 	 * read every snapshot from the catalog. Unlike REST_CATALOG_READ_ONLY,
 	 * pg_lake can write it, by committing a child of the snapshot it read.
@@ -96,10 +96,11 @@ typedef enum IcebergCatalogType
 } IcebergCatalogType;
 
 /*
- * Option of a REST catalog table whose state lives only in the catalog, see
- * REST_CATALOG_EXTERNAL_READ_WRITE.  A read_only table is always external.
+ * Option of a REST catalog table, false when its state lives only in the
+ * catalog, see REST_CATALOG_EXTERNAL_READ_WRITE.  A read_only table is never
+ * managed.
  */
-#define EXTERNAL_CATALOG_TABLE_OPTION "external"
+#define MANAGED_CATALOG_TABLE_OPTION "managed"
 
 /*
  * IsExternalRestCatalogType returns whether a table of the given type is
@@ -117,7 +118,7 @@ extern PGDLLEXPORT IcebergCatalogType GetIcebergCatalogType(Oid relationId);
 extern PGDLLEXPORT bool HasRestCatalogTableOption(List *options);
 extern PGDLLEXPORT bool HasObjectStoreCatalogTableOption(List *options);
 extern PGDLLEXPORT bool HasReadOnlyOption(List *options);
-extern PGDLLEXPORT bool HasExternalCatalogTableOption(List *options);
+extern PGDLLEXPORT bool HasUnmanagedCatalogTableOption(List *options);
 extern PGDLLEXPORT bool HasLowercaseColumnNamesOption(List *options);
 extern PGDLLEXPORT bool LowercasesColumnNames(Oid relationId);
 extern PGDLLEXPORT bool IsCatalogOwnedByExtension(const char *catalog);
