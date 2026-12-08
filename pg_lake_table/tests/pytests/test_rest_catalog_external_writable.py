@@ -1617,6 +1617,85 @@ def test_unmanaged_catalog_server(
                 rest_catalog.drop_table(f"{NAMESPACE}.{name}")
 
 
+def test_snowflake_catalog_is_unmanaged(pg_conn, rest_catalog, set_polaris_gucs):
+    """catalog='snowflake' is the built-in REST catalog with only unmanaged
+    tables, while catalog='rest' keeps its managed tables."""
+    if rest_catalog is None:
+        pytest.skip("needs the test Polaris server")
+
+    schema = Schema(
+        NestedField(1, "ID", LongType(), required=True),
+        NestedField(2, "VAL", StringType(), required=False),
+    )
+    table = rest_catalog.create_table(f"{NAMESPACE}.sf_attached", schema=schema)
+    pg_name = f'"{NAMESPACE}".sf_attached'
+    conn = autocommit_conn()
+
+    def table_options(name):
+        return dict(
+            run_query(
+                f"""SELECT option_name, option_value FROM pg_foreign_table,
+                           pg_options_to_table(ftoptions)
+                    WHERE ftrelid = '{name}'::regclass""",
+                conn,
+            )
+        )
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='snowflake')",
+            conn,
+        )
+        options = table_options(pg_name)
+        assert options["managed"] == "false"
+
+        # written by column name, so the names stay those of the catalog
+        assert "lowercase_column_names" not in options
+        run_command(f"""INSERT INTO {pg_name} ("ID", "VAL") VALUES (1, 'pg-1')""", conn)
+        table.refresh()
+        assert table.scan().to_arrow().to_pylist() == [{"ID": 1, "VAL": "pg-1"}]
+        res = run_query(
+            f"SELECT count(*) FROM lake_table.files WHERE table_name = '{pg_name}'::regclass",
+            conn,
+        )
+        assert res == [[0]]
+
+        # with columns, the table is created in the catalog as unmanaged
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".sf_created (id bigint)
+                USING iceberg WITH (catalog='snowflake')""",
+            conn,
+        )
+        assert table_options(f'"{NAMESPACE}".sf_created')["managed"] == "false"
+        run_command(f'INSERT INTO "{NAMESPACE}".sf_created VALUES (1)', conn)
+        created = rest_catalog.load_table(f"{NAMESPACE}.sf_created")
+        assert [row["id"] for row in created.scan().to_arrow().to_pylist()] == [1]
+
+        error = run_command(
+            f"""CREATE TABLE "{NAMESPACE}".sf_managed (id bigint)
+                USING iceberg WITH (catalog='snowflake', managed='true')""",
+            conn,
+            raise_error=False,
+        )
+        assert 'catalog "snowflake" only has unmanaged tables' in str(error)
+        assert "Use catalog 'rest'" in str(error)
+
+        # catalog='rest' is still managed
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".rest_managed (id bigint)
+                USING iceberg WITH (catalog='rest')""",
+            conn,
+        )
+        assert "managed" not in table_options(f'"{NAMESPACE}".rest_managed')
+    finally:
+        for name in ["sf_attached", "sf_created", "sf_managed", "rest_managed"]:
+            run_command(f'DROP TABLE IF EXISTS "{NAMESPACE}".{name}', conn)
+        conn.close()
+        for name in ["sf_attached", "sf_created"]:
+            if rest_catalog.table_exists(f"{NAMESPACE}.{name}"):
+                rest_catalog.drop_table(f"{NAMESPACE}.{name}")
+
+
 def test_upgrade_keeps_catalog_servers_managed(superuser_conn):
     """Updating pg_lake_iceberg from 3.7 adds managed 'true' to the catalog
     servers that have no managed option, so their tables stay managed."""

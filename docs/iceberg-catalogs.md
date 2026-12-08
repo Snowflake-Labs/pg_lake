@@ -345,7 +345,8 @@ COMMIT;
 ```
 
 On a catalog server without `managed 'true'`, tables are unmanaged without the table option,
-and `managed = true` is rejected:
+and `managed = true` is rejected. The same holds for `catalog = 'snowflake'`, which names the
+built-in REST catalog; use `catalog = 'rest'` for tables pg_lake manages:
 
 ```sql
 -- an unmanaged table

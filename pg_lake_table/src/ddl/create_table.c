@@ -868,6 +868,13 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 					lappend(createStmt->options,
 							makeDefElem(MANAGED_CATALOG_TABLE_OPTION,
 										(Node *) makeString("false"), -1));
+			else if (defGetBoolean(managedOption) &&
+					 pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("catalog \"%s\" only has unmanaged tables", catalog),
+						 errhint("Use catalog '%s' for tables that pg_lake manages.",
+								 REST_CATALOG_NAME)));
 			else if (defGetBoolean(managedOption))
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
@@ -899,12 +906,14 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		/*
 		 * Snowflake stores unquoted identifiers in uppercase, so a table
 		 * attached through catalog='snowflake' would otherwise need every
-		 * column quoted. Fold the inferred column names by default; an
-		 * explicit lowercase_column_names option, including false, wins.
+		 * column quoted. Fold the inferred column names of a read_only table
+		 * by default; an explicit lowercase_column_names option, including
+		 * false, wins. Unmanaged tables are written by column name, so they
+		 * keep the names of the catalog.
 		 */
 		DefElem    *attachCatalogOption = GetOption(createStmt->options, "catalog");
 
-		if (attachesToCatalogTable &&
+		if (HasReadOnlyOption(createStmt->options) &&
 			createStmt->base.tableElts == NIL &&
 			attachCatalogOption != NULL &&
 			pg_strcasecmp(strVal(attachCatalogOption->arg), SNOWFLAKE_CATALOG_NAME) == 0 &&

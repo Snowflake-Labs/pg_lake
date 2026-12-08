@@ -373,17 +373,34 @@ ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server)
  * RestCatalogServerHasUnmanagedTables returns whether catalog names a
  * user-created iceberg_catalog server whose tables all keep their state in
  * the catalog, which is the case unless the server has managed 'true'. The
- * built-in servers always have managed tables. It reads only the server
- * options, so it needs no credentials.
+ * 'snowflake' alias of the built-in REST catalog has only unmanaged tables
+ * too, while 'rest' and the other built-in catalogs have managed tables. It
+ * reads only the server options, so it needs no credentials.
  */
 bool
 RestCatalogServerHasUnmanagedTables(const char *catalog)
 {
-	if (catalog == NULL || IsCatalogOwnedByExtension(catalog) ||
-		IsBuiltinCatalogServerName(catalog))
+	if (catalog == NULL || IsBuiltinCatalogServerName(catalog))
 		return false;
 
-	ForeignServer *server = GetForeignServerByName(catalog, true);
+	ForeignServer *server = NULL;
+
+	if (pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+	{
+		/*
+		 * A server named snowflake from before the alias existed keeps its
+		 * own option, and catalog='snowflake' is ambiguous while it exists.
+		 */
+		server = GetForeignServerByName(catalog, true);
+
+		if (server == NULL ||
+			strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
+			return true;
+	}
+	else if (IsCatalogOwnedByExtension(catalog))
+		return false;
+	else
+		server = GetForeignServerByName(catalog, true);
 
 	if (server == NULL ||
 		strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
