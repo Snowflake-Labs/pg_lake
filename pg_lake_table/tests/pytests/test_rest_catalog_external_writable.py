@@ -1621,6 +1621,7 @@ def test_upgrade_keeps_catalog_servers_managed(superuser_conn):
     """Updating pg_lake_iceberg from 3.7 adds managed 'true' to the catalog
     servers that have no managed option, so their tables stay managed."""
     dbname = "upgrade_managed_servers"
+    superuser_conn.rollback()
     superuser_conn.autocommit = True
     run_command(f"DROP DATABASE IF EXISTS {dbname} WITH (FORCE)", superuser_conn)
     run_command(f"CREATE DATABASE {dbname}", superuser_conn)
