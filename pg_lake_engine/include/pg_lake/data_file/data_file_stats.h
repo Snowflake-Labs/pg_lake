@@ -129,3 +129,11 @@ extern PGDLLEXPORT bool ShouldSkipStatistics(LeafField * leafField);
 extern PGDLLEXPORT DataFileStats * CreateDataFileStatsForDataFile(char *dataFilePath,
 																  int64 rowCount, int64 deletedRowCount);
 extern PGDLLEXPORT void ApplyColumnStatsModeForAllFileStats(Oid relationId, List *dataFileStats);
+
+typedef struct ParquetFieldNullCount
+{
+	int32		fieldId;
+	int64		nullCount;
+}			ParquetFieldNullCount;
+
+extern PGDLLEXPORT List *ReadParquetFooterNullCounts(const char *path);

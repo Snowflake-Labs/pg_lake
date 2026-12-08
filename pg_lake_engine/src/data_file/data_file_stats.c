@@ -895,3 +895,64 @@ DatumToColumnStatsText(Datum datum, PGType pgType, bool isNull)
 
 	return OidOutputFunctionCall(typoutput, datum);
 }
+
+
+/*
+ * Recover a field's null count only when every row group recorded one.
+ * Number all physical leaves before excluding leaves without field IDs.
+ */
+List *
+ReadParquetFooterNullCounts(const char *path)
+{
+	List	   *counts = NIL;
+	char	   *quotedPath = quote_literal_cstr(path);
+	char	   *query = psprintf(
+								 "WITH leaves AS ("
+								 " SELECT file_name, field_id,"
+								 " row_number() OVER (PARTITION BY file_name ORDER BY column_id) - 1 AS leaf_ordinal"
+								 " FROM parquet_schema(%s) WHERE num_children IS NULL"
+								 "), footer AS ("
+								 " SELECT file_name, column_id, row_group_id, stats_null_count"
+								 " FROM parquet_metadata(%s)"
+								 ")"
+								 " SELECT leaves.field_id, sum(footer.stats_null_count)::BIGINT"
+								 " FROM footer JOIN leaves ON leaves.file_name = footer.file_name"
+								 " AND leaves.leaf_ordinal = footer.column_id"
+								 " WHERE leaves.field_id IS NOT NULL"
+								 " GROUP BY leaves.field_id"
+								 " HAVING (SELECT count(DISTINCT file_name) FROM footer) = 1"
+								 " AND count(DISTINCT footer.column_id) = 1"
+								 " AND count(*) = (SELECT count(DISTINCT row_group_id) FROM footer)"
+								 " AND count(*) = count(footer.stats_null_count)"
+								 " AND min(footer.stats_null_count) >= 0"
+								 " ORDER BY leaves.field_id;",
+								 quotedPath, quotedPath);
+	PGDuckConnection *connection = GetPGDuckConnection();
+	PGresult   *volatile result = NULL;
+
+	PG_TRY();
+	{
+		result = ExecuteQueryOnPGDuckConnection(connection, query);
+		CheckPGDuckResult(connection, result);
+
+		for (int row = 0; row < PQntuples(result); row++)
+		{
+			ParquetFieldNullCount *count = palloc(sizeof(ParquetFieldNullCount));
+
+			count->fieldId = pg_strtoint32(PQgetvalue(result, row, 0));
+			count->nullCount = pg_strtoint64(PQgetvalue(result, row, 1));
+			counts = lappend(counts, count);
+		}
+	}
+	PG_FINALLY();
+	{
+		PQclear(result);
+		ReleasePGDuckConnection(connection);
+	}
+	PG_END_TRY();
+
+	pfree(query);
+	pfree(quotedPath);
+
+	return counts;
+}

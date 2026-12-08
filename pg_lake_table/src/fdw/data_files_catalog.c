@@ -1212,6 +1212,81 @@ UpdateDeletedRowCount(Oid relationId, const char *path, int64 deletedRowCount)
 }
 
 
+
+/*
+ * Check that the path belongs to a live data file before reading its footer.
+ * Delete files and files with no unknown catalog counts are ineligible.
+ */
+bool
+DataFileHasUnknownNullCounts(Oid relationId, const char *path)
+{
+	bool		found = false;
+	char	   *query =
+		"SELECT 1 FROM " DATA_FILES_TABLE_QUALIFIED " f "
+		"WHERE f.table_name OPERATOR(pg_catalog.=) $1 "
+		"AND f.path OPERATOR(pg_catalog.=) $2 "
+		"AND f.content OPERATOR(pg_catalog.=) $3 "
+		"AND EXISTS (SELECT 1 FROM " DATA_FILE_COLUMN_STATS_TABLE_QUALIFIED " s "
+		"WHERE s.table_name OPERATOR(pg_catalog.=) f.table_name "
+		"AND s.path OPERATOR(pg_catalog.=) f.path AND s.null_count IS NULL) "
+		"LIMIT 1";
+
+	DECLARE_SPI_ARGS(3);
+	SPI_ARG_VALUE(1, OIDOID, relationId, false);
+	SPI_ARG_VALUE(2, TEXTOID, path, false);
+	SPI_ARG_VALUE(3, INT4OID, (int) CONTENT_DATA, false);
+
+	SPI_START_EXTENSION_OWNER(PgLakeTable);
+	SPI_EXECUTE(query, true);
+	found = SPI_processed != 0;
+	SPI_END();
+
+	return found;
+}
+
+
+/*
+ * Fill unknown counts on existing catalog rows and return only the fields
+ * changed, so the caller can queue the matching Iceberg manifest update.
+ */
+List *
+FillUnknownDataFileNullCounts(Oid relationId, const char *path, List *recoveredCounts)
+{
+	List	   *updatedCounts = NIL;
+	ListCell   *cell;
+	char	   *query =
+		"UPDATE " DATA_FILE_COLUMN_STATS_TABLE_QUALIFIED " "
+		"SET null_count = $4 "
+		"WHERE table_name OPERATOR(pg_catalog.=) $1 "
+		"AND path OPERATOR(pg_catalog.=) $2 "
+		"AND field_id OPERATOR(pg_catalog.=) $3 "
+		"AND null_count IS NULL";
+
+	foreach(cell, recoveredCounts)
+	{
+		ParquetFieldNullCount *count = lfirst(cell);
+		bool		updated = false;
+
+		DECLARE_SPI_ARGS(4);
+		SPI_ARG_VALUE(1, OIDOID, relationId, false);
+		SPI_ARG_VALUE(2, TEXTOID, path, false);
+		SPI_ARG_VALUE(3, INT8OID, (int64) count->fieldId, false);
+		SPI_ARG_VALUE(4, INT8OID, count->nullCount, false);
+
+		/* As with other catalog writes, the caller checks permissions. */
+		SPI_START_EXTENSION_OWNER(PgLakeTable);
+		SPI_EXECUTE(query, false);
+		updated = SPI_processed > 0;
+		SPI_END();
+
+		if (updated)
+			updatedCounts = lappend(updatedCounts, count);
+	}
+
+	return updatedCounts;
+}
+
+
 /*
  * UpdateDataFileFirstRowId updates the first row ID of a file, in case the
  * file is retroactively assigned a row ID range.

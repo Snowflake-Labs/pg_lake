@@ -71,3 +71,7 @@ extern PGDLLEXPORT void ApplyDataFileCatalogChanges(Oid relationId, List *metada
 
 /* when enabling row_ids, we need to explicit update first_row_id */
 void		UpdateDataFileFirstRowId(Oid relationId, int64 fileId, int64 firstRowId);
+
+extern bool DataFileHasUnknownNullCounts(Oid relationId, const char *path);
+extern List *FillUnknownDataFileNullCounts(Oid relationId, const char *path,
+										   List *recoveredCounts);

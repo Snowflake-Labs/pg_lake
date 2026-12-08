@@ -97,6 +97,7 @@ typedef enum TableMetadataOperationType
 	DATA_FILE_ADD_ROW_ID_MAPPING = 9,
 	TABLE_PARTITION_BY = 10,
 	TABLE_CREATE = 11,
+	DATA_FILE_BACKFILL_NULL_COUNTS = 12,
 }			TableMetadataOperationType;
 
 struct IcebergPartitionSpec;
@@ -160,6 +161,9 @@ typedef struct TableMetadataOperation
 	/* for partition specs */
 	List	   *partitionSpecs;
 	int			defaultSpecId;
+
+	/* ParquetFieldNullCount entries recovered for an existing data file. */
+	List	   *backfilledNullCounts;
 }			TableMetadataOperation;
 
 
