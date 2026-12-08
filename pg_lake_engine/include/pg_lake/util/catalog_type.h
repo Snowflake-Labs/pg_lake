@@ -87,10 +87,11 @@ typedef enum IcebergCatalogType
 	OBJECT_STORE_READ_WRITE = 5,
 
 	/*
-	 * catalog='rest', managed=False: the REST catalog is the authority, as for
-	 * REST_CATALOG_READ_ONLY: we keep only a pointer to the catalog table and
-	 * read every snapshot from the catalog. Unlike REST_CATALOG_READ_ONLY,
-	 * pg_lake can write it, by committing a child of the snapshot it read.
+	 * catalog='rest', managed=False: the REST catalog is the authority, as
+	 * for REST_CATALOG_READ_ONLY: we keep only a pointer to the catalog table
+	 * and read every snapshot from the catalog. Unlike
+	 * REST_CATALOG_READ_ONLY, pg_lake can write it, by committing a child of
+	 * the snapshot it read.
 	 */
 	REST_CATALOG_EXTERNAL_READ_WRITE = 6
 } IcebergCatalogType;
