@@ -1091,7 +1091,13 @@ duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
 			 * we ignore invalid SET commands to appease various postgres
 			 * clients
 			 */
-			PGDUCK_SERVER_WARN("ignoring failure in %s: %s", queryString, duckdbError);
+			char		queryForLog[QUERY_LOG_BUF_SIZE];
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+			PGDUCK_SERVER_WARN("ignoring failure in %.500s: %.4096s",
+							   QueryStringForLog(queryString, queryForLog,
+												 sizeof(queryForLog)),
+							   MessageForLog(duckdbError, messageForLog, sizeof(messageForLog)));
 
 			status = return_command_completion_pgsession(duckSession, duckResult);
 
@@ -1109,15 +1115,19 @@ duckdb_session_run_command(DuckDBSession * duckSession, const char *queryString,
 			 * server.
 			 */
 
-			PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", duckdbError);
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+			PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", MessageForLog(duckdbError, messageForLog, sizeof(messageForLog)));
 			status = DUCKDB_FATAL_ERROR;
 		}
 		else
 		{
 			char		queryForLog[QUERY_LOG_BUF_SIZE];
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
 
 			PGDUCK_SERVER_WARN("query on duckdb failed: %.4096s; query: %.500s",
-							   duckdbError,
+							   MessageForLog(duckdbError, messageForLog,
+											 sizeof(messageForLog)),
 							   QueryStringForLog(queryString, queryForLog,
 												 sizeof(queryForLog)));
 			status = DUCKDB_QUERY_ERROR;
@@ -1264,7 +1274,9 @@ duckdb_session_bind_varchar(DuckDBSession * duckSession,
 		if (errorMessage != NULL)
 			*errorMessage = pstrdup(duckdbError);
 
-		PGDUCK_SERVER_WARN("could not bind prepared statement: %.4096s", duckdbError);
+		char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+		PGDUCK_SERVER_WARN("could not bind prepared statement: %.4096s", MessageForLog(duckdbError, messageForLog, sizeof(messageForLog)));
 
 		return DUCKDB_QUERY_ERROR;
 	}
@@ -1302,15 +1314,19 @@ duckdb_session_execute_prepared(DuckDBSession * duckSession,
 			 * server.
 			 */
 
-			PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", duckdbError);
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+			PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", MessageForLog(duckdbError, messageForLog, sizeof(messageForLog)));
 			status = DUCKDB_FATAL_ERROR;
 		}
 		else
 		{
 			char		queryForLog[QUERY_LOG_BUF_SIZE];
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
 
-			PGDUCK_SERVER_WARN("could not execute prepared statement: %s; query: %.500s",
-							   duckdbError,
+			PGDUCK_SERVER_WARN("could not execute prepared statement: %.4096s; query: %.500s",
+							   MessageForLog(duckdbError, messageForLog,
+											 sizeof(messageForLog)),
 							   QueryStringForLog(duckSession->clientSession->pgSessionPreparedStmt.queryString,
 												 queryForLog, sizeof(queryForLog)));
 			status = DUCKDB_QUERY_ERROR;
@@ -1663,15 +1679,19 @@ process_and_send_data_chunks(DuckDBQueryResult * duckdb_query_result,
 					 * without restarting the whole server.
 					 */
 
-					PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", duckdbError);
+					char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+					PGDUCK_SERVER_ERROR("unrecoverable failure from duckdb; terminating: %.4096s", MessageForLog(duckdbError, messageForLog, sizeof(messageForLog)));
 					status = DUCKDB_FATAL_ERROR;
 				}
 				else
 				{
 					char		queryForLog[QUERY_LOG_BUF_SIZE];
+					char		messageForLog[MESSAGE_LOG_BUF_SIZE];
 
 					PGDUCK_SERVER_WARN("query on duckdb failed during execution: %.4096s; query: %.500s",
-									   duckdbError,
+									   MessageForLog(duckdbError, messageForLog,
+													 sizeof(messageForLog)),
 									   QueryStringForLog(clientSession->pgSessionPreparedStmt.queryString,
 														 queryForLog, sizeof(queryForLog)));
 					status = DUCKDB_QUERY_ERROR;
