@@ -54,6 +54,7 @@
 #include "pg_lake/util/s3_file_utils.h"
 #include "pg_lake/test/hide_lake_objects.h"
 #include "pg_lake/transaction/transaction_hooks.h"
+#include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/util/catalog_type.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
@@ -574,12 +575,12 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 			 */
 		case T_CreateStmt:
 			if (IsTemporaryOrExternalTable(((CreateStmt *) parsetree)->relation) ||
-				HasExternalCatalogTableOption(((CreateStmt *) parsetree)->options))
+				IsExternalRestCatalogTableCreate(((CreateStmt *) parsetree)->options))
 				return false;
 			break;
 
 		case T_CreateForeignTableStmt:
-			if (HasExternalCatalogTableOption(((CreateForeignTableStmt *) parsetree)->options))
+			if (IsExternalRestCatalogTableCreate(((CreateForeignTableStmt *) parsetree)->options))
 				return false;
 			break;
 
@@ -588,7 +589,7 @@ RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
 				IntoClause *into = ((CreateTableAsStmt *) parsetree)->into;
 
 				if (into->rel->relpersistence == RELPERSISTENCE_TEMP ||
-					HasExternalCatalogTableOption(into->options))
+					IsExternalRestCatalogTableCreate(into->options))
 					return false;
 				break;
 			}

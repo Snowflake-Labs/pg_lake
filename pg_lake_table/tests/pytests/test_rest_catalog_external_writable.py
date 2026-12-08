@@ -1465,3 +1465,140 @@ def test_create_table_in_catalog_rejected(
 
     tables = [name for _, name in rest_catalog.list_tables(NAMESPACE)]
     assert "bad_type" not in tables and "in_block" not in tables
+
+
+def test_external_catalog_server(
+    pg_conn, superuser_conn, app_user, rest_catalog, set_polaris_gucs, installcheck
+):
+    """On a catalog server with external 'true', every writable table is
+    external, since pg_lake may not be allowed to maintain its tables."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    server = "external_only_server"
+    internal_server = "external_later_server"
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+    endpoint = f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}/api/catalog"
+
+    for name, extra in [(server, ", external 'true'"), (internal_server, "")]:
+        run_command(
+            f"""
+            CREATE SERVER {name} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
+                OPTIONS (rest_endpoint '{endpoint}',
+                         location_prefix 's3://{TEST_BUCKET}'{extra});
+            CREATE USER MAPPING FOR PUBLIC SERVER {name}
+                OPTIONS (client_id '{creds["credentials"]["clientId"]}',
+                         client_secret '{creds["credentials"]["clientSecret"]}');
+            GRANT USAGE ON FOREIGN SERVER {name} TO PUBLIC;
+            """,
+            superuser_conn,
+        )
+    superuser_conn.commit()
+
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "val", StringType(), required=False),
+    )
+    table = rest_catalog.create_table(f"{NAMESPACE}.on_external_server", schema=schema)
+    external_append(table, [(1, "spark-1")])
+    pg_name = f'"{NAMESPACE}".on_external_server'
+
+    conn = open_pg_conn(app_user)
+    conn.autocommit = True
+
+    try:
+        # attaching without external='true' still gives an external table
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='{server}')",
+            pg_conn,
+        )
+        pg_conn.commit()
+        res = run_query(
+            f"""SELECT option_value FROM pg_foreign_table,
+                       pg_options_to_table(ftoptions)
+                WHERE ftrelid = '{pg_name}'::regclass AND option_name = 'external'""",
+            pg_conn,
+        )
+        assert res == [["true"]]
+
+        run_command(f"INSERT INTO {pg_name} VALUES (2, 'pg-2')", pg_conn)
+        pg_conn.commit()
+        assert catalog_rows(table) == [(1, "spark-1"), (2, "pg-2")]
+        res = run_query(
+            f"SELECT count(*) FROM lake_table.files WHERE table_name = '{pg_name}'::regclass",
+            pg_conn,
+        )
+        assert res == [[0]]
+        pg_conn.commit()
+
+        # and it is an attach, so it can follow a write to an external table
+        run_command(f"INSERT INTO {pg_name} VALUES (3, 'pg-3')", pg_conn)
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".on_external_server_again () USING iceberg
+                WITH (catalog='{server}', catalog_table_name='on_external_server')""",
+            pg_conn,
+        )
+        pg_conn.rollback()
+
+        # a table with columns is created in the catalog as an external table
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".created_on_external_server (id bigint)
+                USING iceberg WITH (catalog='{server}')""",
+            conn,
+        )
+        run_command(
+            f"""INSERT INTO "{NAMESPACE}".created_on_external_server VALUES (1)""", conn
+        )
+        created = rest_catalog.load_table(f"{NAMESPACE}.created_on_external_server")
+        assert [row["id"] for row in created.scan().to_arrow().to_pylist()] == [1]
+
+        error = run_command(
+            f"""CREATE TABLE "{NAMESPACE}".not_external (id bigint)
+                USING iceberg WITH (catalog='{server}', external='false')""",
+            conn,
+            raise_error=False,
+        )
+        assert f'catalog server "{server}" only has external tables' in str(error)
+
+        # read_only tables are fine
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".read_only_on_external_server () USING iceberg
+                WITH (catalog='{server}', read_only='true',
+                      catalog_table_name='on_external_server')""",
+            conn,
+        )
+
+        # a server with tables pg_lake keeps the files of cannot become external
+        run_command(
+            f"""CREATE TABLE "{NAMESPACE}".internal_on_server (id bigint)
+                USING iceberg WITH (catalog='{internal_server}')""",
+            conn,
+        )
+        error = run_command(
+            f"ALTER SERVER {internal_server} OPTIONS (ADD external 'true')",
+            superuser_conn,
+            raise_error=False,
+        )
+        assert "while it has writable iceberg tables that are not external" in str(
+            error
+        )
+        superuser_conn.rollback()
+    finally:
+        pg_conn.rollback()
+        superuser_conn.rollback()
+        for name in [
+            "on_external_server",
+            "on_external_server_again",
+            "created_on_external_server",
+            "read_only_on_external_server",
+            "internal_on_server",
+        ]:
+            run_command(f'DROP TABLE IF EXISTS "{NAMESPACE}".{name}', conn)
+        conn.close()
+        run_command(
+            f"DROP SERVER IF EXISTS {server}, {internal_server} CASCADE", superuser_conn
+        )
+        superuser_conn.commit()
+        for name in ["on_external_server", "created_on_external_server"]:
+            if rest_catalog.table_exists(f"{NAMESPACE}.{name}"):
+                rest_catalog.drop_table(f"{NAMESPACE}.{name}")

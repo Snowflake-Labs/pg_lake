@@ -851,6 +851,29 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, catalog);
 		}
+
+		/*
+		 * A server with external='true' holds only tables whose state lives
+		 * in the catalog, since pg_lake may not be allowed to maintain the
+		 * tables of that catalog.
+		 */
+		if (RestCatalogServerHasExternalTables(catalog) &&
+			!HasReadOnlyOption(createStmt->options))
+		{
+			DefElem    *externalOption =
+				GetOption(createStmt->options, EXTERNAL_CATALOG_TABLE_OPTION);
+
+			if (externalOption == NULL)
+				createStmt->options =
+					lappend(createStmt->options,
+							makeDefElem(EXTERNAL_CATALOG_TABLE_OPTION,
+										(Node *) makeString("true"), -1));
+			else if (!defGetBoolean(externalOption))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("catalog server \"%s\" only has external tables", catalog),
+						 errdetail("The server has the option external 'true'.")));
+		}
 	}
 
 	if (hasObjectStoreCatalogOption || hasRestCatalogOption)

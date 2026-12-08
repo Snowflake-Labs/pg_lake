@@ -50,7 +50,7 @@
 static void IcebergCatalogObjectAccessHook(ObjectAccessType access, Oid classId,
 										   Oid objectId, int subId, void *arg);
 static void HandleIcebergCatalogServerUserMappingDrop(Oid umOid);
-static bool ServerHasDependentRestIcebergTable(Oid serverOid);
+static bool ServerHasDependentRestIcebergTable(Oid serverOid, bool internalOnly);
 
 static object_access_hook_type PreviousObjectAccessHook = NULL;
 
@@ -159,7 +159,7 @@ HandleIcebergCatalogServerUserMappingDrop(Oid umOid)
 	if (OidIsValid(umUser) && umUser != GetUserId())
 		return;
 
-	if (!ServerHasDependentRestIcebergTable(serverOid))
+	if (!ServerHasDependentRestIcebergTable(serverOid, false))
 		return;
 
 	PgLake_RestCatalogXactCaptureCallback(umOid);
@@ -208,10 +208,11 @@ ServerHasForeignUserMappings(Oid serverOid)
  * writable) recorded in pg_depend.  Used to block ALTER SERVER changes
  * that would silently break existing tables, since both writable and
  * read-only REST tables make REST API calls at runtime against the
- * server's rest_endpoint.
+ * server's rest_endpoint.  With internalOnly, only writable tables whose
+ * files pg_lake tracks count.
  */
 static bool
-ServerHasDependentRestIcebergTable(Oid serverOid)
+ServerHasDependentRestIcebergTable(Oid serverOid, bool internalOnly)
 {
 	Relation	depRel;
 	ScanKeyData key[2];
@@ -242,7 +243,8 @@ ServerHasDependentRestIcebergTable(Oid serverOid)
 
 		IcebergCatalogType type = GetIcebergCatalogType(depForm->objid);
 
-		if (type == REST_CATALOG_READ_WRITE || IsExternalRestCatalogType(type))
+		if (type == REST_CATALOG_READ_WRITE ||
+			(!internalOnly && IsExternalRestCatalogType(type)))
 		{
 			found = true;
 			break;
@@ -476,6 +478,25 @@ ValidateIcebergCatalogServerDDL(ProcessUtilityParams * processUtilityParams,
 		{
 			DefElem    *def = (DefElem *) lfirst(lc);
 
+			/*
+			 * A server with external 'true' only has tables whose state lives
+			 * in the catalog, so it cannot get that option while it has
+			 * tables pg_lake keeps the files of.
+			 */
+			if (pg_strcasecmp(def->defname, "external") == 0 &&
+				def->defaction != DEFELEM_DROP && defGetBoolean(def) &&
+				ServerHasDependentRestIcebergTable(server->serverid, true))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("cannot set \"external\" on server \"%s\" while it has "
+								"writable iceberg tables that are not external",
+								stmt->servername)));
+		}
+
+		foreach(lc, stmt->options)
+		{
+			DefElem    *def = (DefElem *) lfirst(lc);
+
 			if (pg_strcasecmp(def->defname, "rest_endpoint") != 0 &&
 				pg_strcasecmp(def->defname, "oauth_endpoint") != 0)
 				continue;
@@ -483,7 +504,7 @@ ValidateIcebergCatalogServerDDL(ProcessUtilityParams * processUtilityParams,
 			if (!existence_checked)
 			{
 				has_mappings = ServerHasForeignUserMappings(server->serverid);
-				has_tables = ServerHasDependentRestIcebergTable(server->serverid);
+				has_tables = ServerHasDependentRestIcebergTable(server->serverid, false);
 				existence_checked = true;
 			}
 
@@ -554,7 +575,7 @@ ValidateIcebergCatalogServerDDL(ProcessUtilityParams * processUtilityParams,
 					if (!dependents_checked)
 					{
 						has_dependents =
-							ServerHasDependentRestIcebergTable(server->serverid);
+							ServerHasDependentRestIcebergTable(server->serverid, false);
 						dependents_checked = true;
 					}
 

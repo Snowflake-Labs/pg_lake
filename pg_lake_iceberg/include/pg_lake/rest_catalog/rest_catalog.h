@@ -173,6 +173,7 @@ typedef struct RestCatalogOptions
 								 * NULL to send no query string */
 	int			authType;
 	bool		enableVendedCredentials;
+	bool		externalTables; /* tables of the server are external='true' */
 	bool		isBuiltin;		/* the extension-owned built-in server, whose
 								 * endpoint no user can choose; gates every
 								 * deployment-wide credential */
@@ -391,6 +392,8 @@ typedef bool (*PgLakeRestCatalogAuthProvider) (const RestCatalogAuthRequest * re
  * so external callers should not depend on these.
  */
 void		ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server);
+extern PGDLLEXPORT bool RestCatalogServerHasExternalTables(const char *catalog);
+extern PGDLLEXPORT bool IsExternalRestCatalogTableCreate(List *options);
 void		ApplyUserMappingOverrides(RestCatalogOptions * opts, ForeignServer *server);
 void		ApplyUserMappingOptionsList(RestCatalogOptions * opts, List *options, Oid umOid);
 List	   *LookupUserMappingOptionsByOid(Oid umOid, Oid *serverOidOut);

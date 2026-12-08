@@ -200,6 +200,7 @@ CREATE SERVER polaris TYPE 'rest'
 | `warehouse` | server | Warehouse to name when pg_lake asks the catalog for its prefix (`GET /v1/config?warehouse=...`). Polaris and Lakekeeper need it to advertise a prefix: use the catalog name on Polaris and the warehouse name on Lakekeeper, which returns the warehouse ID. `catalog_name` still wins if set. |
 | `oauth_endpoint` | server | OAuth2 token endpoint URL, if the catalog does not serve it at `<rest_endpoint>/v1/oauth/tokens`. |
 | `enable_vended_credentials` | server | Ask the catalog for temporary storage credentials instead of using pgduck_server's own. |
+| `external` | server | Make every writable table of this catalog an [external table](#write-tables-shared-with-other-engines), for catalogs whose tables pg_lake should never own or maintain. Cannot be set while the server has other writable tables. |
 | `scope` | server or user mapping | OAuth2 scope. Default `PRINCIPAL_ROLE:ALL`. The user mapping wins if both set it. |
 | `client_id`, `client_secret` | user mapping | OAuth2 client credentials. |
 
@@ -326,6 +327,16 @@ BEGIN;
 INSERT INTO events SELECT * FROM staging_events;
 DELETE FROM events WHERE ts < now() - interval '90 days';
 COMMIT;
+```
+
+When the catalog server has `external 'true'`, its tables are external without the table
+option, and `external = false` is rejected:
+
+```sql
+ALTER SERVER polaris OPTIONS (ADD external 'true');
+
+-- an external table
+CREATE TABLE events () USING iceberg WITH (catalog = 'polaris');
 ```
 
 When columns are given and the catalog has no such table, pg_lake creates it in the catalog
