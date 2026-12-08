@@ -81,6 +81,119 @@ static unique_ptr<FunctionData> StatActivityBind(ClientContext &context,
 
 
 /*
+ * NextWord skips the whitespace and comments at pos, then returns the
+ * lowercased word found there and moves pos past it.  Returns an empty
+ * string when pos is not at a word.
+ */
+static string
+NextWord(const string &query, idx_t &pos)
+{
+	while (pos < query.size())
+	{
+		if (StringUtil::CharacterIsSpace(query[pos]))
+			pos++;
+		else if (query.compare(pos, 2, "--") == 0)
+		{
+			pos = query.find('\n', pos);
+			if (pos == string::npos)
+				pos = query.size();
+		}
+		else if (query.compare(pos, 2, "/*") == 0)
+		{
+			/* block comments nest, as in the Postgres scanner */
+			int depth = 0;
+
+			do
+			{
+				if (query.compare(pos, 2, "/*") == 0)
+				{
+					depth++;
+					pos += 2;
+				}
+				else if (query.compare(pos, 2, "*/") == 0)
+				{
+					depth--;
+					pos += 2;
+				}
+				else
+					pos++;
+			} while (depth > 0 && pos < query.size());
+		}
+		else
+			break;
+	}
+
+	idx_t wordStart = pos;
+
+	while (pos < query.size() &&
+		   (StringUtil::CharacterIsAlpha(query[pos]) || query[pos] == '_'))
+		pos++;
+
+	return StringUtil::Lower(query.substr(wordStart, pos - wordStart));
+}
+
+
+/*
+ * QueryTextForActivity returns the form of a statement that
+ * pg_lake_stat_activity may show to other sessions.
+ *
+ * CREATE SECRET and ALTER SECRET state credentials in their argument
+ * list, so for those only the text before the argument list is kept,
+ * as pgduck_server does when it logs a statement.  A SET value can be a
+ * credential (s3_secret_access_key), so SET keeps only the setting name,
+ * and ATTACH keeps only the verb since its path and options can hold a
+ * password.
+ */
+static string
+QueryTextForActivity(const string &query)
+{
+	idx_t pos = 0;
+	string word = NextWord(query, pos);
+
+	if (word == "attach")
+		return query.substr(0, pos) + " <redacted>";
+
+	if (word == "set")
+	{
+		/* SET [GLOBAL | SESSION | LOCAL | VARIABLE] name {= | TO} value */
+		do
+		{
+			word = NextWord(query, pos);
+		} while (word == "global" || word == "session" || word == "local" ||
+				 word == "variable");
+
+		/* NextWord stops at digits and quotes, so finish the name here */
+		while (pos < query.size() &&
+			   (StringUtil::CharacterIsAlphaNumeric(query[pos]) ||
+				query[pos] == '_' || query[pos] == '.' || query[pos] == '"'))
+			pos++;
+
+		return query.substr(0, pos) + " = <redacted>";
+	}
+
+	if (word != "create" && word != "alter")
+		return query;
+
+	/* CREATE [OR REPLACE] [TEMPORARY | PERSISTENT] SECRET */
+	do
+	{
+		word = NextWord(query, pos);
+	} while (word == "or" || word == "replace" || word == "temporary" ||
+			 word == "persistent");
+
+	if (word != "secret")
+		return query;
+
+	/* the grammar requires an argument list, but fail closed without one */
+	auto argumentsPos = query.find('(', pos);
+	if (argumentsPos == string::npos)
+		argumentsPos = pos;
+
+	return query.substr(0, argumentsPos) + "(<redacted>)";
+}
+
+
+/*
  * StatActivityExecute implements the execution for pg_lake_stat_activity.
  *
  * We are iterating connections from a thread that is not the one running
@@ -131,7 +244,7 @@ static void StatActivityExec(ClientContext &context, TableFunctionInput &data_p,
 			if (queryListener && queryListener->GetActiveQuery(activeQuery, activeStart))
 			{
 				output.SetValue(0, rowsInChunk, Value::BIGINT(queryListener->connectionId));
-				output.SetValue(1, rowsInChunk, Value(activeQuery));
+				output.SetValue(1, rowsInChunk, Value(QueryTextForActivity(activeQuery)));
 				output.SetValue(2, rowsInChunk, Value::TIMESTAMP(activeStart));
 
 				rowsInChunk++;
