@@ -105,7 +105,8 @@ UpdateAuthorizationHeader(List *headers, const char *authorization)
  */
 static RestCatalogRequestRetryAction
 ClassifyRestCatalogRequestRetry(long status, int maxRetry, int retryNo,
-								bool authRefreshable, bool authAlreadyRefreshed)
+								bool authRefreshable, bool authAlreadyRefreshed,
+								bool idempotent)
 {
 	if (retryNo > maxRetry)
 		return REST_CATALOG_RETRY_STOP;
@@ -114,8 +115,11 @@ ClassifyRestCatalogRequestRetry(long status, int maxRetry, int retryNo,
 	if (status == HTTP_STATUS_TOO_MANY_REQUESTS)
 		return REST_CATALOG_RETRY_BACKOFF_SHORT;
 
-	/* server unavailable, let's wait a bit more */
-	if (status == HTTP_STATUS_SERVICE_UNAVAILABLE)
+	/*
+	 * server unavailable, let's wait a bit more, unless the request may have
+	 * been applied behind a gateway that answered 503
+	 */
+	if (status == HTTP_STATUS_SERVICE_UNAVAILABLE && idempotent)
 		return REST_CATALOG_RETRY_BACKOFF_LONG;
 
 	/* token expired, retry after refreshing token */
@@ -156,7 +160,7 @@ ClassifyRestCatalogRequestRetry(long status, int maxRetry, int retryNo,
  */
 static HttpResult
 SendRestCatalogRequest(RestCatalogOptions * opts, RestCatalogOp op,
-					   bool canRefreshCredential, HttpMethod method,
+					   bool canRefreshCredential, bool idempotent, HttpMethod method,
 					   const char *url, const char *body, List *headers)
 {
 	const int	MAX_HTTP_RETRY_FOR_REST_CATALOG = 3;
@@ -192,7 +196,8 @@ SendRestCatalogRequest(RestCatalogOptions * opts, RestCatalogOp op,
 		result = SendHttpRequest(method, url, body, headers, clientAuth);
 
 		switch (ClassifyRestCatalogRequestRetry(result.status, MAX_HTTP_RETRY_FOR_REST_CATALOG,
-												retryNo, canRefreshCredential, authAlreadyRefreshed))
+												retryNo, canRefreshCredential, authAlreadyRefreshed,
+												idempotent))
 		{
 			case REST_CATALOG_RETRY_BACKOFF_SHORT:
 				retryReason = CATALOG_RETRY_RATE_LIMITED;
@@ -253,8 +258,28 @@ SendRequestToRestCatalog(RestCatalogOptions * opts, RestCatalogOp op,
 {
 	bool		canRefreshCredential = (opts->authType != REST_CATALOG_AUTH_TYPE_NONE);
 
-	return SendRestCatalogRequest(opts, op, canRefreshCredential, method, url,
-								  body, headers);
+	bool		idempotent = true;
+
+	return SendRestCatalogRequest(opts, op, canRefreshCredential, idempotent,
+								  method, url, body, headers);
+}
+
+
+/*
+ * SendNonIdempotentRequestToRestCatalog is SendRequestToRestCatalog for a
+ * request that the catalog may have applied when it answers 503, such as a
+ * commit, which is therefore not retried on 503.
+ */
+HttpResult
+SendNonIdempotentRequestToRestCatalog(RestCatalogOptions * opts, RestCatalogOp op,
+									  HttpMethod method, const char *url,
+									  const char *body, List *headers)
+{
+	bool		canRefreshCredential = (opts->authType != REST_CATALOG_AUTH_TYPE_NONE);
+	bool		idempotent = false;
+
+	return SendRestCatalogRequest(opts, op, canRefreshCredential, idempotent,
+								  method, url, body, headers);
 }
 
 
@@ -268,8 +293,10 @@ SendCredentialRequestToRestCatalog(RestCatalogOptions * opts, const char *url,
 {
 	bool		canRefreshCredential = false;
 
+	bool		idempotent = true;
+
 	return SendRestCatalogRequest(opts, REST_CATALOG_OP_TOKEN, canRefreshCredential,
-								  HTTP_POST, url, body, headers);
+								  idempotent, HTTP_POST, url, body, headers);
 }
 
 

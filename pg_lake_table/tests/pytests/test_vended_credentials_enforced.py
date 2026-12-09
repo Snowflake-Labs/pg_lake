@@ -143,6 +143,9 @@ def _make_handler(tables, server):
         vended            : optional dict {"prefix": str, "config": dict}
         vended_by_client  : optional dict client_id -> {"prefix", "config"},
                             for catalogs that vend per principal
+        commits           : optional list that each transactions/commit
+                            for the table is appended to, after which the
+                            catalog answers 204 without applying it
 
     Tokens carry the client_id that asked for them, which is how a
     loadTable knows which principal it is answering.
@@ -176,6 +179,18 @@ def _make_handler(tables, server):
                         "expires_in": 3600,
                     }
                 )
+                return
+
+            if self.path.endswith("/transactions/commit") and self.command == "POST":
+                request = json.loads(body)
+                for change in request["table-changes"]:
+                    info = tables.get(change["identifier"]["name"])
+                    if info is None or "commits" not in info:
+                        self._error()
+                        return
+                    info["commits"].append(change)
+                self.send_response(204)
+                self.end_headers()
                 return
 
             if "/namespaces/" in self.path and self.command == "HEAD":
@@ -2242,6 +2257,118 @@ def test_vended_credentials_wrong_scope_denied(
         assert not shadowing, f"secret registered under a foreign scope: {shadowing}"
 
     finally:
+        server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        _stop_mock_catalog(httpd, thread, conn=superuser_conn)
+
+
+def test_vended_credentials_for_external_writes(
+    superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
+):
+    """An external table is written with the credential the catalog vends.
+
+    The static secret can only read the table's metadata, so the data file
+    and the manifests of an INSERT can only reach the store through the
+    vended credential, on a backend that never scanned the table.
+    """
+    if installcheck or not _HAVE_PYICEBERG:
+        return
+
+    server = enforcing_s3_server
+    schema = "mv_ext_write"
+    table = "vc_ext_write"
+
+    meta_loc, location, prefix = _materialize_iceberg_table(server, schema, table, 5)
+
+    meta_key, meta_secret = server.create_scoped_user(
+        "mv_meta_ew",
+        [f"{prefix}/metadata"],
+        actions=("s3:GetObject", "s3:ListBucket"),
+    )
+    data_key, data_secret = server.create_scoped_user("mv_data_ew", [prefix])
+
+    commits = []
+    tables = {
+        table: {
+            "metadata_location": meta_loc,
+            "location": location,
+            "commits": commits,
+            "vended": {
+                "prefix": location + "/",
+                "config": {
+                    "s3.access-key-id": data_key,
+                    "s3.secret-access-key": data_secret,
+                    "client.region": server.region,
+                },
+            },
+        }
+    }
+
+    _create_static_secret(pgduck_conn, server, meta_key, meta_secret)
+    httpd, thread = _serve_mock_catalog(
+        tables, server, enable_vended=True, conn=superuser_conn
+    )
+
+    writer = None
+    try:
+        run_command(f"CREATE SCHEMA IF NOT EXISTS {schema}", superuser_conn)
+        run_command(
+            f"""CREATE TABLE {schema}.{table} ()
+                USING iceberg
+                WITH (catalog='rest', managed='false', catalog_table_name='{table}')""",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        server.enforce()
+
+        writer = open_pg_conn()
+        writer.autocommit = True
+
+        # the enforcing mock rejects the signature of any listing, which a
+        # split write starts with, so write one file per statement
+        run_command("SET pg_lake_table.target_file_size_mb TO 0", writer)
+        run_command(f"INSERT INTO {schema}.{table} VALUES (100, 'pg')", writer)
+
+        # the catalog got one snapshot, and its files are on the store
+        assert len(commits) == 1
+        updates = commits[0]["updates"]
+        snapshot = next(u for u in updates if u["action"] == "add-snapshot")["snapshot"]
+        manifest_list = snapshot["manifest-list"]
+        assert manifest_list.startswith(location + "/")
+        root = server.client()
+        root.head_object(
+            Bucket=server.bucket,
+            Key=manifest_list.split(f"s3://{server.bucket}/", 1)[1],
+        )
+
+        # without the vended credential, the static one cannot write
+        run_command(
+            "SET pg_lake_iceberg.rest_catalog_enable_vended_credentials = false",
+            writer,
+        )
+        error = run_command(
+            f"INSERT INTO {schema}.{table} VALUES (101, 'pg')",
+            writer,
+            raise_error=False,
+        )
+        assert _denied(str(error)), error
+        assert len(commits) == 1
+
+        # the mock refuses listings while enforcing, whoever signs them
+        server.relax()
+        data_keys = [
+            item["Key"]
+            for item in root.list_objects_v2(
+                Bucket=server.bucket, Prefix=f"{prefix}/data/"
+            ).get("Contents", [])
+        ]
+        assert len(data_keys) == 2, data_keys
+    finally:
+        if writer is not None:
+            writer.close()
         server.relax()
         run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
         run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)

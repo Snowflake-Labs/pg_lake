@@ -53,6 +53,8 @@
 #include "pg_lake/partitioning/partition_by_parser.h"
 #include "pg_lake/iceberg/api.h"
 #include "pg_lake/iceberg/catalog.h"
+#include "pg_lake/util/catalog_type.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/parquet/field.h"
 #include "pg_lake/parsetree/columns.h"
 #include "pg_lake/permissions/roles.h"
@@ -518,6 +520,12 @@ ProcessPgLakeCopyFrom(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 	if (PgLakeCopyValidityCheckHook)
 		PgLakeCopyValidityCheckHook(relationId);
 
+	/*
+	 * This handler runs before the one in pg_lake_table that records COPY
+	 * writes, and CopyFrom does not go through the executor.
+	 */
+	RecordTableWriteInTx(relationId);
+
 	/* check read-only transaction and parallel mode */
 	if (XactReadOnly)
 	{
@@ -832,7 +840,8 @@ IsCopyFromPushdownable(Relation relation, List *columnNameList,
 	/*
 	 * All of this only works for writable pg_lake tables.
 	 */
-	if (!IsWritablePgLakeTable(relationId) && !IsWritableIcebergTable(relationId))
+	if (!IsWritablePgLakeTable(relationId) && !IsWritableIcebergTable(relationId) &&
+		GetIcebergCatalogType(relationId) != REST_CATALOG_EXTERNAL_READ_WRITE)
 		return false;
 
 	bool		allowDefaultConsts = false;
@@ -847,12 +856,12 @@ IsCopyFromPushdownable(Relation relation, List *columnNameList,
 	 * Partitioned tables can be pushed down if all transforms are supported
 	 * by DuckDB PARTITION_BY (identity, year, month, day, hour).
 	 */
-	const char *partitionBy = GetIcebergTablePartitionByOption(relationId);
+	bool		partitionedTable = IsPartitionedForWrites(relationId);
 
-	if (partitionBy != NULL && !EnablePartitionedWritePushdown)
+	if (partitionedTable && !EnablePartitionedWritePushdown)
 		return false;
 
-	if (partitionBy != NULL &&
+	if (partitionedTable &&
 		GetPartitionByExpressionsForRelation(relationId) == NIL)
 		return false;
 

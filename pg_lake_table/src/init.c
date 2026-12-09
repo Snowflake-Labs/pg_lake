@@ -25,6 +25,13 @@
 #include "miscadmin.h"
 
 #include "access/xact.h"
+#include "catalog/namespace.h"
+#include "catalog/pg_class.h"
+#include "nodes/makefuncs.h"
+#include "tcop/cmdtag.h"
+#include "tcop/utility.h"
+#include "utils/lsyscache.h"
+#include "pg_extension_base/pg_compat.h"
 #include "pg_lake/ddl/alter_table.h"
 #include "pg_lake/ddl/create_table.h"
 #include "pg_lake/ddl/drop_table.h"
@@ -47,6 +54,9 @@
 #include "pg_lake/util/s3_file_utils.h"
 #include "pg_lake/test/hide_lake_objects.h"
 #include "pg_lake/transaction/transaction_hooks.h"
+#include "pg_lake/rest_catalog/rest_catalog.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
+#include "pg_lake/util/catalog_type.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "utils/guc.h"
 
@@ -58,6 +68,8 @@ PG_MODULE_MAGIC;
 void		_PG_init(void);
 
 static bool CheckTargetFileSizeMB(int *newval, void **extra, GucSource source);
+static bool RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg);
+static bool IsTemporaryOrExternalTable(RangeVar *relation);
 static bool ErrorIfDiscardTempWithIcebergChanges(ProcessUtilityParams * processUtilityParams,
 												 void *arg);
 
@@ -452,6 +464,7 @@ _PG_init(void)
 	RegisterUtilityStatementHandler(ProcessEnumStatement, NULL);
 	RegisterUtilityStatementHandler(ProcessDropPgLakeTable, NULL);
 	RegisterUtilityStatementHandler(ErrorIfDiscardTempWithIcebergChanges, NULL);
+	RegisterUtilityStatementHandler(RecordUtilityWrites, NULL);
 
 	/*
 	 * Add as the last handler, execute as the first. Don't worry, you'll have
@@ -487,6 +500,168 @@ CheckTargetFileSizeMB(int *newval, void **extra, GucSource source)
 {
 	return *newval <= 0 || *newval >= MIN_TARGET_FILE_SIZE_MB ||
 		(IsTransactionState() && superuser());
+}
+
+
+/*
+ * RecordUtilityWrites records the changes a utility statement makes that
+ * PostgreSQL commits, so that a transaction that writes unmanaged REST catalog
+ * tables cannot also make them. COPY and TRUNCATE write tables without going
+ * through the executor, so the ExecutorStart hook does not see them, and
+ * other commands change the catalogs.
+ */
+static bool
+RecordUtilityWrites(ProcessUtilityParams * processUtilityParams, void *arg)
+{
+	Node	   *parsetree = processUtilityParams->plannedStmt->utilityStmt;
+
+	switch (nodeTag(parsetree))
+	{
+		case T_CopyStmt:
+			{
+				CopyStmt   *copyStmt = (CopyStmt *) parsetree;
+
+				if (!copyStmt->is_from || copyStmt->relation == NULL)
+					return false;
+
+				Oid			relationId = RangeVarGetRelid(copyStmt->relation, NoLock, true);
+
+				if (OidIsValid(relationId))
+					RecordTableWriteInTx(relationId);
+
+				return false;
+			}
+
+		case T_TruncateStmt:
+			{
+				foreach_ptr(RangeVar, relation, ((TruncateStmt *) parsetree)->relations)
+				{
+					Oid			relationId = RangeVarGetRelid(relation, NoLock, true);
+
+					if (OidIsValid(relationId))
+						RecordTableWriteInTx(relationId);
+				}
+
+				return false;
+			}
+
+			/* commands that change nothing PostgreSQL commits, or not alone */
+		case T_TransactionStmt:
+		case T_VariableSetStmt:
+		case T_VariableShowStmt:
+		case T_ExplainStmt:
+		case T_DeclareCursorStmt:
+		case T_FetchStmt:
+		case T_ClosePortalStmt:
+		case T_PrepareStmt:
+		case T_ExecuteStmt:
+		case T_DeallocateStmt:
+		case T_DoStmt:
+		case T_CallStmt:
+		case T_LockStmt:
+		case T_ListenStmt:
+		case T_UnlistenStmt:
+		case T_NotifyStmt:
+		case T_DiscardStmt:
+		case T_CheckPointStmt:
+		case T_LoadStmt:
+		case T_ConstraintsSetStmt:
+		case T_VacuumStmt:
+			return false;
+
+			/*
+			 * Temporary tables do not outlive the session, and attaching an
+			 * external table only adds the pointer to it.
+			 */
+		case T_CreateStmt:
+			if (IsTemporaryOrExternalTable(((CreateStmt *) parsetree)->relation) ||
+				IsUnmanagedRestCatalogTableCreate(((CreateStmt *) parsetree)->options))
+				return false;
+			break;
+
+		case T_CreateForeignTableStmt:
+			if (IsUnmanagedRestCatalogTableCreate(((CreateForeignTableStmt *) parsetree)->options))
+				return false;
+			break;
+
+		case T_CreateTableAsStmt:
+			{
+				IntoClause *into = ((CreateTableAsStmt *) parsetree)->into;
+
+				if (into->rel->relpersistence == RELPERSISTENCE_TEMP ||
+					IsUnmanagedRestCatalogTableCreate(into->options))
+					return false;
+				break;
+			}
+
+		case T_AlterTableStmt:
+			if (IsTemporaryOrExternalTable(((AlterTableStmt *) parsetree)->relation))
+				return false;
+			break;
+
+		case T_IndexStmt:
+			if (IsTemporaryOrExternalTable(((IndexStmt *) parsetree)->relation))
+				return false;
+			break;
+
+		case T_DropStmt:
+			{
+				DropStmt   *dropStmt = (DropStmt *) parsetree;
+				bool		onlyTemporaryOrExternal =
+					dropStmt->removeType == OBJECT_TABLE ||
+					dropStmt->removeType == OBJECT_FOREIGN_TABLE;
+
+				foreach_ptr(List, name, dropStmt->objects)
+				{
+					if (dropStmt->removeType == OBJECT_TABLE ||
+						dropStmt->removeType == OBJECT_FOREIGN_TABLE)
+					{
+						Oid			relationId =
+							RangeVarGetRelid(makeRangeVarFromNameList(name), NoLock, true);
+
+						if (OidIsValid(relationId) &&
+							IsWritableExternalRestCatalogTable(relationId))
+							ErrorIfDropWithExternalTableChanges(relationId);
+					}
+
+					if (onlyTemporaryOrExternal &&
+						!IsTemporaryOrExternalTable(makeRangeVarFromNameList(name)))
+						onlyTemporaryOrExternal = false;
+				}
+
+				if (onlyTemporaryOrExternal)
+					return false;
+				break;
+			}
+
+		default:
+			break;
+	}
+
+	RecordPostgresDDLInTx(GetCommandTagName(CreateCommandTag(parsetree)));
+
+	return false;
+}
+
+
+/*
+ * IsTemporaryOrExternalTable returns whether the relation is a temporary
+ * table or an unmanaged REST catalog table, whose DDL only changes the
+ * pointer to the catalog table.
+ */
+static bool
+IsTemporaryOrExternalTable(RangeVar *relation)
+{
+	if (relation->relpersistence == RELPERSISTENCE_TEMP)
+		return true;
+
+	Oid			relationId = RangeVarGetRelid(relation, NoLock, true);
+
+	if (!OidIsValid(relationId))
+		return false;
+
+	return get_rel_persistence(relationId) == RELPERSISTENCE_TEMP ||
+		IsWritableExternalRestCatalogTable(relationId);
 }
 
 
