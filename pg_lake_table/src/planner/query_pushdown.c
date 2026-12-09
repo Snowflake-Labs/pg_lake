@@ -1729,6 +1729,8 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	/*
 	 * EXPLAIN without ANALYZE has DuckDB explain the query with NULL for the
 	 * parameters without values, as with GENERIC_PLAN, and for those casts.
+	 * Those are the ones past the end of the list: copyParamList above
+	 * fetched a value, or NULL, into each of its slots.
 	 */
 	if (explainRequested && (lastParamId > numParams || castParamTypes != NIL))
 		paramListInfo = AddNullParameters(paramListInfo, queryParams,

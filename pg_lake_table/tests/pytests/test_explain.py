@@ -94,6 +94,22 @@ def test_explain_generic_plan(pg_conn, explain_table):
         scan = "Query Pushdown" if pushdown == "on" else "Foreign Scan"
         assert scan in result, pushdown
         assert "$2" in result, pushdown
+        # DuckDB explained it: its plan is there, not only the query
+        assert "UNGROUPED_AGGREGATE" in result, pushdown
+
+        # with a cast that is computed when the scan starts, which EXPLAIN
+        # shows as a parameter after the query's own
+        result = str(
+            run_query(
+                """EXPLAIN (GENERIC_PLAN, VERBOSE)
+                   SELECT count(*) FROM explain
+                   WHERE s > $1 AND s = ANY (('{1,2}'::text)::int[])""",
+                pg_conn,
+            )
+        )
+        assert scan in result, pushdown
+        assert "ANY (($2)::integer[])" in result, pushdown
+        assert "UNGROUPED_AGGREGATE" in result, pushdown
 
     run_command("RESET pg_lake_table.enable_full_query_pushdown", pg_conn)
 
