@@ -140,12 +140,12 @@ by the same user, in the same transaction or later ones. Connections are not sha
 users, even through the `PUBLIC` user mapping. A connection is closed instead when the engine
 closed it, when its query still runs as the scan ends, for example after a `LIMIT`, and when its
 transaction aborts, as after a cancel request. A connection to a server or with a user mapping
-that changed is closed and replaced. When a kept connection turns out broken as a scan starts
-on it, as when a firewall dropped it while it was idle, the scan runs its query again, once, on
-a new connection. A connection whose packets are dropped without a reset only turns out broken
-when TCP gives up on it, which libpq's `tcp_user_timeout` in the server's `conninfo` brings
-forward. With `keep_connections` set to `false` on a server, each scan connects and
-disconnects.
+that changed is closed and replaced. A kept connection first gets an empty query, or the `SET`
+of the session's `TimeZone`, so that one a firewall dropped while it was idle turns out broken
+before the scan sends its query, and a new connection replaces it: a query is never sent twice.
+A connection whose packets are dropped without a reset only turns out broken when TCP gives up
+on it, which libpq's `tcp_user_timeout` in the server's `conninfo` brings forward. With
+`keep_connections` set to `false` on a server, each scan connects and disconnects.
 
 ```sql
 SELECT * FROM pg_lake_remote_get_connections();

@@ -109,6 +109,9 @@ typedef struct QueryEngineConnectionCacheKey
 	Oid			userId;
 }			QueryEngineConnectionCacheKey;
 
+static QueryEngineConnectionInfo * MakeQueryEngineConnectionInfo(QueryEngineConnectionCacheKey key,
+																 bool valid, bool inUse);
+
 /* hash entry */
 typedef struct PgDuckServerConnectionHashEntry
 {
@@ -464,7 +467,8 @@ IdleConnectionHasInput(PGconn *connection)
 {
 	struct pollfd pollFd = {.fd = PQsocket(connection),.events = POLLIN};
 
-	return poll(&pollFd, 1, 0) != 0;
+	/* a poll that fails, such as when a signal interrupts it, tells nothing */
+	return poll(&pollFd, 1, 0) > 0;
 }
 
 
@@ -597,23 +601,53 @@ GetQueryEngineConnectionInfo(void)
 	hash_seq_init(&status, QueryEngineConnectionCache);
 	while ((cacheEntry = hash_seq_search(&status)) != NULL)
 	{
-		int			connectionCount = list_length(cacheEntry->idleConnections) +
-			cacheEntry->connectionsInUse;
+		for (int idleIndex = 0; idleIndex < list_length(cacheEntry->idleConnections); idleIndex++)
+			connections = lappend(connections,
+								  MakeQueryEngineConnectionInfo(cacheEntry->key,
+																!cacheEntry->invalidated,
+																false));
+	}
 
-		for (int connectionIndex = 0; connectionIndex < connectionCount; connectionIndex++)
-		{
-			QueryEngineConnectionInfo *info = palloc0(sizeof(QueryEngineConnectionInfo));
+	/*
+	 * A connection in use can be from an earlier generation of its cache
+	 * entry, which is closed when it is released.
+	 */
+	PgDuckServerConnectionHashEntry *entry = NULL;
 
-			info->serverId = cacheEntry->key.serverId;
-			info->userId = cacheEntry->key.userId;
-			info->valid = !cacheEntry->invalidated;
-			info->inUse = connectionIndex >= list_length(cacheEntry->idleConnections);
+	hash_seq_init(&status, PgDuckConnectionHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!OidIsValid(entry->cacheKey.serverId))
+			continue;
 
-			connections = lappend(connections, info);
-		}
+		cacheEntry = hash_search(QueryEngineConnectionCache, &entry->cacheKey,
+								 HASH_FIND, NULL);
+
+		bool		valid = cacheEntry != NULL && !cacheEntry->invalidated &&
+			cacheEntry->generation == entry->cacheGeneration;
+
+		connections = lappend(connections,
+							  MakeQueryEngineConnectionInfo(entry->cacheKey, valid, true));
 	}
 
 	return connections;
+}
+
+
+/*
+ * MakeQueryEngineConnectionInfo returns a QueryEngineConnectionInfo of a
+ * connection that the given cache key keeps.
+ */
+static QueryEngineConnectionInfo *
+MakeQueryEngineConnectionInfo(QueryEngineConnectionCacheKey key, bool valid, bool inUse)
+{
+	QueryEngineConnectionInfo *info = palloc0(sizeof(QueryEngineConnectionInfo));
+
+	info->serverId = key.serverId;
+	info->userId = key.userId;
+	info->valid = valid;
+	info->inUse = inUse;
+	return info;
 }
 
 
@@ -652,9 +686,10 @@ DisconnectQueryEngineConnections(Oid serverId)
 					(errmsg("cannot close a connection to server \"%s\" while it is in use",
 							server != NULL ? server->servername : "?"),
 					 errdetail("It is closed once the query that uses it ends.")));
-		}
 
-		cacheEntry->invalidated = true;
+			/* so that it is closed, not kept, when it is released */
+			cacheEntry->invalidated = true;
+		}
 	}
 
 	return closedAny;
@@ -1250,10 +1285,10 @@ ExecuteOptionalCommandInPGDuck(char *command)
  * so re-sending a write (e.g. a COPY ... TO that creates a data file) could
  * execute it twice. A connection to pgduck_server is a fresh one, so there is
  * nothing to rescue by resending; the transaction just aborts and retries. A
- * connection to an external query engine can be kept from an earlier query:
- * the SET of the session's TimeZone and the query of a scan, which only read,
- * run again once on a new connection when it broke while it was idle (see
- * WaitForFirstScanResult).
+ * connection to an external query engine can be kept from an earlier query,
+ * and then first gets an empty query or the SET of the session's TimeZone,
+ * which runs again once on a new connection if the kept one broke while it
+ * was idle (see GetQueryEngineConnection).
  */
 PGresult *
 ExecuteQueryOnPGDuckConnection(PGDuckConnection * pgDuckConnection,

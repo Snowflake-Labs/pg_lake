@@ -198,11 +198,7 @@ typedef struct QueryPushdownScanState
 	/* connection properties */
 	QueryEngine queryEngine;
 	PGDuckConnection *connection;
-	bool		setSessionTimeZone;
 	char	  **receivedValues;
-
-	/* whether the first result came back */
-	bool		receivedResult;
 
 	/* the parameters, numbered as in the plan, which the restrictions use */
 	ParamListInfo paramListInfo;
@@ -1647,7 +1643,6 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	bool		setSessionTimeZone = !explainRequested &&
 		scanState->insertIntoRelid == InvalidOid;
 
-	scanState->setSessionTimeZone = setSessionTimeZone;
 	scanState->connection = GetQueryEngineConnection(scanState->queryEngine,
 													 setSessionTimeZone);
 	scanState->tupleDesc = tupleDesc;
@@ -1774,19 +1769,7 @@ QueryPushdownScanNextInternal(CustomScanState *node)
 	 */
 	for (;;)
 	{
-		if (scanState->receivedResult)
-			result = WaitForResult(scanState->connection);
-		else
-		{
-			result = WaitForFirstScanResult(&scanState->connection,
-											scanState->queryEngine,
-											scanState->setSessionTimeZone,
-											scanState->queryString,
-											scanState->numParams,
-											scanState->parameterValues);
-			scanState->receivedResult = true;
-		}
-
+		result = WaitForResult(scanState->connection);
 		if (result == NULL || PQresultStatus(result) != PGRES_TUPLES_OK ||
 			PQntuples(result) != 0)
 			break;

@@ -2356,7 +2356,9 @@ def test_engine_connections_are_reused(engine_backend, app_user, full_pushdown):
 class BreakingProxy:
     """A proxy in front of the PostgreSQL engine that breaks the next
     connections that send a query: it closes them instead, which is what a
-    connection that a firewall dropped while it was idle looks like."""
+    connection that a firewall dropped while it was idle looks like. Or it
+    closes a connection a while after passing its next Parse message on, as
+    when the engine's backend died without a word while it ran the query."""
 
     def __init__(self):
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2365,11 +2367,24 @@ class BreakingProxy:
         self.port = self.listener.getsockname()[1]
         self.lock = threading.Lock()
         self.breaks = 0
+        self.drop_after_parse_s = None
         threading.Thread(target=self.serve, daemon=True).start()
 
     def break_next_queries(self, count):
         with self.lock:
             self.breaks = count
+
+    def drop_after_next_parse(self, delay_s):
+        with self.lock:
+            self.drop_after_parse_s = delay_s
+
+    def drops_after(self, data):
+        if data[:1] != b"P":
+            return None
+
+        with self.lock:
+            delay_s, self.drop_after_parse_s = self.drop_after_parse_s, None
+            return delay_s
 
     def breaks_on(self, data):
         # a query starts with a simple Query or a Parse message, unlike the
@@ -2390,14 +2405,22 @@ class BreakingProxy:
                 if from_client and self.breaks_on(data):
                     break
                 target.sendall(data)
+
+                delay_s = self.drops_after(data) if from_client else None
+                if delay_s is not None:
+                    threading.Timer(delay_s, self.shut, args=(source, target)).start()
         except OSError:
             pass
         finally:
-            for sock in (source, target):
-                try:
-                    sock.shutdown(socket.SHUT_RDWR)
-                except OSError:
-                    pass
+            self.shut(source, target)
+
+    @staticmethod
+    def shut(*socks):
+        for sock in socks:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def serve(self):
         while True:
@@ -2456,7 +2479,7 @@ def test_engine_kept_connection_that_broke(breaking_proxy, app_user, full_pushdo
         set_full_pushdown(full_pushdown, conn)
         run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
 
-        # with a parameter of a generic plan, which is sent again too
+        # with a parameter of a generic plan
         run_command("SET plan_cache_mode TO force_generic_plan", conn)
         run_command(
             """PREPARE backend(int) AS
@@ -2466,21 +2489,22 @@ def test_engine_kept_connection_that_broke(breaking_proxy, app_user, full_pushdo
         pid, zone = run_query("EXECUTE backend(0)", conn)[0]
         assert zone == "Asia/Tokyo"
 
-        # a query that finds its kept connection broken runs on a new one
+        # the empty query that a kept connection gets first finds it broken,
+        # and a new connection replaces it
         breaking_proxy.break_next_queries(1)
         new_pid, zone = run_query("EXECUTE backend(0)", conn)[0]
         assert new_pid != pid and zone == "Asia/Tokyo"
         assert breaking_proxy.breaks == 0
         pid = new_pid
 
-        # as does the SET of another zone, which the kept connection gets first
+        # as does the SET of another zone, which it gets instead
         run_command("SET TimeZone TO 'America/New_York'", conn)
         breaking_proxy.break_next_queries(1)
         new_pid, zone = run_query("EXECUTE backend(0)", conn)[0]
         assert new_pid != pid and zone == "America/New_York"
         assert breaking_proxy.breaks == 0
 
-        # but only once
+        # but a new connection that breaks fails the query
         breaking_proxy.break_next_queries(2)
         error = run_query("EXECUTE backend(0)", conn, raise_error=False)
         assert "lost connection to query engine" in error
@@ -2488,6 +2512,176 @@ def test_engine_kept_connection_that_broke(breaking_proxy, app_user, full_pushdo
         conn.rollback()
     finally:
         conn.close()
+
+
+@pytest.fixture
+def slow_runs(superuser_conn, breaking_proxy, app_user):
+    """A table of the PostgreSQL engine whose query takes 5 seconds, directly
+    and through the BreakingProxy, and a sequence that counts its runs, also
+    those that were rolled back."""
+    run_command(
+        f"""
+        CREATE SEQUENCE {PG_ENGINE_SCHEMA}.runs;
+        CREATE FUNCTION {PG_ENGINE_SCHEMA}.slow_run() RETURNS bigint AS $$
+        BEGIN
+            PERFORM nextval('{PG_ENGINE_SCHEMA}.runs');
+            PERFORM pg_sleep(5);
+            RETURN currval('{PG_ENGINE_SCHEMA}.runs');
+        END $$ LANGUAGE plpgsql;
+        CREATE VIEW {PG_ENGINE_SCHEMA}.slow_runs AS SELECT {PG_ENGINE_SCHEMA}.slow_run() AS n;
+        GRANT USAGE, UPDATE ON SEQUENCE {PG_ENGINE_SCHEMA}.runs TO {PG_ENGINE_READER};
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.slow_runs TO {PG_ENGINE_READER};
+        CREATE FOREIGN TABLE ext_engine.slow_runs (n bigint)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'slow_runs');
+        CREATE FOREIGN TABLE ext_engine.slow_runs_breaking (n bigint)
+            SERVER ext_engine_pg_breaking OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'slow_runs');
+        GRANT SELECT ON ext_engine.slow_runs, ext_engine.slow_runs_breaking TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    yield breaking_proxy
+
+    rollback(superuser_conn)
+    run_query(
+        f"""SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+            WHERE usename = '{PG_ENGINE_READER}' AND query LIKE '%slow_runs%'""",
+        superuser_conn,
+    )
+    run_command(
+        f"""
+        DROP FOREIGN TABLE ext_engine.slow_runs, ext_engine.slow_runs_breaking;
+        DROP VIEW {PG_ENGINE_SCHEMA}.slow_runs;
+        DROP FUNCTION {PG_ENGINE_SCHEMA}.slow_run();
+        DROP SEQUENCE {PG_ENGINE_SCHEMA}.runs;
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+
+def engine_runs(superuser_conn):
+    runs = run_query(f"SELECT last_value FROM {PG_ENGINE_SCHEMA}.runs", superuser_conn)
+    superuser_conn.rollback()
+    return runs[0][0]
+
+
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_query_whose_backend_is_terminated(
+    superuser_conn, slow_runs, app_user, full_pushdown
+):
+    conn = open_pg_conn(app_user)
+    error = []
+
+    def slow_query():
+        error.append(
+            run_query("SELECT n FROM ext_engine.slow_runs", conn, raise_error=False)
+        )
+
+    try:
+        set_full_pushdown(full_pushdown, conn)
+
+        # the query runs on a kept connection, whose engine backend is then
+        # terminated
+        engine_backend_of(conn)
+        thread = threading.Thread(target=slow_query)
+        thread.start()
+
+        pid = None
+        for _ in range(100):
+            rows = run_query(
+                f"""SELECT pid FROM pg_stat_activity
+                    WHERE usename = '{PG_ENGINE_READER}' AND state = 'active'
+                    AND query LIKE '%slow_runs%'""",
+                superuser_conn,
+            )
+            superuser_conn.rollback()
+            if rows:
+                pid = rows[0][0]
+                break
+            time.sleep(0.1)
+
+        assert pid is not None
+        run_query(f"SELECT pg_terminate_backend({pid})", superuser_conn)
+        superuser_conn.rollback()
+        thread.join(timeout=60)
+
+        # the query fails, and doesn't run again
+        assert "terminating connection due to administrator command" in error[0]
+        assert engine_runs(superuser_conn) == 1
+
+        conn.rollback()
+        assert engine_backend_of(conn)[0] != pid
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_query_whose_connection_drops_is_not_retried(
+    superuser_conn, slow_runs, app_user, full_pushdown
+):
+    conn = open_pg_conn(app_user)
+
+    try:
+        set_full_pushdown(full_pushdown, conn)
+
+        # the query runs on a kept connection, which then drops without a
+        # word from the engine, as when its backend died
+        run_query("SELECT pid FROM ext_engine.backend_breaking", conn)
+        slow_runs.drop_after_next_parse(0.5)
+        error = run_query(
+            "SELECT n FROM ext_engine.slow_runs_breaking", conn, raise_error=False
+        )
+
+        # the query fails, and doesn't run again
+        assert "lost connection to query engine" in error
+        assert engine_runs(superuser_conn) == 1
+        conn.rollback()
+    finally:
+        conn.close()
+
+
+def test_engine_connection_in_use_after_a_change(
+    superuser_conn, engine_backend, app_user
+):
+    conn = open_pg_conn(app_user)
+
+    try:
+        # an open cursor keeps its scan's connection in use
+        run_command("DECLARE c CURSOR FOR SELECT pid FROM ext_engine.backend", conn)
+        run_query("FETCH 1 FROM c", conn)
+
+        run_command(
+            "ALTER SERVER ext_engine_pg OPTIONS (ADD keep_connections 'true')",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        # another scan reaches the changed server with a new connection, and
+        # the one in use is closed once the cursor is
+        engine_backend_of(conn)
+        connections = run_query(
+            "SELECT valid, in_use FROM pg_lake_remote_get_connections() ORDER BY in_use",
+            conn,
+        )
+        assert connections == [[True, False], [False, True]]
+
+        run_command("CLOSE c", conn)
+        connections = run_query(
+            "SELECT valid, in_use FROM pg_lake_remote_get_connections()", conn
+        )
+        assert connections == [[True, False]]
+        conn.rollback()
+    finally:
+        conn.close()
+        rollback(superuser_conn)
+        run_command(
+            "ALTER SERVER ext_engine_pg OPTIONS (DROP keep_connections)",
+            superuser_conn,
+        )
+        superuser_conn.commit()
 
 
 def test_engine_connections_after_changes(superuser_conn, engine_backend, app_user):
