@@ -37,6 +37,7 @@
 #include "access/xact.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_opfamily.h"
+#include "catalog/pg_statistic.h"
 #include "commands/defrem.h"
 #include "commands/explain.h"
 #if PG_VERSION_NUM >= 180000
@@ -376,9 +377,25 @@ PgLakeForeignScanTupleHookType PgLakeForeignScanTupleHook = NULL;
 #define ESTIMATED_ROW_COUNT 1000
 
 /*
+ * ScanRowEstimate is a row count set by pg_lake_set_scan_row_estimate for
+ * the scans of one table, until the end of the transaction.
+ */
+typedef struct ScanRowEstimate
+{
+	Oid			relationId;
+	double		rows;
+}			ScanRowEstimate;
+
+/* list of ScanRowEstimate, in TopTransactionContext */
+static List *ScanRowEstimates = NIL;
+
+static get_relation_stats_hook_type PrevGetRelationStatsHook = NULL;
+
+/*
  * SQL functions
  */
 PG_FUNCTION_INFO_V1(pg_lake_table_handler);
+PG_FUNCTION_INFO_V1(pg_lake_set_scan_row_estimate);
 
 
 /*
@@ -556,6 +573,10 @@ static void FinishForeignModify(PgLakeModifyState * modifyState);
 static void ErrorIfSystemColumnUsed(Oid relationId, AttrNumber attnum);
 static bool AdjustUniqueRelationIdentifiersViaAlias(Node *node, void *context);
 static bool IsSimpleDelete(ModifyTableState *mtstate, Relation resultRel);
+static double GetScanRowEstimate(Oid relationId);
+static void ForgetScanRowEstimates(XactEvent event, void *arg);
+static bool PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
+								   AttrNumber attnum, VariableStatData *vardata);
 static void ShutdownPgLakeScan(ForeignScanState *node);
 
 
@@ -751,6 +772,16 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	fpinfo->rel_total_cost = -1;
 
 	/*
+	 * A row estimate set for the table is what its scans return, so it is
+	 * also the table size that distinct counts are estimated from; see
+	 * PgLakeGetRelationStats.
+	 */
+	double		rowEstimate = GetScanRowEstimate(foreigntableid);
+
+	if (rowEstimate >= 0)
+		baserel->tuples = rowEstimate;
+
+	/*
 	 * If the table or the server is configured to use remote estimates,
 	 * connect to the foreign server and execute EXPLAIN to estimate the
 	 * number of rows selected by the restriction clauses, as well as the
@@ -820,6 +851,164 @@ postgresGetForeignRelSize(PlannerInfo *root,
 	fpinfo->hidden_subquery_rels = NULL;
 	/* Set the relation index. */
 	fpinfo->relation_index = baserel->relid;
+}
+
+
+/*
+ * pg_lake_set_scan_row_estimate sets how many rows the scans of a pg_lake
+ * table return, after their filters, until the end of the transaction.  The
+ * planner otherwise assumes ESTIMATED_ROW_COUNT, which makes it pick nested
+ * loops over scans that return many rows.  A NULL row count removes the
+ * estimate.
+ *
+ * Only statements planned while the estimate is set use it, and every scan
+ * of the table in them does, so callers set it right before a statement
+ * whose filters return about that many rows.
+ */
+Datum
+pg_lake_set_scan_row_estimate(PG_FUNCTION_ARGS)
+{
+	if (PG_ARGISNULL(0))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("relation cannot be NULL")));
+
+	Oid			relationId = PG_GETARG_OID(0);
+
+	if (!IsAnyLakeForeignTableById(relationId))
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+						errmsg("\"%s\" is not a pg_lake table",
+							   get_rel_name(relationId))));
+
+	if (!PG_ARGISNULL(1) && PG_GETARG_INT64(1) < 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("row count cannot be negative")));
+
+	ListCell   *cell = NULL;
+
+	foreach(cell, ScanRowEstimates)
+	{
+		ScanRowEstimate *estimate = lfirst(cell);
+
+		if (estimate->relationId == relationId)
+		{
+			ScanRowEstimates = foreach_delete_current(ScanRowEstimates, cell);
+			pfree(estimate);
+			break;
+		}
+	}
+
+	if (!PG_ARGISNULL(1))
+	{
+		MemoryContext oldContext = MemoryContextSwitchTo(TopTransactionContext);
+		ScanRowEstimate *estimate = palloc(sizeof(ScanRowEstimate));
+
+		estimate->relationId = relationId;
+		estimate->rows = (double) PG_GETARG_INT64(1);
+		ScanRowEstimates = lappend(ScanRowEstimates, estimate);
+
+		MemoryContextSwitchTo(oldContext);
+	}
+
+	PG_RETURN_VOID();
+}
+
+
+/*
+ * GetScanRowEstimate returns the row estimate set for the table, or -1.
+ */
+static double
+GetScanRowEstimate(Oid relationId)
+{
+	foreach_ptr(ScanRowEstimate, estimate, ScanRowEstimates)
+	{
+		if (estimate->relationId == relationId)
+			return estimate->rows;
+	}
+
+	return -1;
+}
+
+
+/*
+ * ForgetScanRowEstimates drops the estimates when the transaction ends; their
+ * memory goes with TopTransactionContext.
+ */
+static void
+ForgetScanRowEstimates(XactEvent event, void *arg)
+{
+	switch (event)
+	{
+		case XACT_EVENT_COMMIT:
+		case XACT_EVENT_PARALLEL_COMMIT:
+		case XACT_EVENT_ABORT:
+		case XACT_EVENT_PARALLEL_ABORT:
+		case XACT_EVENT_PREPARE:
+			ScanRowEstimates = NIL;
+			break;
+		default:
+			break;
+	}
+}
+
+
+/*
+ * PgLakeGetRelationStats tells the planner that every column of a table with
+ * a row estimate has a distinct value in each row, so that DISTINCT and
+ * GROUP BY over its scans are estimated at the row estimate rather than at
+ * the default of 200 groups.  That is an upper bound, which is what the
+ * caller gives as the row estimate too.
+ */
+static bool
+PgLakeGetRelationStats(PlannerInfo *root, RangeTblEntry *rte,
+					   AttrNumber attnum, VariableStatData *vardata)
+{
+	if (PrevGetRelationStatsHook &&
+		PrevGetRelationStatsHook(root, rte, attnum, vardata))
+		return true;
+
+	if (rte->rtekind != RTE_RELATION || attnum <= 0 ||
+		GetScanRowEstimate(rte->relid) < 0)
+		return false;
+
+	Datum		values[Natts_pg_statistic] = {0};
+	bool		nulls[Natts_pg_statistic] = {0};
+
+	values[Anum_pg_statistic_starelid - 1] = ObjectIdGetDatum(rte->relid);
+	values[Anum_pg_statistic_staattnum - 1] = Int16GetDatum(attnum);
+	values[Anum_pg_statistic_stainherit - 1] = BoolGetDatum(rte->inh);
+	values[Anum_pg_statistic_stanullfrac - 1] = Float4GetDatum(0.0);
+	values[Anum_pg_statistic_stawidth - 1] = Int32GetDatum(0);
+	values[Anum_pg_statistic_stadistinct - 1] = Float4GetDatum(-1.0);
+	for (int i = 0; i < STATISTIC_NUM_SLOTS; i++)
+	{
+		nulls[Anum_pg_statistic_stanumbers1 - 1 + i] = true;
+		nulls[Anum_pg_statistic_stavalues1 - 1 + i] = true;
+	}
+
+	Relation	statistic = table_open(StatisticRelationId, AccessShareLock);
+
+	vardata->statsTuple = heap_form_tuple(RelationGetDescr(statistic),
+										  values, nulls);
+	table_close(statistic, AccessShareLock);
+
+	vardata->freefunc = heap_freetuple;
+	vardata->acl_ok = true;
+
+	return true;
+}
+
+
+/*
+ * InitScanRowEstimates installs the planner statistics hook and the
+ * transaction callback for pg_lake_set_scan_row_estimate.
+ */
+void
+InitScanRowEstimates(void)
+{
+	PrevGetRelationStatsHook = get_relation_stats_hook;
+	get_relation_stats_hook = PgLakeGetRelationStats;
+
+	RegisterXactCallback(ForgetScanRowEstimates, NULL);
 }
 
 
@@ -3273,6 +3462,16 @@ estimate_path_cost_size(PlannerInfo *root,
 	 * node. See comments on ESTIMATED_ROW_COUNT for the reasoning.
 	 */
 	double		rows = ESTIMATED_ROW_COUNT;
+
+	if (IS_SIMPLE_REL(foreignrel))
+	{
+		double		rowEstimate =
+			GetScanRowEstimate(planner_rt_fetch(foreignrel->relid, root)->relid);
+
+		if (rowEstimate >= 0)
+			rows = clamp_row_est(rowEstimate);
+	}
+
 	double		retrieved_rows = rows;
 	int			width = fpinfo->width;
 	int			disabled_nodes = 0;

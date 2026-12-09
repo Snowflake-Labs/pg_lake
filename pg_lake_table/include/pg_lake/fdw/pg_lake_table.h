@@ -184,6 +184,7 @@ typedef void (*PgLakeForeignScanTupleHookType) (ForeignScanState *node,
 extern PGDLLEXPORT PgLakeForeignScanTupleHookType PgLakeForeignScanTupleHook;
 
 /* in postgres_fdw.c */
+extern void InitScanRowEstimates(void);
 extern int	set_transmission_modes(void);
 extern void reset_transmission_modes(int nestlevel);
 extern void process_pending_request(AsyncRequest *areq);
