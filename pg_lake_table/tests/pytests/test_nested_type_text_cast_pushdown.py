@@ -14,6 +14,7 @@ QUERIES = [
     # a DuckDB list can't hold a multi-dimensional array, or explicit bounds
     "SELECT id FROM {t} WHERE tags <> ('{{{{1,2}},{{3,4}}}}'::text)::int[]",
     "SELECT id FROM {t} WHERE tags <> ('[0:1]={{1,2}}'::text)::int[]",
+    "SELECT id FROM {t} WHERE tags <> (('{{{{1}},' || '{{2}}}}')::text)::int[]",
 ]
 
 # casts that do not depend on the rows are computed in PostgreSQL when the
@@ -27,16 +28,16 @@ COMPUTED_QUERIES = [
     "SELECT id FROM {t} WHERE tags_text = (('{{1,2}}'::text)::int[])::text",
     "SELECT id FROM {t} WHERE tags = (('{{' || (current_date - current_date + 1) || ',2}}')::text)::int[]",
     "SELECT id FROM {t} WHERE id IN (SELECT id FROM {t} WHERE tags = ('{{1,2}}'::text)::int[])",
-    # PostgreSQL's planner evaluates a cast in a condition anyway
-    "SELECT id FROM {t} WHERE id > 1 OR tags = ('{{1,2}}'::text)::int[]",
+    # PostgreSQL evaluates a conjunct at the top of a condition for each row
+    "SELECT id FROM {t} WHERE id > 0 AND tags = ('{{1,2}}'::text)::int[]",
     "SELECT a.id FROM {t} a JOIN {t} b ON a.id = b.id AND b.tags = ('{{1,2}}'::text)::int[]",
     "WITH c AS (SELECT id, ARRAY[1, 2]::text AS a FROM {t}) SELECT id, a FROM c",
     "SELECT id, a FROM (SELECT id, ROW(1, 'y z')::text AS a FROM {t}) s",
 ]
 
-# PostgreSQL evaluates a CASE or COALESCE, and an AND or OR outside a
-# condition, only in part, so a cast in one runs on the rows, and a value that
-# no row reaches does not fail the query
+# PostgreSQL evaluates a CASE, COALESCE or OR, and an AND other than the ones
+# at the top of a condition, only in part, so a cast in one runs on the rows,
+# and a value that no row reaches does not fail the query
 PARTIAL_QUERIES = [
     "SELECT id, CASE WHEN id > 1000000000 THEN ('{{x}}'::text)::int[] END FROM {t}",
     "SELECT id FROM {t} WHERE CASE WHEN id > 1000000000 THEN 1 = ANY (('{{x}}'::text)::int[]) ELSE true END",
@@ -44,6 +45,10 @@ PARTIAL_QUERIES = [
     "SELECT id, CASE WHEN id = 1 THEN ('{{7}}'::text)::int[] END FROM {t}",
     "SELECT id, id > 0 OR tags = ('{{x}}'::text)::int[] FROM {t}",
     "SELECT id, count(*) FILTER (WHERE id > 100 AND tags = ('{{x}}'::text)::int[]) FROM {t} GROUP BY id",
+    "SELECT id FROM {t} WHERE id > 1 OR tags = ('{{1,2}}'::text)::int[]",
+    "SELECT id FROM {t} WHERE id > 0 OR (('{{x}}'::text)::int[] || id) = '{{1}}'",
+    "SELECT id FROM {t} WHERE (id > 1000000000 AND (('{{x}}'::text)::int[] || id) = '{{1}}') IS NOT TRUE",
+    "SELECT id FROM {t} WHERE (id > 1000000000 AND (('{{x}}'::text)::int[] || id) = '{{1}}') = (id < 0)",
 ]
 
 
@@ -167,7 +172,12 @@ def test_text_casts_of_nested_type_values_are_computed(pg_conn, text_cast_tables
             query = """SELECT id FROM {t}
                        WHERE id = ANY ((('{{' || (random() * 0 + 1)::int || '}}')::text)::int[])"""
             compare_with_heap(query, pg_conn, (pushdown, query))
-            assert_query_not_pushdownable(query.format(t="text_cast.lake"), pg_conn)
+            lake_query = query.format(t="text_cast.lake")
+
+            if pushdown == "on":
+                assert_query_not_pushdownable(lake_query, pg_conn)
+            else:
+                assert_remote_query_not_contains_expression(lake_query, "$1", pg_conn)
 
             for plan_cache_mode in ["force_generic_plan", "force_custom_plan"]:
                 context = (pushdown, plan_cache_mode)

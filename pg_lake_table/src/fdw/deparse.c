@@ -95,12 +95,14 @@ typedef struct foreign_glob_cxt
 	RelOptInfo *foreignrel;		/* the foreign relation we are planning for */
 	Relids		relids;			/* relids of base relations in the underlying
 								 * scan */
-	bool		evaluated_in_part;	/* whether we are in a CASE, or in an AND
-									 * or OR outside a condition, which
-									 * PostgreSQL evaluates only in part */
-	bool		in_condition;	/* whether the expression is a WHERE or JOIN
-								 * condition, whose casts PostgreSQL's planner
-								 * evaluates for its estimates anyway */
+	bool		evaluated_in_part;	/* whether we are in a CASE or OR, or in
+									 * an AND other than the ones at the top
+									 * of a condition, which PostgreSQL
+									 * evaluates only in part */
+	bool		in_condition;	/* whether the node is a WHERE or JOIN
+								 * condition, or an argument of an AND at its
+								 * top: a conjunct, which PostgreSQL evaluates
+								 * for each row that reaches it */
 } foreign_glob_cxt;
 
 /*
@@ -280,9 +282,9 @@ is_foreign_expr(PlannerInfo *root,
 }
 
 /*
- * Like is_foreign_expr, for a WHERE or JOIN condition: PostgreSQL's planner
- * evaluates a computable cast in one for its estimates anyway, also under AND
- * and OR, so there it can be sent as a parameter.
+ * Like is_foreign_expr, for a WHERE or JOIN condition, whose conjuncts
+ * PostgreSQL evaluates for each row that reaches them, so a computable cast
+ * in one can be sent as a parameter.
  */
 bool
 is_foreign_condition(PlannerInfo *root,
@@ -381,6 +383,17 @@ foreign_expr_walker(Node *node,
 	/* Need do nothing for empty subexpressions */
 	if (node == NULL)
 		return true;
+
+	/*
+	 * Below anything but an AND, a node is no longer a conjunct. A false
+	 * return below rejects the whole expression, so only a successful walk
+	 * needs to restore in_condition.
+	 */
+	bool		in_condition = glob_cxt->in_condition;
+
+	if (!IsA(node, List) &&
+		!(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR))
+		glob_cxt->in_condition = false;
 
 	/* Set up inner_cxt for possible recursion to child nodes */
 	inner_cxt.collation = InvalidOid;
@@ -741,12 +754,13 @@ foreign_expr_walker(Node *node,
 				bool		evaluated_in_part = glob_cxt->evaluated_in_part;
 
 				/*
-				 * AND and OR evaluate their arguments only in part, which
-				 * matters outside a condition.  A false return below rejects
-				 * the whole expression, so only a successful walk needs to
-				 * restore evaluated_in_part.
+				 * OR evaluates its arguments only in part, and so does an AND
+				 * other than the ones at the top of a condition.  A false
+				 * return below rejects the whole expression, so only a
+				 * successful walk needs to restore evaluated_in_part.
 				 */
-				if (b->boolop != NOT_EXPR && !glob_cxt->in_condition)
+				if (b->boolop == OR_EXPR ||
+					(b->boolop == AND_EXPR && !in_condition))
 					glob_cxt->evaluated_in_part = true;
 
 				/*
@@ -1209,6 +1223,8 @@ foreign_expr_walker(Node *node,
 				break;
 		}
 	}
+
+	glob_cxt->in_condition = in_condition;
 
 	/* It looks OK */
 	return true;

@@ -896,8 +896,9 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
  * row or within the query, and only the query's own parameters.
  *
  * Computed then, a cast of an invalid value fails even if no row reaches it,
- * so the callers leave one in a CASE or COALESCE, or in an AND or OR outside
- * a condition, which PostgreSQL evaluates only in part, to PostgreSQL.
+ * so the callers leave one in a CASE, COALESCE or OR, or in an AND other than
+ * the ones at the top of a condition, which PostgreSQL evaluates only in part,
+ * to PostgreSQL.
  *
  * A constant that spells a multi-dimensional array, or one with explicit
  * bounds, stays in PostgreSQL too: a DuckDB list can't hold its value.
@@ -918,12 +919,15 @@ IsComputableIOCast(CoerceViaIO *coerceExpr)
 /*
  * IsMultiDimensionalArrayConst returns whether a cast to an array type is of
  * a constant whose text has more than one dimension, '{{1,2},{3,4}}', or
- * explicit bounds, '[0:1]={1,2}'.
+ * explicit bounds, '[0:1]={1,2}'. The constant can be an expression that
+ * folds into one, as PostgreSQL's planner folds it, such as a concatenation.
  */
 static bool
 IsMultiDimensionalArrayConst(CoerceViaIO *coerceExpr)
 {
-	Node	   *arg = strip_implicit_coercions((Node *) coerceExpr->arg);
+	Node	   *arg = eval_const_expressions(NULL, copyObject((Node *) coerceExpr->arg));
+
+	arg = strip_implicit_coercions(arg);
 
 	if (!IsA(arg, Const) || ((Const *) arg)->constisnull ||
 		!type_is_array(getBaseType(coerceExpr->resulttype)))

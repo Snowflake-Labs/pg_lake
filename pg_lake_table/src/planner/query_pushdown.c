@@ -92,14 +92,16 @@ typedef struct IsShippableContext
 	bool		srfAllowed;
 
 	/*
-	 * whether the current subtree is in a CASE or COALESCE, or in an AND or
-	 * OR outside a condition, which PostgreSQL evaluates only in part
+	 * whether the current subtree is in a CASE, COALESCE or OR, or in an AND
+	 * other than the ones at the top of a condition, which PostgreSQL
+	 * evaluates only in part
 	 */
 	bool		evaluatedInPart;
 
 	/*
-	 * whether the current subtree is a WHERE or JOIN condition, whose casts
-	 * PostgreSQL's planner evaluates for its estimates anyway
+	 * whether the current node is the root of a WHERE or JOIN condition or an
+	 * argument of an AND at its top: a conjunct, which PostgreSQL evaluates
+	 * for each row that reaches it
 	 */
 	bool		inCondition;
 
@@ -1015,32 +1017,33 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 	if (IsA(node, FromExpr) || IsA(node, JoinExpr))
 		return ProcessNotShippableJoinTreeNode(node, context);
 
-	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
-		(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop != NOT_EXPR &&
-		 !context->inCondition))
-	{
-		bool		evaluatedInPart = context->evaluatedInPart;
+	bool		inCondition = context->inCondition;
+	bool		evaluatedInPart = context->evaluatedInPart;
+	bool		isAnd = IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR;
 
+	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
+		(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == OR_EXPR) ||
+		(isAnd && !inCondition))
 		context->evaluatedInPart = true;
 
-		bool		notShippable = expression_tree_walker(node,
-														  ProcessNotShippableExpressionWalker,
-														  context);
+	/* below anything but an AND, a node is no longer a conjunct */
+	if (!isAnd && !IsA(node, List))
+		context->inCondition = false;
 
-		context->evaluatedInPart = evaluatedInPart;
-		return notShippable;
-	}
+	bool		notShippable = expression_tree_walker(node,
+													  ProcessNotShippableExpressionWalker,
+													  context);
 
-	return expression_tree_walker(node,
-								  ProcessNotShippableExpressionWalker,
-								  context);
+	context->inCondition = inCondition;
+	context->evaluatedInPart = evaluatedInPart;
+	return notShippable;
 }
 
 
 /*
  * ProcessNotShippableJoinTreeNode walks a FROM list or a JOIN, and its
- * condition as one: PostgreSQL's planner evaluates a computable cast in a
- * WHERE or JOIN condition for its estimates anyway, also under AND and OR.
+ * condition as one, whose conjuncts PostgreSQL evaluates for each row that
+ * reaches them, so a computable cast in one is computed too.
  */
 static bool
 ProcessNotShippableJoinTreeNode(Node *node, IsShippableContext * context)
@@ -1605,7 +1608,9 @@ GeneratePushdownScan(Query *originalQuery)
 {
 	/*
 	 * Rewrite any unsupported expression to one that DuckDB understands,
-	 * unless we first compute text casts when the scan starts.
+	 * unless we first compute text casts when the scan starts. The rewrite
+	 * only raises errors for trees it does not expect, so running it then
+	 * moves no error that a user could see from planning to execution.
 	 */
 	bool		computesIOCasts = ContainsComputableIOCast((Node *) originalQuery, NULL);
 	Query	   *rewrittenQuery = computesIOCasts ? copyObject(originalQuery) :
