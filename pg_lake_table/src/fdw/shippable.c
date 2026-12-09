@@ -46,6 +46,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "parser/scansup.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -118,6 +119,7 @@ static bool IsShippableStructType(Oid objectId);
 static char *GetObjectDescription(Oid classId, Oid objectId);
 static bool ArraySubscriptMayBeNegative(SubscriptingRef *sbsref);
 static bool DependsOnRowsWalker(Node *node, void *context);
+static bool IsMultiDimensionalArrayConst(CoerceViaIO *coerceExpr);
 static bool IsPostgresOnlyBuiltinFunction(Oid functionId);
 
 /*
@@ -894,8 +896,12 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
  * row or within the query, and only the query's own parameters.
  *
  * Computed then, a cast of an invalid value fails even if no row reaches it,
- * so the callers leave one in a CASE or COALESCE, which PostgreSQL evaluates
- * only in part, to PostgreSQL.
+ * so the callers leave one in a CASE, COALESCE or OR, or in an AND other than
+ * the ones at the top of a condition, which PostgreSQL evaluates only in part,
+ * to PostgreSQL.
+ *
+ * A constant that spells a multi-dimensional array, or one with explicit
+ * bounds, stays in PostgreSQL too: a DuckDB list can't hold its value.
  */
 bool
 IsComputableIOCast(CoerceViaIO *coerceExpr)
@@ -905,7 +911,50 @@ IsComputableIOCast(CoerceViaIO *coerceExpr)
 	return OidIsValid(GetIOCastNestedType(coerceExpr)) &&
 		!DependsOnRowsWalker(arg, NULL) &&
 		!contain_volatile_functions(arg) &&
-		!expression_returns_set(arg);
+		!expression_returns_set(arg) &&
+		!IsMultiDimensionalArrayConst(coerceExpr);
+}
+
+
+/*
+ * IsMultiDimensionalArrayConst returns whether a cast to an array type is of
+ * a constant whose text has more than one dimension, '{{1,2},{3,4}}', or
+ * explicit bounds, '[0:1]={1,2}'. The constant can be an expression that
+ * folds into one, as PostgreSQL's planner folds it, such as a concatenation.
+ */
+static bool
+IsMultiDimensionalArrayConst(CoerceViaIO *coerceExpr)
+{
+	Node	   *arg = eval_const_expressions(NULL, copyObject((Node *) coerceExpr->arg));
+
+	arg = strip_implicit_coercions(arg);
+
+	if (!IsA(arg, Const) || ((Const *) arg)->constisnull ||
+		!type_is_array(getBaseType(coerceExpr->resulttype)))
+		return false;
+
+	Const	   *constExpr = (Const *) arg;
+	Oid			outputFunction = InvalidOid;
+	bool		isVarlena = false;
+
+	getTypeOutputInfo(constExpr->consttype, &outputFunction, &isVarlena);
+
+	const char *literal = OidOutputFunctionCall(outputFunction, constExpr->constvalue);
+
+	while (scanner_isspace(*literal))
+		literal++;
+
+	if (*literal == '[')
+		return true;
+
+	if (*literal != '{')
+		return false;
+
+	literal++;
+	while (scanner_isspace(*literal))
+		literal++;
+
+	return *literal == '{';
 }
 
 
