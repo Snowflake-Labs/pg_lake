@@ -234,6 +234,7 @@ static Node *DereferenceIndex(Node *node, int index);
 static FuncExpr *ConvertOpExprToFuncExpr(OpExpr *opExpr);
 
 static OpExpr *CommutateOpExpr(OpExpr *opExpr);
+static Node *TypeInt4ConstInInt2OpExpr(Node *node);
 static Node *DowncastFloatConstInOpExpr(Node *node);
 
 PG_FUNCTION_INFO_V1(pg_lake_internal_dummy_function);
@@ -2522,9 +2523,16 @@ RewriteOperatorExpression(OpExpr *opExpr, void *context)
 	}
 
 	/*
+	 * DuckDB binds an untyped integer to the other operand's type, so an int4
+	 * Const next to an int2 operand needs its type to compute in int4, as
+	 * PostgreSQL does.
+	 */
+	node = TypeInt4ConstInInt2OpExpr(node);
+
+	/*
 	 * Another DuckDB quirk is that <Var float4> <op> <Const float8>
 	 * comparisons do not push down into read_parquet(), so we try to downcast
-	 * the Const when possible.
+	 * the Const when that gives the same result.
 	 *
 	 * Most of the time this function just returns the node immediately.
 	 */
@@ -3946,8 +3954,55 @@ RewriteFuncExprPostgisSpheroid(Node *node, char *functionName, int argCount, Oid
 
 
 /*
+ * TypeInt4ConstInInt2OpExpr gives the int4 Const of an int4-valued
+ * <int2> <operator> <int4 Const> expression, or the reverse, an explicit
+ * int4 type.
+ */
+static Node *
+TypeInt4ConstInInt2OpExpr(Node *node)
+{
+	if (!IsA(node, OpExpr))
+		return node;
+
+	OpExpr	   *opExpr = castNode(OpExpr, node);
+
+	if (list_length(opExpr->args) != 2 || opExpr->opresulttype != INT4OID)
+		return node;
+
+	Node	   *leftArg = (Node *) linitial(opExpr->args);
+	Node	   *rightArg = (Node *) lsecond(opExpr->args);
+
+	bool		leftIsConst = IsA(leftArg, Const) &&
+		((Const *) leftArg)->consttype == INT4OID &&
+		exprType(rightArg) == INT2OID;
+
+	bool		rightIsConst = IsA(rightArg, Const) &&
+		((Const *) rightArg)->consttype == INT4OID &&
+		exprType(leftArg) == INT2OID;
+
+	if (!leftIsConst && !rightIsConst)
+		return node;
+
+	Expr	   *typedConst = (Expr *) makeRelabelType((Expr *) (leftIsConst ? leftArg : rightArg),
+													  INT4OID, -1, InvalidOid,
+													  COERCE_EXPLICIT_CAST);
+
+	/* work on a copy */
+	opExpr = copyObject(opExpr);
+
+	if (leftIsConst)
+		opExpr->args = list_make2(typedConst, rightArg);
+	else
+		opExpr->args = list_make2(leftArg, typedConst);
+
+	return (Node *) opExpr;
+}
+
+
+/*
  * DowncastFloatConstInOpExpr downcasts float8 Const in a
- * <float8 Const> <operator> <float4> expression.
+ * <float8 Const> <operator> <float4> comparison, to a float4 Const that
+ * selects the same values.
  */
 static Node *
 DowncastFloatConstInOpExpr(Node *node)
@@ -3958,6 +4013,10 @@ DowncastFloatConstInOpExpr(Node *node)
 	OpExpr	   *opExpr = castNode(OpExpr, node);
 
 	if (list_length(opExpr->args) != 2)
+		return node;
+
+	/* arithmetic in float4 would lose the precision of float8 */
+	if (opExpr->opresulttype != BOOLOID)
 		return node;
 
 	Node	   *leftArg = (Node *) linitial(opExpr->args);
@@ -4001,10 +4060,39 @@ DowncastFloatConstInOpExpr(Node *node)
 
 	float8		float8Value = DatumGetFloat8(constValue);
 	float4		float4Value = (float4) float8Value;
+	char	   *opname = get_opname(opExpr->opno);
 
 	if (isinf(float4Value))
 		/* can only downcast if the value is within float4 range */
 		return node;
+
+	if ((float8) float4Value != float8Value)
+	{
+		/*
+		 * No float4 equals the Const, so = and <> can't downcast it. An
+		 * ordering comparison can: x > c and x <= c select the same float4
+		 * values as x > b and x <= b, with b the nearest float4 below c, and
+		 * x >= c and x < c the same as x >= a and x < a, with a the nearest
+		 * float4 above c.
+		 */
+		char	   *columnOpname = opname;
+		bool		useBelow;
+
+		if (leftNeedsDownCast)
+			columnOpname = get_opname(get_commutator(opExpr->opno));
+
+		if (columnOpname == NULL)
+			return node;
+		else if (strcmp(columnOpname, ">") == 0 || strcmp(columnOpname, "<=") == 0)
+			useBelow = true;
+		else if (strcmp(columnOpname, ">=") == 0 || strcmp(columnOpname, "<") == 0)
+			useBelow = false;
+		else
+			return node;
+
+		if (useBelow != (float4Value < float8Value))
+			float4Value = nextafterf(float4Value, useBelow ? -INFINITY : INFINITY);
+	}
 
 	/*
 	 * Create a new Const for the down-casted value.
@@ -4037,7 +4125,6 @@ DowncastFloatConstInOpExpr(Node *node)
 	 * We must also lookup an equivalent operator based on the new types as to
 	 * not confuse the deparser.
 	 */
-	char	   *opname = get_opname(opExpr->opno);
 	Oid			newOpNo = OpernameGetOprid(list_make1(makeString(opname)),
 										   FLOAT4OID, FLOAT4OID);
 
