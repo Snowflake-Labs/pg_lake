@@ -164,10 +164,14 @@ Deletes files left behind by writes that did not commit, and returns their paths
 
 ```sql
 map_type.create(keytype regtype, valtype regtype, typname text DEFAULT NULL) RETURNS regtype
+map_type.create(keytype regtype, valtype regtype, typname text, keytypmod int, valtypmod int) RETURNS regtype
 ```
 
 Creates a map type with the given key and value types, for use in columns that map to Iceberg
-and Parquet maps. See the [pg_map documentation](https://github.com/Snowflake-Labs/pg_lake/blob/main/pg_map/README.md).
+and Parquet maps. `regtype` drops type modifiers, so the second form takes them as `keytypmod`
+and `valtypmod`, as in `pg_attribute.atttypmod`, with -1 for none. A modifier becomes part of the
+type name, such as `map_type.key_text_val_numeric_10_2` for `numeric(10,2)` values. See the
+[pg_map documentation](https://github.com/Snowflake-Labs/pg_lake/blob/main/pg_map/README.md).
 Requires superuser by default.
 
 ### lake.version

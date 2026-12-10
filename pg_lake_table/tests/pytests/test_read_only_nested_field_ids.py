@@ -345,6 +345,68 @@ def test_decimal_fields_in_a_struct_and_a_list_of_structs(rest_namespace):
     ]
 
 
+def test_decimal_keys_and_values_in_maps(rest_namespace):
+    """The type made for a map keeps the precision and scale of a decimal key
+    and value, also for a map in a struct, so the column matches the catalog's
+    schema."""
+    namespace, catalog, pg_conn = rest_namespace
+    table = catalog.create_table(
+        f"{namespace}.t",
+        schema=Schema(
+            id_field(),
+            NestedField(
+                2,
+                "m",
+                MapType(3, StringType(), 4, DecimalType(10, 2), False),
+                required=False,
+            ),
+            NestedField(
+                5,
+                "s",
+                StructType(
+                    NestedField(
+                        6,
+                        "m",
+                        MapType(7, StringType(), 8, DecimalType(10, 2), False),
+                        required=False,
+                    )
+                ),
+                required=False,
+            ),
+            NestedField(
+                9,
+                "dm",
+                MapType(10, DecimalType(5, 1), 11, DecimalType(12, 4), False),
+                required=False,
+            ),
+        ),
+    )
+    table.append(
+        rows(
+            table,
+            [
+                {
+                    "id": 1,
+                    "m": [("a", Decimal("1.25"))],
+                    "s": {"m": [("b", Decimal("2.50"))]},
+                    "dm": [(Decimal("1.5"), Decimal("3.1416"))],
+                }
+            ],
+        )
+    )
+    create_pg_table(namespace, pg_conn)
+
+    assert (
+        run_query(
+            f"""SELECT map_type.extract(m, 'a'), map_type.extract((s).m, 'b'),
+                   (dm[1]).key, (dm[1]).val
+            FROM "{namespace}".t""",
+            pg_conn,
+        )
+        == [[Decimal("1.25"), Decimal("2.50"), Decimal("1.5"), Decimal("3.1416")]]
+    )
+
+
 @pytest.fixture
 def rest_namespace(
     installcheck, pg_conn, s3, polaris_session, set_polaris_gucs, with_default_location

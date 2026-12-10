@@ -33,9 +33,12 @@ The create function not only creates the type, it also creates all the functions
 
 For example, for the `map_type.key_text_val_integer` type, a function `map_type.extract(map key_text_val_integer, key text)` returning `integer` will also be created.
 
+A `regtype` argument has no type modifier, so `map_type.create('text', 'numeric(10,2)')` makes a map of plain `numeric` values. To keep a modifier, pass the key and value modifiers as the fourth and fifth arguments, as in `pg_attribute.atttypmod`, with -1 for none. The modifier becomes part of the type name, such as `map_type.key_text_val_numeric_10_2`.
+
 ## Functions
 
-* `map_type.create(keytype text, valuetype text)` returns `boolean` creates a new map type and all other supporting functions for that type.
+* `map_type.create(keytype regtype, valuetype regtype, typname text DEFAULT NULL)` returns `regtype` creates a new map type and all other supporting functions for that type.
+* `map_type.create(keytype regtype, valuetype regtype, typname text, keytypmod int, valtypmod int)` returns `regtype` does the same for key and value types with type modifiers.
 * `map_type.extract(maptype, keytype)` returns `valuetype` allows you to pull a value out of a map using a key.
 * `map_type.cardinality(maptype)` returns `integer` returns the size of the map (or the number of entries in the map).
 * `map_type.entries(maptype)` returns a set of key and value pairs
