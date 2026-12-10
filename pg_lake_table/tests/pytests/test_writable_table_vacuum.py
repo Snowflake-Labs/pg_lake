@@ -618,6 +618,388 @@ def test_vacuum_compaction_summary_resolved_rows(s3, pg_conn, extension):
     pg_conn.autocommit = False
 
 
+def test_vacuum_compaction_failed_round(s3, pg_conn, extension, installcheck):
+    """A compaction round that cannot read an input file is rolled back: the
+    summary must not report it, and the demoted error must name the table."""
+    location = f"s3://{TEST_BUCKET}/test_vacuum_compaction_failed_round/"
+
+    pg_conn.autocommit = True
+
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_compaction_failed_round (
+            id int,
+            value text
+        )
+        USING pg_lake_iceberg
+        WITH (location = '{location}', autovacuum_enabled = 'false');
+        INSERT INTO test_vacuum_compaction_failed_round VALUES (1, 'hello');
+        INSERT INTO test_vacuum_compaction_failed_round VALUES (2, 'world');
+        SET pg_lake_table.vacuum_compact_min_input_files TO 1;
+        SET client_min_messages TO LOG;
+    """,
+        pg_conn,
+    )
+
+    # pgduck_server keeps a cached copy of the files it writes, so drop that
+    # too, or the read would still succeed
+    path = run_query(
+        """
+        SELECT path FROM lake_table.files
+        WHERE table_name = 'test_vacuum_compaction_failed_round'::regclass
+        ORDER BY updated_time LIMIT 1
+    """,
+        pg_conn,
+    )[0][0]
+    s3.delete_object(Bucket=TEST_BUCKET, Key=path.removeprefix(f"s3://{TEST_BUCKET}/"))
+    run_query(f"SELECT lake_file_cache.remove('{path}')", pg_conn)
+
+    pg_conn.notices.clear()
+    offset = None if installcheck else server_log_offset()
+
+    run_command("VACUUM test_vacuum_compaction_failed_round;", pg_conn)
+
+    summary_lines = [
+        line for line in pg_conn.notices if "compacted iceberg table" in line
+    ]
+    assert summary_lines == [], f"failed round reported as compacted: {summary_lines}"
+
+    assert any(
+        line.startswith("WARNING") and path in line for line in pg_conn.notices
+    ), pg_conn.notices
+
+    # clients show the context of errors only, so look for it in the server log
+    if offset is not None:
+        with open(f"{server_params.PG_DIR}/logfile") as f:
+            f.seek(offset)
+            server_log = f.read()
+
+        assert (
+            "CONTEXT:  compacting iceberg table public.test_vacuum_compaction_failed_round"
+            in server_log
+        )
+
+    file_count = run_query(
+        """
+        SELECT count(*) FROM lake_table.files
+        WHERE table_name = 'test_vacuum_compaction_failed_round'::regclass
+    """,
+        pg_conn,
+    )[0][0]
+    assert file_count == 2
+
+    run_command(
+        f"""
+        RESET client_min_messages;
+        RESET pg_lake_table.vacuum_compact_min_input_files;
+        DROP TABLE test_vacuum_compaction_failed_round;
+    """,
+        pg_conn,
+    )
+
+    pg_conn.autocommit = False
+
+
+def test_vacuum_compaction_summary_after_failed_round(
+    s3, pg_conn, superuser_conn, extension
+):
+    """When a round fails after an earlier round of the same VACUUM succeeded,
+    the summary reports the successful round only."""
+    location = f"s3://{TEST_BUCKET}/test_vacuum_compaction_summary_after_failed_round/"
+
+    pg_conn.autocommit = True
+
+    # partition 1 has the most candidates, so the first round compacts it, and
+    # the second round fails on an unreadable file in partition 2
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_compaction_mixed_rounds (p int, value text)
+        USING pg_lake_iceberg
+        WITH (location = '{location}', partition_by = 'p', autovacuum_enabled = 'false');
+        INSERT INTO test_vacuum_compaction_mixed_rounds VALUES (1, 'a');
+        INSERT INTO test_vacuum_compaction_mixed_rounds VALUES (1, 'b');
+        INSERT INTO test_vacuum_compaction_mixed_rounds VALUES (1, 'c');
+        INSERT INTO test_vacuum_compaction_mixed_rounds VALUES (2, 'd');
+        INSERT INTO test_vacuum_compaction_mixed_rounds VALUES (2, 'e');
+        SET pg_lake_table.vacuum_compact_min_input_files TO 1;
+        SET client_min_messages TO LOG;
+    """,
+        pg_conn,
+    )
+
+    path = run_query(
+        """
+        SELECT f.path
+        FROM lake_table.files f
+        JOIN lake_table.data_file_partition_values v USING (table_name, id)
+        WHERE f.table_name = 'test_vacuum_compaction_mixed_rounds'::regclass
+          AND v.value = '2'
+        ORDER BY f.id LIMIT 1
+    """,
+        superuser_conn,
+    )[0][0]
+    superuser_conn.rollback()
+    s3.delete_object(Bucket=TEST_BUCKET, Key=path.removeprefix(f"s3://{TEST_BUCKET}/"))
+    run_query(f"SELECT lake_file_cache.remove('{path}')", pg_conn)
+
+    pg_conn.notices.clear()
+
+    run_command("VACUUM test_vacuum_compaction_mixed_rounds;", pg_conn)
+
+    assert any(
+        line.startswith("WARNING") and path in line for line in pg_conn.notices
+    ), pg_conn.notices
+
+    summary_lines = [
+        line for line in pg_conn.notices if "compacted iceberg table" in line
+    ]
+    assert len(summary_lines) == 1, summary_lines
+
+    m = re.search(
+        r"rewrote (\d+) files \(\d+ bytes, (\d+) rows\) "
+        r"into (\d+) files \(\d+ bytes, (\d+) rows\); "
+        r"table is now \d+ bytes across (\d+) files",
+        summary_lines[0],
+    )
+    assert m is not None, summary_lines[0]
+    assert [int(g) for g in m.groups()] == [3, 3, 1, 3, 3]
+
+    run_command(
+        f"""
+        RESET client_min_messages;
+        RESET pg_lake_table.vacuum_compact_min_input_files;
+        DROP TABLE test_vacuum_compaction_mixed_rounds;
+    """,
+        pg_conn,
+    )
+
+    pg_conn.autocommit = False
+
+
+def make_partition_file_unreadable(s3, pg_conn, superuser_conn, table_name, value):
+    """Remove one data file of the partition from storage and return its path."""
+    path = run_query(
+        f"""
+        SELECT f.path
+        FROM lake_table.files f
+        JOIN lake_table.data_file_partition_values v USING (table_name, id)
+        WHERE f.table_name = '{table_name}'::regclass AND v.value = '{value}'
+        ORDER BY f.id LIMIT 1
+    """,
+        superuser_conn,
+    )[0][0]
+    superuser_conn.rollback()
+    s3.delete_object(Bucket=TEST_BUCKET, Key=path.removeprefix(f"s3://{TEST_BUCKET}/"))
+
+    # pgduck_server keeps a cached copy of the files it writes
+    run_query(f"SELECT lake_file_cache.remove('{path}')", pg_conn)
+    return path
+
+
+def files_per_partition(superuser_conn, table_name):
+    rows = run_query(
+        f"""
+        SELECT v.value, count(*)
+        FROM lake_table.files f
+        JOIN lake_table.data_file_partition_values v USING (table_name, id)
+        WHERE f.table_name = '{table_name}'::regclass
+        GROUP BY v.value ORDER BY v.value
+    """,
+        superuser_conn,
+    )
+    superuser_conn.rollback()
+    return [tuple(row) for row in rows]
+
+
+def test_vacuum_compaction_skips_failed_partition(
+    s3, pg_conn, superuser_conn, extension
+):
+    """A round that fails on one partition does not keep VACUUM from
+    compacting the other partitions."""
+    location = f"s3://{TEST_BUCKET}/test_vacuum_compaction_skips_failed_partition/"
+
+    pg_conn.autocommit = True
+
+    # partition 1 has the most candidates, so the first round picks it
+    files = {1: 3, 2: 2, 3: 2}
+    inserts = "".join(
+        f"INSERT INTO test_vacuum_compaction_skip VALUES ({p}, 'x');"
+        for p, n in files.items()
+        for _ in range(n)
+    )
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_compaction_skip (p int, value text)
+        USING pg_lake_iceberg
+        WITH (location = '{location}', partition_by = 'p', autovacuum_enabled = 'false');
+        {inserts}
+        SET pg_lake_table.vacuum_compact_min_input_files TO 1;
+        SET client_min_messages TO LOG;
+    """,
+        pg_conn,
+    )
+
+    path = make_partition_file_unreadable(
+        s3, pg_conn, superuser_conn, "test_vacuum_compaction_skip", "1"
+    )
+
+    pg_conn.notices.clear()
+
+    run_command("VACUUM test_vacuum_compaction_skip;", pg_conn)
+
+    warnings = [line for line in pg_conn.notices if line.startswith("WARNING")]
+    assert len(warnings) == 1 and path in warnings[0], pg_conn.notices
+
+    assert files_per_partition(superuser_conn, "test_vacuum_compaction_skip") == [
+        ("1", 3),
+        ("2", 1),
+        ("3", 1),
+    ]
+
+    run_command(
+        f"""
+        RESET client_min_messages;
+        RESET pg_lake_table.vacuum_compact_min_input_files;
+        DROP TABLE test_vacuum_compaction_skip;
+    """,
+        pg_conn,
+    )
+
+    pg_conn.autocommit = False
+
+
+def test_vacuum_compaction_skips_every_failed_partition(
+    s3, pg_conn, superuser_conn, extension
+):
+    """Failed partitions do not keep VACUUM from compacting the rest, even
+    when they have the most candidates and every VACUUM picks them first."""
+    location = (
+        f"s3://{TEST_BUCKET}/test_vacuum_compaction_skips_every_failed_partition/"
+    )
+
+    pg_conn.autocommit = True
+
+    # partitions 1 to 3 have the most candidates, so the first three rounds
+    # pick them, and partition 4 comes fourth
+    files = {1: 5, 2: 4, 3: 3, 4: 2}
+    inserts = "".join(
+        f"INSERT INTO test_vacuum_compaction_skip_all VALUES ({p}, 'x');"
+        for p, n in files.items()
+        for _ in range(n)
+    )
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_compaction_skip_all (p int, value text)
+        USING pg_lake_iceberg
+        WITH (location = '{location}', partition_by = 'p', autovacuum_enabled = 'false');
+        {inserts}
+        SET pg_lake_table.vacuum_compact_min_input_files TO 1;
+        SET client_min_messages TO LOG;
+    """,
+        pg_conn,
+    )
+
+    paths = [
+        make_partition_file_unreadable(
+            s3, pg_conn, superuser_conn, "test_vacuum_compaction_skip_all", str(p)
+        )
+        for p in (1, 2, 3)
+    ]
+
+    pg_conn.notices.clear()
+
+    run_command("VACUUM test_vacuum_compaction_skip_all;", pg_conn)
+
+    warnings = [line for line in pg_conn.notices if line.startswith("WARNING")]
+    assert len(warnings) == 3, pg_conn.notices
+    for path in paths:
+        assert any(path in line for line in warnings), (path, warnings)
+
+    assert files_per_partition(superuser_conn, "test_vacuum_compaction_skip_all") == [
+        ("1", 5),
+        ("2", 4),
+        ("3", 3),
+        ("4", 1),
+    ]
+
+    run_command(
+        f"""
+        RESET client_min_messages;
+        RESET pg_lake_table.vacuum_compact_min_input_files;
+        DROP TABLE test_vacuum_compaction_skip_all;
+    """,
+        pg_conn,
+    )
+
+    pg_conn.autocommit = False
+
+
+@pytest.mark.parametrize(
+    "point", ["compact-files-before-compact", "compact-files-after-compact"]
+)
+def test_vacuum_compaction_stops_on_failure_outside_partition(
+    pg_conn, superuser_conn, extension, create_injection_extension, point
+):
+    """A round that fails before it picks a partition, or after it compacted
+    one, stops compaction instead of moving on to the next partition, where it
+    would fail the same way."""
+
+    # injection points only supported with 17+; asking pg_conn would leave it
+    # in a transaction, where autocommit cannot be turned on
+    if get_pg_version_num(superuser_conn) < 170000:
+        return
+
+    location = f"s3://{TEST_BUCKET}/test_vacuum_compaction_stops_on_failure/{point}/"
+
+    pg_conn.autocommit = True
+
+    files = {1: 3, 2: 2, 3: 2}
+    inserts = "".join(
+        f"INSERT INTO test_vacuum_compaction_stop VALUES ({p}, 'x');"
+        for p, n in files.items()
+        for _ in range(n)
+    )
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_compaction_stop (p int, value text)
+        USING pg_lake_iceberg
+        WITH (location = '{location}', partition_by = 'p', autovacuum_enabled = 'false');
+        {inserts}
+        SET pg_lake_table.vacuum_compact_min_input_files TO 1;
+        SET client_min_messages TO LOG;
+        SELECT public.injection_points_set_local();
+        SELECT public.injection_points_attach('{point}', 'error');
+    """,
+        pg_conn,
+    )
+
+    pg_conn.notices.clear()
+
+    run_command("VACUUM test_vacuum_compaction_stop;", pg_conn)
+
+    run_command(f"SELECT public.injection_points_detach('{point}')", pg_conn)
+
+    warnings = [line for line in pg_conn.notices if line.startswith("WARNING")]
+    assert len(warnings) == 1 and point in warnings[0], pg_conn.notices
+
+    assert files_per_partition(superuser_conn, "test_vacuum_compaction_stop") == [
+        ("1", 3),
+        ("2", 2),
+        ("3", 2),
+    ]
+
+    run_command(
+        f"""
+        RESET client_min_messages;
+        RESET pg_lake_table.vacuum_compact_min_input_files;
+        DROP TABLE test_vacuum_compaction_stop;
+    """,
+        pg_conn,
+    )
+
+    pg_conn.autocommit = False
+
+
 def test_autovacuum_compaction_summary_log(s3, pg_conn, extension, installcheck):
     """The compaction summary must also be emitted on the autovacuum worker
     path.  The worker has no portal or active snapshot, so the summary's
@@ -1856,6 +2238,80 @@ def test_target_row_group_size(pg_conn, duckdb_conn, extension, tmp_path):
     assert row_groups_2mb > row_groups_128mb > row_groups_default
 
     pg_conn.rollback()
+
+
+def test_vacuum_compacts_oldest_files_first(s3, superuser_conn, extension):
+    """A compaction round that cannot take every eligible file takes the
+    oldest ones."""
+    location = f"s3://{TEST_BUCKET}/test_vacuum_compacts_oldest_files_first/"
+
+    superuser_conn.autocommit = True
+
+    run_command(
+        f"""
+        CREATE TABLE test_vacuum_oldest_first (id int, value text)
+        USING pg_lake_iceberg
+        WITH (location = '{location}', autovacuum_enabled = 'false');
+    """,
+        superuser_conn,
+    )
+
+    for i in range(15):
+        run_command(
+            f"""
+            INSERT INTO test_vacuum_oldest_first
+            SELECT g, md5(g::text) FROM generate_series({i * 10000 + 1}, {(i + 1) * 10000}) g;
+        """,
+            superuser_conn,
+        )
+
+    files_before = run_query(
+        """
+        SELECT path FROM lake_table.files
+        WHERE table_name = 'test_vacuum_oldest_first'::regclass
+        ORDER BY updated_time, id
+    """,
+        superuser_conn,
+    )
+    paths_before = [row[0] for row in files_before]
+    assert len(paths_before) == 15
+
+    # with a 1MB target a round stops once its inputs pass 0.75MB, which
+    # these files reach well before all 15 are taken
+    run_command(
+        """
+        SET pg_lake_table.target_file_size_mb TO 1;
+        SET pg_lake_table.max_compactions_per_vacuum TO 1;
+    """,
+        superuser_conn,
+    )
+    run_command("VACUUM test_vacuum_oldest_first;", superuser_conn)
+
+    paths_after = {
+        row[0]
+        for row in run_query(
+            """
+            SELECT path FROM lake_table.files
+            WHERE table_name = 'test_vacuum_oldest_first'::regclass
+        """,
+            superuser_conn,
+        )
+    }
+    removed = [path for path in paths_before if path not in paths_after]
+
+    assert 1 < len(removed) < len(paths_before), f"removed {len(removed)} files"
+    assert removed == paths_before[: len(removed)]
+
+    run_command(
+        """
+        RESET pg_lake_table.target_file_size_mb;
+        RESET pg_lake_table.max_compactions_per_vacuum;
+        DROP TABLE test_vacuum_oldest_first;
+    """,
+        superuser_conn,
+    )
+
+    superuser_conn.autocommit = False
 
 
 def get_table_options(table_type):
