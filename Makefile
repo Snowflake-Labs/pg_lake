@@ -209,11 +209,8 @@ installcheck-pg_extension_updater:
 check-duckdb_pglake:
 	# test jobs check out the repo without submodules
 	git submodule update --init --depth 1 duckdb_pglake/duckdb
-	git -C duckdb_pglake/duckdb checkout -f .
-	rm -f duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp
-	git -C duckdb_pglake/duckdb apply --ignore-whitespace ../patches/duckdb/brotli-1.1.1-block-switch-cve.patch
 	@set -e; test_runner=$$(mktemp /tmp/duckdb-pglake-brotli-test.XXXXXX); \
-	trap 'rm -f "$$test_runner"; git -C duckdb_pglake/duckdb checkout -f .; rm -f duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp' EXIT; \
+	trap 'rm -f "$$test_runner"' EXIT; \
 	$(CXX) -O2 -std=c++14 \
 		-I duckdb_pglake/duckdb/third_party/catch \
 		-I duckdb_pglake/duckdb/third_party/brotli/include \
@@ -221,7 +218,7 @@ check-duckdb_pglake:
 		-I duckdb_pglake/duckdb/third_party/brotli/dec \
 		-o $$test_runner \
 		duckdb_pglake/test/brotli_test_main.cpp \
-		duckdb_pglake/duckdb/test/common/test_brotli_invalid_block_switch.cpp \
+		duckdb_pglake/test/test_brotli_invalid_block_switch.cpp \
 		duckdb_pglake/duckdb/third_party/brotli/common/*.cpp \
 		duckdb_pglake/duckdb/third_party/brotli/dec/*.cpp; \
 	$$test_runner '[brotli]' --reporter compact

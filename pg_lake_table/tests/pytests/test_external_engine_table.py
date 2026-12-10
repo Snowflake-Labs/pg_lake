@@ -1274,7 +1274,7 @@ def test_columns_are_cast_to_declared_types(
         # DuckDB, so the filter is applied by the scan of the engine table
         plan = explain("SELECT label FROM ext_engine.events WHERE id = 7", pg_conn)
         assert "CAST(id AS INTEGER) AS id" in plan
-        assert "Filters: id=7" in plan
+        assert "Filters: (id = 7)" in plan
 
         # numeric without a precision has no exact DuckDB type and is not cast
         plan = explain("SELECT amount FROM ext_engine.unbounded WHERE id = 3", pg_conn)
@@ -1678,7 +1678,7 @@ def test_explain(pg_conn, engine_server):
 
     # the engine explains its part of the query
     assert "SEQ_SCAN" in plan
-    assert "Filters: amount>140.0" in plan
+    assert "Filters: (amount > 140.0)" in plan
 
     result = run_query(f"EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) {query}", pg_conn)
     assert find_key_in_json(result[0][0], "Server") == "ext_engine"

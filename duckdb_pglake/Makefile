@@ -21,7 +21,7 @@ EXT_FLAGS+=-DDUCKDB_CAPABILITIES="httplib;loadable_extensions"
 # and without one it reports a -dev version and installs extensions (like
 # spatial) by commit hash, which extensions.duckdb.org does not serve for
 # releases. It has to match the tag duckdb/ is checked out at.
-DUCKDB_VERSION=2.0.0
+DUCKDB_VERSION=2.0.1
 
 # We install libduckdb.so into the postgres direcotry
 PG_CONFIG ?= pg_config

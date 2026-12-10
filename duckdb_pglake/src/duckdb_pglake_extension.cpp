@@ -1020,9 +1020,11 @@ static void LoadInternal(ExtensionLoader &loader) {
 	loader.RegisterFunction(base64_encode_function);
 
 	auto base64_decode_function = ScalarFunction("base64_decode_pg", {LogicalType::VARCHAR}, LogicalType::BLOB, Base64DecodePG);
+	base64_decode_function.SetFallible();
 	loader.RegisterFunction(base64_decode_function);
 
 	auto hex_decode_function = ScalarFunction("hex_decode_pg", {LogicalType::VARCHAR}, LogicalType::BLOB, HexDecodePG);
+	hex_decode_function.SetFallible();
 	loader.RegisterFunction(hex_decode_function);
 
 	auto uuid_extract_timestamp_function = ScalarFunction("uuid_extract_timestamp_pg", {LogicalType::UUID, LogicalType::INTEGER}, LogicalType::TIMESTAMP_TZ, UuidExtractTimestampPG);

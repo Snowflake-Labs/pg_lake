@@ -1,0 +1,16 @@
+diff --git a/extension/icu/icu-timezone.cpp b/extension/icu/icu-timezone.cpp
+index 5a80154af25..9059ed9d4a5 100644
+--- a/extension/icu/icu-timezone.cpp
++++ b/extension/icu/icu-timezone.cpp
+@@ -651,8 +651,9 @@ void ICUToTimeTZ::AddCasts(ExtensionLoader &loader) {
+ 	const auto implicit_cost = CastRules::ImplicitCast(LogicalType::TIMESTAMP_TZ, LogicalType::TIME_TZ);
+ 	loader.RegisterCastFunction(LogicalType::TIMESTAMP_TZ, LogicalType::TIME_TZ, BindCastToTimeTZ, implicit_cost);
+ 
+-	const auto time_implicit_cost = CastRules::ImplicitCast(LogicalType::TIME, LogicalType::TIME_TZ);
+-	loader.RegisterCastFunction(LogicalType::TIME, LogicalType::TIME_TZ, BindCastFromTime, time_implicit_cost);
++	// pg_lake: TIME -> TIMETZ keeps the built-in cast, which gives the time the offset +00, rather than the offset
++	// of the session TimeZone. Iceberg stores a timetz as a TIME normalized to UTC, and pg_lake reads it back by
++	// casting to TIMETZ while pgduck_server runs in the session TimeZone of the Postgres client.
+ }
+ 
+ struct ICUTimeZoneFunc : public ICUDateFunc {

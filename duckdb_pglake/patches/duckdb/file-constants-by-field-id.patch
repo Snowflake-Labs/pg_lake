@@ -1,25 +1,27 @@
 diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
-index bbeeec3096d..1e3ba74a9f8 100644
+index 685ff1e3e41..df583011194 100644
 --- a/src/common/multi_file/multi_file_reader.cpp
 +++ b/src/common/multi_file/multi_file_reader.cpp
-@@ -2,6 +2,7 @@
+@@ -5,6 +5,7 @@
+ #include "duckdb/storage/statistics/list_stats.hpp"
  
  #include "duckdb/common/exception.hpp"
- #include "duckdb/common/hive_partitioning.hpp"
 +#include "duckdb/common/operator/cast_operators.hpp"
+ #include "duckdb/common/hive_partitioning.hpp"
  #include "duckdb/common/types.hpp"
  #include "duckdb/common/types/value.hpp"
- #include "duckdb/function/function_set.hpp"
-@@ -90,6 +91,7 @@ void MultiFileReader::AddParameters(TableFunction &table_function) {
- 	table_function.named_parameters["union_by_name"] = LogicalType::BOOLEAN;
- 	table_function.named_parameters["hive_types"] = LogicalType::ANY;
- 	table_function.named_parameters["hive_types_autocast"] = LogicalType::BOOLEAN;
-+	table_function.named_parameters["file_constants"] = LogicalType::ANY;
- }
- 
- vector<string> MultiFileReader::ParsePaths(const Value &input) {
-@@ -131,6 +133,66 @@ shared_ptr<MultiFileList> MultiFileReader::CreateFileList(ClientContext &context
- 	return CreateFileList(context, paths, glob_input);
+@@ -130,7 +131,8 @@ void MultiFileReader::AddParameters(TableFunction &table_function, MultiFilePara
+ 			    .Add("hive_types_autocast", LogicalType::BOOLEAN)
+ 			    .Add("schema", LogicalTypeId::ANY)
+ 			    .Add("file_row_number", LogicalType::BOOLEAN)
+-			    .Add("column_statistics", LogicalTypeId::ANY);
++			    .Add("column_statistics", LogicalTypeId::ANY)
++		    .Add("file_constants", LogicalType::ANY);
+ 		}
+ 		options.Add("allow_empty", LogicalType::BOOLEAN);
+ 	};
+@@ -502,6 +504,66 @@ bool MultiFileReader::ParseCopyOption(const Identifier &key, const vector<Value>
+ 	return true;
  }
  
 +static string UnescapeFileConstant(const string &text) {
@@ -82,26 +84,26 @@ index bbeeec3096d..1e3ba74a9f8 100644
 +	return Value::LIST(entry_type, std::move(entries));
 +}
 +
- bool MultiFileReader::ParseOption(const string &key, const Value &val, MultiFileOptions &options,
+ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, MultiFileOptions &options,
                                    ClientContext &context) {
- 	auto loption = StringUtil::Lower(key);
-@@ -189,6 +251,14 @@ bool MultiFileReader::ParseOption(const string &key, const Value &val, MultiFile
- 			options.hive_types_schema[name] = transformed_type;
+ 	if (key == "filename") {
+@@ -536,6 +598,14 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
+ 			throw InvalidInputException("Cannot use NULL as argument for %s", key);
  		}
- 		D_ASSERT(!options.hive_types_schema.empty());
-+	} else if (loption == "file_constants") {
+ 		options.allow_empty = BooleanValue::Get(val);
++	} else if (key == "file_constants") {
 +		if (val.IsNull() || val.type().id() != LogicalTypeId::VARCHAR) {
 +			throw InvalidInputException("'file_constants' only accepts a VARCHAR, but '%s' was provided",
 +			                            val.type().ToString());
 +		}
 +		// kept in custom_options so that the layout of MultiFileOptions, which
 +		// extensions built separately share, does not change
-+		options.custom_options[loption] = ParseFileConstants(StringValue::Get(val));
- 	} else {
- 		return false;
- 	}
-@@ -291,6 +361,33 @@ void MultiFileReader::GetVirtualColumns(ClientContext &context, MultiFileReaderB
- 	result.insert(make_pair(COLUMN_IDENTIFIER_EMPTY, TableColumn("", LogicalType::BOOLEAN)));
++		options.custom_options["file_constants"] = ParseFileConstants(StringValue::Get(val));
+ 	} else if (key == "column_statistics") {
+ 		options.SetColumnStatistics(key, val);
+ 	} else if (key == "maximum_sample_files") {
+@@ -803,6 +873,33 @@ static bool TryResolvePreOpenConstant(column_t column_id, const string &file_pat
+ 	return true;
  }
  
 +// Look the value of field_id in file up in the entries ParseFileConstants
@@ -134,9 +136,9 @@ index bbeeec3096d..1e3ba74a9f8 100644
  void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const MultiFileOptions &file_options,
                                     const MultiFileReaderBindData &options,
                                     const vector<MultiFileColumnDefinition> &global_columns,
-@@ -341,6 +438,19 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
- 				continue;
- 			}
+@@ -837,6 +934,19 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+ 		if (IsVirtualColumn(column_id)) {
+ 			continue;
  		}
 +		auto file_constants = file_options.custom_options.find("file_constants");
 +		if (file_constants != file_options.custom_options.end() &&
@@ -151,6 +153,6 @@ index bbeeec3096d..1e3ba74a9f8 100644
 +				continue;
 +			}
 +		}
- 		if (file_options.union_by_name) {
+ 		if (missing_columns_are_null) {
  			auto &column = global_columns[column_id];
  			auto &name = column.name;
