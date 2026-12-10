@@ -74,11 +74,11 @@ static char *BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan,
 static char *BuildExternalEngineTableQuery(Oid relationId);
 static const char *GetExternalEngineColumnCastType(Oid typeId, int32 typeMod);
 static void EnsureServerType(Oid relationId);
-static void AppendEqualityReadGroups(StringInfo command, List *groups,
-									 int start, int count, List *positionDeletePaths,
-									 TupleDesc dataDesc, TupleDesc projection,
-									 List *options, DataFileSchema * schema);
-static char *FileScanConstantsArgument(List *fileScans);
+static char *ProjectEqualityDeleteRead(PgLakeTableScan * tableScan,
+									   List *positionDeletePaths,
+									   CopyDataCompression compression,
+									   TupleDesc projection, List *options,
+									   DataFileSchema * schema);
 
 
 /*
@@ -255,24 +255,19 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 			tableScan->equalityDeleteFilesValidated = true;
 		}
 
-		/*
-		 * A child projection can omit delete keys; read the full child
-		 * schema.
-		 */
-		Relation	dataRelation = RelationIdGetRelation(relationId);
-		TupleDesc	dataDesc = CreateTupleDescCopy(RelationGetDescr(dataRelation));
-
-		RelationClose(dataRelation);
-		StringInfo	query = makeStringInfo();
-
-		AppendEqualityReadGroups(query, tableScan->equalityDeleteReadGroups,
-								 0, list_length(tableScan->equalityDeleteReadGroups),
-								 positionDeletePaths, dataDesc, readTupleDesc, options, schema);
-		readCall = query->data;
-		FreeTupleDesc(dataDesc);
+		if (projection == NULL)
+			readCall = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
+											   positionDeletePaths, compression,
+											   readTupleDesc, options, schema, NULL,
+											   readFlags);
+		else
+			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
+												 compression, projection,
+												 options, schema);
 	}
 	else
 		readCall = ReadDataSourceQuery(dataFilePaths, positionDeletePaths,
+									   NIL,
 									   format, compression, readTupleDesc, options,
 									   schema, NULL,
 									   FileScanConstantsArgument(tableScan->fileScans),
@@ -450,107 +445,46 @@ GetExternalEngineColumnCastType(Oid typeId, int32 typeMod)
 
 
 /*
- * Balance the UNION tree so parser depth grows logarithmically with groups.
- * Each data file appears once, and NOT EXISTS preserves the multiplicity of
- * surviving rows even when delete keys themselves are duplicated.
+ * ProjectEqualityDeleteRead reads a child table that has equality deletes
+ * for a parent's projection. The read alias list renames columns by
+ * position, so read the full child row and select the parent's columns by
+ * name.
  */
-static void
-AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
-						 List *positionDeletePaths, TupleDesc dataDesc,
-						 TupleDesc projection, List *options, DataFileSchema * schema)
+static char *
+ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *positionDeletePaths,
+						  CopyDataCompression compression, TupleDesc projection,
+						  List *options, DataFileSchema * schema)
 {
-	check_stack_depth();
-	if (count > 1)
-	{
-		int			leftCount = count / 2;
+	Relation	dataRelation = RelationIdGetRelation(tableScan->relationId);
+	TupleDesc	dataDesc = CreateTupleDescCopy(RelationGetDescr(dataRelation));
 
-		appendStringInfoChar(command, '(');
-		AppendEqualityReadGroups(command, groups, start, leftCount,
-								 positionDeletePaths, dataDesc, projection, options, schema);
-		appendStringInfoString(command, ") UNION ALL (");
-		AppendEqualityReadGroups(command, groups, start + leftCount, count - leftCount,
-								 positionDeletePaths, dataDesc, projection, options, schema);
-		appendStringInfoChar(command, ')');
-		return;
-	}
+	RelationClose(dataRelation);
 
-	PgLakeEqualityDeleteReadGroup *group = list_nth(groups, start);
-	ReadDataStats stats = {0, 0};
-	List	   *paths = GetFileScanPathList(group->fileScans, &stats.sourceRowCount, false);
-
-	/* Preserve Iceberg storage-to-surface conversions for non-key columns. */
-	char	   *dataQuery = ReadDataSourceQuery(paths, positionDeletePaths, DATA_FORMAT_ICEBERG,
-												DATA_COMPRESSION_INVALID, dataDesc, options,
-												schema, NULL,
-												FileScanConstantsArgument(group->fileScans),
-												&stats, 0);
-
-	appendStringInfoString(command, "SELECT ");
+	char	   *dataQuery = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
+													positionDeletePaths, compression,
+													dataDesc, options, schema, NULL, 0);
+	StringInfoData command;
 	bool		first = true;
 	bool		hasCollision = DataFileSchemaHasCaseCollision(schema);
 
+	initStringInfo(&command);
+	appendStringInfoString(&command, "SELECT ");
 	for (int i = 0; i < projection->natts; i++)
 	{
 		Form_pg_attribute attribute = TupleDescAttr(projection, i);
 
 		if (attribute->attisdropped)
 			continue;
-		appendStringInfo(command, "%sd.%s", first ? "" : ", ",
+		appendStringInfo(&command, "%sd.%s", first ? "" : ", ",
 						 duckdb_quote_identifier(DuckDBNameForColumn(schema,
 																	 NameStr(attribute->attname),
 																	 hasCollision)));
 		first = false;
 	}
-	appendStringInfo(command, " FROM (%s) AS d", dataQuery);
-	first = true;
-	foreach_ptr(PgLakeEqualityDeleteScan, deletion, group->deleteScans)
-	{
-		char	   *deleteQuery = ReadDataSourceQuery(deletion->paths, NIL, DATA_FORMAT_PARQUET,
-													  DATA_COMPRESSION_INVALID, NULL, NIL,
-													  deletion->schema, NULL, NULL,
-													  NO_STATISTICS, 0);
+	appendStringInfo(&command, " FROM (%s) AS d", dataQuery);
+	FreeTupleDesc(dataDesc);
 
-		appendStringInfo(command, "%s NOT EXISTS (SELECT 1 FROM (%s) AS e WHERE ",
-						 first ? " WHERE" : " AND", deleteQuery);
-		bool		deleteCollision = DataFileSchemaHasCaseCollision(deletion->schema);
-
-		for (size_t i = 0; i < deletion->schema->nfields; i++)
-		{
-			DataFileSchemaField *field = &deletion->schema->fields[i];
-			const char *dataName =
-				duckdb_quote_identifier(DuckDBNameForFieldId(field->name, field->id,
-															 hasCollision));
-			const char *deleteName =
-				duckdb_quote_identifier(DuckDBNameForFieldId(field->name, field->id,
-															 deleteCollision));
-
-			appendStringInfo(command, "%sd.%s IS NOT DISTINCT FROM e.%s",
-							 i == 0 ? "" : " AND ", dataName, deleteName);
-		}
-		appendStringInfoChar(command, ')');
-		first = false;
-	}
-}
-
-
-/*
- * FileScanConstantsArgument returns the file_constants argument of
- * read_parquet for the constants of the given PgLakeFileScans, or NULL if
- * they have none.
- */
-static char *
-FileScanConstantsArgument(List *fileScans)
-{
-	List	   *paths = NIL;
-	List	   *fileConstants = NIL;
-
-	foreach_ptr(PgLakeFileScan, fileScan, fileScans)
-	{
-		paths = lappend(paths, fileScan->path);
-		fileConstants = lappend(fileConstants, fileScan->constants);
-	}
-
-	return FileConstantsArgument(paths, fileConstants);
+	return command.data;
 }
 
 

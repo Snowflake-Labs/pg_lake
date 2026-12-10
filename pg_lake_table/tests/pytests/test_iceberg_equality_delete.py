@@ -471,6 +471,7 @@ def attach(pg_conn, table, columns=""):
         f"CREATE FOREIGN TABLE equality_test ({columns}) SERVER pg_lake OPTIONS (path '{path}', format 'iceberg')",
         pg_conn,
     )
+    return path
 
 
 def row_bag(rows):
@@ -702,6 +703,214 @@ def test_position_overlap_and_same_commit(s3, pg_conn, extension, delete_table):
         "EXPLAIN (ANALYZE, VERBOSE, FORMAT JSON) SELECT * FROM equality_test", pg_conn
     )
     assert int(fetch_delete_files_used(explain)) == 2
+    pg_conn.rollback()
+
+
+def test_position_and_equality_deletes_same_commit(
+    s3, pg_conn, extension, delete_table
+):
+    rows = [(1, "a", "overlap", 1), (2, "b", "position", 2), (3, "c", "keep", 3)]
+    path = delete_table.add(rows)
+    new_path = delete_table.add([(1, "a", "new", 1)], sequence=2)
+    delete_table.add([(1,)], content=2, sequence=2, equality_ids=[1])
+    delete_table.add(
+        [(str(path), 0), (str(path), 1), (str(new_path), 0)], content=1, sequence=2
+    )
+    metadata = attach(pg_conn, delete_table)
+    assert bag(pg_conn) == row_bag([rows[2]])
+    assert copy_bag(pg_conn, metadata) == row_bag([rows[2]])
+    pg_conn.rollback()
+
+
+def test_copy_partition_scoped_equality_delete(s3, pg_conn, extension, tmp_path):
+    table = DeleteTable(
+        tmp_path,
+        s3,
+        fields=FIELDS + [(5, "p", "string")],
+        specs={0: [(5, 1000, "p_identity", "identity", "string")]},
+    )
+    gone = (1, "x", "gone", 1, "a")
+    keep = (1, "x", "keep", 1, "b")
+    table.add([gone], partition={1000: "a"})
+    table.add([keep], partition={1000: "b"})
+    table.add(
+        [(1,)],
+        content=2,
+        sequence=2,
+        equality_ids=[1],
+        partition={1000: "a"},
+    )
+    metadata = attach(pg_conn, table)
+    assert bag(pg_conn) == row_bag([keep])
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text, number bigint, p text)",
+        pg_conn,
+    )
+    run_command(
+        f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+    )
+    assert bag(pg_conn, "SELECT * FROM equality_copy") == row_bag([keep])
+    pg_conn.rollback()
+
+
+def test_copy_equality_deletes_pushdown(
+    s3, superuser_conn, extension, delete_table, with_default_location
+):
+    rows = [(1, "a", "gone", 1), (2, "b", "keep", 2)]
+    delete_table.add(rows)
+    delete_table.add([(1,)], content=2, sequence=2, equality_ids=[1])
+    metadata = attach(superuser_conn, delete_table)
+    try:
+        run_command(
+            """
+            CREATE OR REPLACE FUNCTION pg_lake_last_copy_pushed_down_test()
+              RETURNS bool
+              LANGUAGE C
+            AS 'pg_lake_copy', $function$pg_lake_last_copy_pushed_down_test$function$;
+            CREATE TABLE equality_copy (id int, code text, payload text, number bigint)
+              USING iceberg;
+            """,
+            superuser_conn,
+        )
+        run_command(
+            f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')",
+            superuser_conn,
+        )
+        assert run_query(
+            "SELECT pg_lake_last_copy_pushed_down_test()", superuser_conn
+        ) == [[True]]
+        assert bag(superuser_conn, "SELECT * FROM equality_copy") == row_bag([rows[1]])
+        run_command(
+            "CREATE TABLE equality_heap (id int, code text, payload text, number bigint)",
+            superuser_conn,
+        )
+        run_command(
+            f"COPY equality_heap FROM '{metadata}' WITH (format 'iceberg')",
+            superuser_conn,
+        )
+        assert run_query(
+            "SELECT pg_lake_last_copy_pushed_down_test()", superuser_conn
+        ) == [[False]]
+        assert bag(superuser_conn, "SELECT * FROM equality_heap") == row_bag([rows[1]])
+    finally:
+        superuser_conn.rollback()
+
+
+def test_copy_footer_validation_setting(s3, pg_conn, extension, delete_table):
+    row = (1, "x", "row", 1)
+    delete_table.add([row])
+    delete_table.add(
+        [("x",)], content=2, sequence=2, equality_ids=[1], physical_ids=[2]
+    )
+    metadata = attach(pg_conn, delete_table)
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text, number bigint)",
+        pg_conn,
+    )
+
+    # Default validation rejects the missing physical key.
+    run_command("SAVEPOINT validation_setting", pg_conn)
+    with pytest.raises(Exception, match="missing or duplicated"):
+        run_command(
+            f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+        )
+    run_command("ROLLBACK TO SAVEPOINT validation_setting", pg_conn)
+
+    run_command(
+        "SET LOCAL pg_lake_table.enable_equality_delete_validation=off", pg_conn
+    )
+    run_command(
+        f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+    )
+    assert bag(pg_conn, "SELECT * FROM equality_copy") == row_bag([row])
+
+    # Re-enabling validation must reject the file on a later COPY.
+    run_command("SET LOCAL pg_lake_table.enable_equality_delete_validation=on", pg_conn)
+    with pytest.raises(Exception, match="missing or duplicated"):
+        run_command(
+            f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+        )
+    pg_conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "options,error",
+    [
+        ({"equality_ids": []}, "no equality IDs"),
+        ({"equality_ids": [1, 1]}, "duplicate equality field ID"),
+        ({"equality_ids": [999]}, "unsupported equality field ID"),
+        ({"file_format": "AVRO"}, "must use Parquet"),
+    ],
+)
+@pytest.mark.parametrize("validation", ["on", "off"])
+def test_copy_refuses_invalid_equality_deletes(
+    s3, pg_conn, extension, delete_table, options, error, validation
+):
+    """COPY raises the same planning error as the read-only table."""
+    run_command(
+        f"SET LOCAL pg_lake_table.enable_equality_delete_validation={validation}",
+        pg_conn,
+    )
+    delete_table.add([(1, "x", "keep", 1)])
+    kwargs = dict(content=2, sequence=2, equality_ids=[1])
+    kwargs.update(options)
+    width = len(kwargs.get("physical_ids", sorted(set(kwargs["equality_ids"]))))
+    delete_table.add(
+        (
+            [
+                tuple(
+                    "x" if i == 2 else 1
+                    for i in kwargs.get(
+                        "physical_ids", sorted(set(kwargs["equality_ids"]))
+                    )
+                )
+            ]
+            if width
+            else []
+        ),
+        **kwargs,
+    )
+    metadata = attach(pg_conn, delete_table)
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text, number bigint)",
+        pg_conn,
+    )
+    run_command("SAVEPOINT planning_refusal", pg_conn)
+    with pytest.raises(Exception, match=error) as table_error:
+        run_query("SELECT * FROM equality_test", pg_conn)
+    run_command("ROLLBACK TO SAVEPOINT planning_refusal", pg_conn)
+    with pytest.raises(Exception, match=error) as copy_error:
+        run_command(
+            f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+        )
+    assert copy_error.value.diag.message_primary == (
+        table_error.value.diag.message_primary
+    )
+    pg_conn.rollback()
+
+
+def test_copy_refuses_equality_schema_evolution(s3, pg_conn, extension, delete_table):
+    run_command(
+        "SET LOCAL pg_lake_table.enable_equality_delete_validation=off", pg_conn
+    )
+    delete_table.add([(1, "x", "gone", 1), (2, "y", "keep", 2)])
+    delete_table.add([(1,)], content=2, sequence=2, equality_ids=[1])
+    history = dict(
+        type="struct",
+        **{"schema-id": 1},
+        fields=[dict(id=i, name=n, type=t, required=False) for i, n, t in FIELDS],
+    )
+    history["fields"][0]["type"] = "long"
+    delete_table.histories.append(history)
+    metadata = attach(pg_conn, delete_table)
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text, number bigint)",
+        pg_conn,
+    )
+    with pytest.raises(Exception, match="unsupported schema evolution"):
+        run_command(
+            f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+        )
     pg_conn.rollback()
 
 
@@ -2093,4 +2302,69 @@ def test_disjoint_bounds_skip_unreadable_delete(
         pending.extend(node.get("Plans", []))
     assert scans and all(scan.get("Plans") for scan in scans)
     assert bag(pg_conn, query) == row_bag(rows)
+    pg_conn.rollback()
+
+
+def copy_bag(pg_conn, path):
+    """COPY the Iceberg table at path into a heap table and return its rows."""
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text, number bigint)",
+        pg_conn,
+    )
+    run_command(f"COPY equality_copy FROM '{path}' WITH (format 'iceberg')", pg_conn)
+    return bag(pg_conn, "SELECT * FROM equality_copy")
+
+
+def test_copy_applies_equality_deletes(s3, pg_conn, extension, delete_table):
+    rows = [
+        (1, None, "a", 10),
+        (None, "b", "b", 20),
+        (None, None, "c", 30),
+        (1, "b", "keep", 40),
+        (1, "b", "keep", 40),
+        (2, "c", "other", 50),
+    ]
+    delete_table.add(rows)
+    delete_table.add(
+        [(None, "b"), (None, None)], content=2, sequence=2, equality_ids=[1, 2]
+    )
+    delete_table.add([(1, None)], content=2, sequence=2, equality_ids=[1, 2])
+    delete_table.add([(2,)], content=2, sequence=2, equality_ids=[1])
+    path = attach(pg_conn, delete_table)
+    assert bag(pg_conn) == row_bag(rows[3:5])
+    assert copy_bag(pg_conn, path) == row_bag(rows[3:5])
+    pg_conn.rollback()
+
+
+def test_copy_equality_deletes_follow_sequence_numbers(
+    s3, pg_conn, extension, delete_table
+):
+    # An equality delete only applies to data files with a lower sequence
+    # number, so the row written after the delete survives.
+    delete_table.add([(7, "x", "before", 1)], sequence=1)
+    delete_table.add([(7,)], content=2, sequence=2, equality_ids=[1])
+    delete_table.add([(7, "x", "after", 2)], sequence=3)
+    path = attach(pg_conn, delete_table)
+    assert bag(pg_conn) == row_bag([(7, "x", "after", 2)])
+    assert copy_bag(pg_conn, path) == row_bag([(7, "x", "after", 2)])
+    pg_conn.rollback()
+
+
+def test_copy_omits_equality_key(s3, pg_conn, extension, delete_table):
+    rows = [(1, "a", "gone", 10), (2, "b", "keep", 20)]
+    delete_table.add(rows)
+    delete_table.add([(10,)], content=2, sequence=2, equality_ids=[4])
+    metadata = attach(pg_conn, delete_table)
+    expected = [(2, "b", "keep")]
+    assert bag(pg_conn, "SELECT id, code, payload FROM equality_test") == row_bag(
+        expected
+    )
+    run_command(
+        "CREATE TABLE equality_copy (id int, code text, payload text)",
+        pg_conn,
+    )
+    run_command(
+        f"COPY equality_copy FROM '{metadata}' WITH (format 'iceberg')", pg_conn
+    )
+    assert bag(pg_conn, "SELECT * FROM equality_copy") == row_bag(expected)
     pg_conn.rollback()

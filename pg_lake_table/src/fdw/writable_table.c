@@ -1022,6 +1022,7 @@ TryCompactDataFiles(Oid relationId, TupleDesc tupleDescriptor, List *candidates,
 	char	   *readFileQuery =
 		ReadDataSourceQuery(filePathsToCompact,
 							positionDeletes,
+							NIL,
 							DATA_FORMAT_PARQUET,
 	/* compression is not needed for reading Parquet */
 							DATA_COMPRESSION_INVALID,

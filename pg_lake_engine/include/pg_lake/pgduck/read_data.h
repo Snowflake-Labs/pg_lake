@@ -47,6 +47,17 @@ typedef struct ReadDataStats
 }			ReadDataStats;
 
 /*
+ * ReadDataEqualityDeleteScan is one equality-delete read: the key fields
+ * and the Parquet files that share them. ReadDataSourceQuery takes a list
+ * of these and drops data rows whose stored key matches a row in any of them.
+ */
+typedef struct ReadDataEqualityDeleteScan
+{
+	DataFileSchema *schema;
+	List	   *paths;
+}			ReadDataEqualityDeleteScan;
+
+/*
  * ReadRowLocationMode reflects how we want to read filename and file_row_number.
  *
  * We sometimes need to read filename and file_row_number in order to
@@ -64,6 +75,7 @@ typedef enum ReadRowLocationMode
 
 extern PGDLLEXPORT char *ReadDataSourceQuery(List *dataFilePaths,
 											 List *positionDeletePaths,
+											 List *equalityDeleteScans,
 											 CopyDataFormat sourceFormat,
 											 CopyDataCompression sourceCompression,
 											 TupleDesc expectedDesc,

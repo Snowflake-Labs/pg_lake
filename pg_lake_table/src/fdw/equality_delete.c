@@ -20,6 +20,7 @@
 #include <math.h>
 
 #include "common/hashfn.h"
+#include "miscadmin.h"
 #include "catalog/pg_type_d.h"
 #include "pg_lake/iceberg/iceberg_field.h"
 #include "nodes/bitmapset.h"
@@ -96,6 +97,10 @@ static void PrepareEqualityDeleteBounds(EqualityDeleteFile * deletion);
 static bool IntegerBoundsDisjoint(DataFile * dataFile, EqualityDeleteFile * deletion);
 static void ValidateEqualityDeleteFile(PGresult *result, PgLakeEqualityDeleteScan * scan, int startRow, int endRow);
 static bool EqualityDeleteKeyTypeMatches(const char *icebergType, const char *parquetType);
+static void AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
+									 List *positionDeletePaths, CopyDataCompression compression,
+									 TupleDesc tupleDesc, List *options, DataFileSchema * schema,
+									 DataFileSchema * columnNameSchema, int readFlags);
 
 static DataFileSchemaField *
 FindTopLevelField(DataFileSchema * schema, int id)
@@ -803,6 +808,75 @@ PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata, List *dataFiles,
 	hash_destroy(candidates);
 	hash_destroy(groups);
 	return result;
+}
+
+/*
+ * EqualityDeleteReadQuery returns the read of a snapshot that has equality
+ * deletes: one ReadDataSourceQuery per read group, with the group's equality
+ * deletes and all position deletes, joined with UNION ALL. The other
+ * arguments go to each ReadDataSourceQuery, except that TRANSMIT is added
+ * once, around the whole union.
+ */
+char *
+EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
+						CopyDataCompression compression, TupleDesc tupleDesc,
+						List *options, DataFileSchema * schema,
+						DataFileSchema * columnNameSchema, int readFlags)
+{
+	StringInfoData query;
+
+	initStringInfo(&query);
+	AppendEqualityReadGroups(&query, groups, 0, list_length(groups),
+							 positionDeletePaths, compression, tupleDesc,
+							 options, schema, columnNameSchema,
+							 readFlags & ~READ_DATA_TRANSMIT);
+
+	if ((readFlags & READ_DATA_TRANSMIT) != 0)
+		return psprintf("TRANSMIT SELECT * FROM (%s)", query.data);
+
+	return query.data;
+}
+
+/*
+ * Balance the UNION tree so parser depth grows logarithmically with groups.
+ * Each data file appears once, and NOT EXISTS preserves the multiplicity of
+ * surviving rows even when delete keys themselves are duplicated.
+ */
+static void
+AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
+						 List *positionDeletePaths, CopyDataCompression compression,
+						 TupleDesc tupleDesc, List *options, DataFileSchema * schema,
+						 DataFileSchema * columnNameSchema, int readFlags)
+{
+	check_stack_depth();
+	if (count > 1)
+	{
+		int			leftCount = count / 2;
+
+		appendStringInfoChar(command, '(');
+		AppendEqualityReadGroups(command, groups, start, leftCount,
+								 positionDeletePaths, compression, tupleDesc,
+								 options, schema, columnNameSchema, readFlags);
+		appendStringInfoString(command, ") UNION ALL (");
+		AppendEqualityReadGroups(command, groups, start + leftCount, count - leftCount,
+								 positionDeletePaths, compression, tupleDesc,
+								 options, schema, columnNameSchema, readFlags);
+		appendStringInfoChar(command, ')');
+		return;
+	}
+
+	PgLakeEqualityDeleteReadGroup *group = list_nth(groups, start);
+	ReadDataStats stats = {0, 0};
+	List	   *paths = GetFileScanPathList(group->fileScans, &stats.sourceRowCount, false);
+
+	appendStringInfoString(command,
+						   ReadDataSourceQuery(paths, positionDeletePaths,
+											   group->deleteScans,
+											   DATA_FORMAT_ICEBERG, compression,
+											   tupleDesc, options, schema,
+											   columnNameSchema,
+											   FileScanConstantsArgument(group->fileScans),
+											   &stats, readFlags));
 }
 
 /*
