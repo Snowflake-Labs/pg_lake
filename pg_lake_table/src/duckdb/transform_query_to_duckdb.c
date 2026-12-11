@@ -249,17 +249,6 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 
 	if (tableScan->equalityDeleteReadGroups != NIL)
 	{
-		/*
-		 * The equality delete read does not emit the row locations that
-		 * UPDATE and DELETE need.
-		 */
-		if (tableScan->isUpdateDelete)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("UPDATE and DELETE are not supported on table \"%s\" "
-							"because it has equality delete files",
-							get_rel_name(relationId))));
-
 		if (EnableEqualityDeleteValidation && !tableScan->equalityDeleteFilesValidated)
 		{
 			ValidateEqualityDeleteFiles(tableScan->equalityDeleteScans);
@@ -272,9 +261,23 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 											   readTupleDesc, options, schema, NULL,
 											   readFlags);
 		else
+		{
+			/*
+			 * The projected read does not emit the row locations that UPDATE
+			 * and DELETE need. They scan each inheritance child as its own
+			 * table, so they do not get here.
+			 */
+			if (tableScan->isUpdateDelete)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("UPDATE and DELETE through a parent are not supported on table \"%s\" "
+								"because it has equality delete files",
+								get_rel_name(relationId))));
+
 			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
 												 compression, projection,
 												 options, schema);
+		}
 	}
 	else
 		readCall = ReadDataSourceQuery(dataFilePaths, positionDeletePaths,
