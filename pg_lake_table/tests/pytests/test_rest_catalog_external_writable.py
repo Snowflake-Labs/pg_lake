@@ -1258,50 +1258,24 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
         rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
 
 
-def test_update_delete_rejected_with_equality_deletes(
-    rest_catalog, spark_rest_catalog, set_polaris_gucs, installcheck
-):
-    """UPDATE and DELETE cannot read the row locations of a table whose
-    snapshot has equality deletes, so they stop with an error."""
-    if installcheck:
-        pytest.skip("needs the test Polaris server and Spark")
-
-    table = rest_catalog.create_table(
-        f"{NAMESPACE}.equality_deletes",
-        schema=Schema(
-            NestedField(1, "id", IntegerType(), required=True),
-            NestedField(2, "val", StringType(), required=False),
-        ),
-    )
-    table.append(
-        pyarrow.Table.from_pylist(
-            [{"id": 1, "val": "keep"}, {"id": 2, "val": "gone"}],
-            schema=pyarrow.schema(
-                [
-                    pyarrow.field("id", pyarrow.int32(), nullable=False),
-                    pyarrow.field("val", pyarrow.string()),
-                ]
-            ),
-        )
-    )
-
-    # another engine deletes id 2 with an equality delete; the key is an
-    # int because py4j passes Python ints to Java as Integer
-    jvm = spark_rest_catalog._jvm
+def commit_equality_delete(spark, table_name, keys):
+    """Commit an equality delete on id for the given keys, as another engine
+    would. The table's id is an int, because py4j passes Python ints to Java
+    as Integer."""
+    jvm = spark._jvm
     iceberg = jvm.org.apache.iceberg
     spark_table = iceberg.spark.Spark3Util.loadIcebergTable(
-        spark_rest_catalog._jsparkSession,
-        f"{server_params.SPARK_REST_CATALOG}.{NAMESPACE}.equality_deletes",
+        spark._jsparkSession, f"{server_params.SPARK_REST_CATALOG}.{table_name}"
     )
     names = jvm.java.util.ArrayList()
     names.add("id")
-    keys = spark_table.schema().select(names)
-    ids = spark_rest_catalog.sparkContext._gateway.new_array(jvm.int, 1)
-    ids[0] = 1
+    key_schema = spark_table.schema().select(names)
+    ids = spark.sparkContext._gateway.new_array(jvm.int, 1)
+    ids[0] = spark_table.schema().findField("id").fieldId()
     factory = (
         getattr(iceberg.data, "GenericFileWriterFactory$Builder")(spark_table)
         .equalityFieldIds(ids)
-        .equalityDeleteRowSchema(keys)
+        .equalityDeleteRowSchema(key_schema)
         .build()
     )
     output = iceberg.encryption.EncryptedFiles.encryptedOutput(
@@ -1312,14 +1286,64 @@ def test_update_delete_rejected_with_equality_deletes(
     )
     writer = factory.newEqualityDeleteWriter(output, spark_table.spec(), None)
     try:
-        record = iceberg.data.GenericRecord.create(keys)
-        record.setField("id", 2)
-        writer.write(record)
+        for key in keys:
+            record = iceberg.data.GenericRecord.create(key_schema)
+            record.setField("id", key)
+            writer.write(record)
     finally:
         writer.close()
     spark_table.newRowDelta().addDeletes(writer.toDeleteFile()).commit()
 
-    pg_name = f'"{NAMESPACE}".equality_deletes'
+
+def affected(conn, statement):
+    cur = conn.cursor()
+    cur.execute(statement)
+    count = cur.rowcount
+    cur.close()
+    return count
+
+
+@pytest.mark.parametrize("pushdown", ["on", "off"])
+@pytest.mark.parametrize("transaction", [True, False], ids=["block", "autocommit"])
+def test_writes_with_equality_deletes(
+    rest_catalog,
+    spark_rest_catalog,
+    set_polaris_gucs,
+    installcheck,
+    pushdown,
+    transaction,
+):
+    """Another engine's equality deletes apply to the reads of UPDATE and
+    DELETE and to rows the transaction inserted, and stay in place for the
+    other engine."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server and Spark")
+
+    table_name = f"{NAMESPACE}.equality_{'block' if transaction else 'auto'}_{pushdown}"
+    table = rest_catalog.create_table(
+        table_name,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=True),
+            NestedField(2, "val", StringType(), required=False),
+        ),
+    )
+    table.append(
+        pyarrow.Table.from_pylist(
+            [
+                {"id": id, "val": val}
+                for id, val in [(1, "a"), (2, "gone"), (3, "b"), (4, "c")]
+            ],
+            schema=pyarrow.schema(
+                [
+                    pyarrow.field("id", pyarrow.int32(), nullable=False),
+                    pyarrow.field("val", pyarrow.string()),
+                ]
+            ),
+        )
+    )
+    commit_equality_delete(spark_rest_catalog, table_name, [2])
+
+    pg_name = f'"{NAMESPACE}".{table_name.split(".")[1]}'
     conn = autocommit_conn()
 
     try:
@@ -1327,23 +1351,50 @@ def test_update_delete_rejected_with_equality_deletes(
             f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
             conn,
         )
-        assert run_query(f"SELECT * FROM {pg_name}", conn) == [[1, "keep"]]
+        run_command(f"SET pg_lake_table.enable_full_query_pushdown = {pushdown}", conn)
+        if transaction:
+            run_command("BEGIN", conn)
 
-        for statement in [
-            f"UPDATE {pg_name} SET val = 'changed' WHERE id = 1",
-            f"DELETE FROM {pg_name} WHERE id = 1",
-        ]:
-            error = run_command(statement, conn, raise_error=False)
-            assert "because it has equality delete files" in str(error), statement
+        run_command(f"INSERT INTO {pg_name} VALUES (5, 'new')", conn)
+        # the inserted row is read along with the rows the deletes leave
+        assert run_query(f"SELECT * FROM {pg_name} ORDER BY id", conn) == [
+            [1, "a"],
+            [3, "b"],
+            [4, "c"],
+            [5, "new"],
+        ]
 
-        # nothing reached the catalog
-        table.refresh()
-        assert len(table.snapshots()) == 2
-        assert run_query(f"SELECT * FROM {pg_name}", conn) == [[1, "keep"]]
+        # a deleted row is not updated or deleted
+        assert (
+            affected(conn, f"UPDATE {pg_name} SET val = 'changed' WHERE id IN (1, 2)")
+            == 1
+        )
+        assert affected(conn, f"DELETE FROM {pg_name} WHERE id IN (2, 4)") == 1
+        # the transaction's own row
+        assert affected(conn, f"DELETE FROM {pg_name} WHERE id = 5") == 1
+        # a new row with a deleted key is visible, since it is newer than the delete
+        assert affected(conn, f"UPDATE {pg_name} SET id = 2 WHERE id = 3") == 1
+
+        expected = [[1, "changed"], [2, "b"]]
+        assert run_query(f"SELECT * FROM {pg_name} ORDER BY id", conn) == expected
+
+        if transaction:
+            run_command("COMMIT", conn)
+        assert run_query(f"SELECT * FROM {pg_name} ORDER BY id", conn) == expected
+
+        # the other engine reads the same rows, so its equality delete is kept
+        spark_name = f"{server_params.SPARK_REST_CATALOG}.{table_name}"
+        spark_rest_catalog.sql(f"REFRESH TABLE {spark_name}")
+        rows = spark_rest_catalog.sql(
+            f"SELECT id, val FROM {spark_name} ORDER BY id"
+        ).collect()
+        assert [list(row) for row in rows] == expected
     finally:
+        if transaction:
+            run_command("ROLLBACK", conn)
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
-        rest_catalog.drop_table(f"{NAMESPACE}.equality_deletes")
+        rest_catalog.drop_table(table_name)
 
 
 def test_decimal_columns_keep_precision(rest_catalog, set_polaris_gucs, installcheck):
