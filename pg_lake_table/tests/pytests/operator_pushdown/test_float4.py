@@ -139,7 +139,7 @@ test_cases = [
     (
         "float48div",
         "WHERE (col_float4 / 2.0::float8) > 1::float4",
-        "WHERE ((\"col_float4\" / '2'::real) > (1)::real)",
+        'WHERE (("col_float4" / (2.0)::double precision) > (1)::real)',
     ),
 ]
 

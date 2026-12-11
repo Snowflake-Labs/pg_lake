@@ -43,7 +43,7 @@ test_cases = [
     (
         "float4_int8",
         "WHERE col_float4 < 50000000000000123::int8",
-        "(\"col_float4\" < '5e+16'::real)",
+        "(\"col_float4\" < '5.0000004e+16'::real)",
     ),
     (
         "float4_float8",
@@ -165,6 +165,131 @@ def test_float_comparison_operator_pushdown(
     assert_query_results_on_tables(
         query, pg_conn, ["maxtest_datatypes.tbl"], ["maxtest_datatypes.heap_tbl"]
     )
+
+
+# PostgreSQL computes these in the constant's wider type, so DuckDB has to get
+# the constant with that type: a bare integer would take the int2 column's
+# type, and a float4 constant changes the result unless it equals the float8
+# one, or is its nearest float4 on the side that keeps the comparison's rows
+constant_type_cases = [
+    (
+        "int2_plus_int4",
+        "WHERE col_int2 + 32767 > col_int4",
+        '("col_int2" + 32767::integer)',
+    ),
+    (
+        "int4_plus_int2",
+        "WHERE 32767 + col_int2 > col_int4",
+        '(32767::integer + "col_int2")',
+    ),
+    (
+        "int2_times_int4",
+        "WHERE col_int2 * 100 > col_int4",
+        '("col_int2" * 100::integer)',
+    ),
+    (
+        "float4_times_float8",
+        "WHERE col_float4 * 3 = 333.3332977294921875",
+        '("col_float4" * (3)::double precision)',
+    ),
+    (
+        "float4_eq_inexact",
+        "WHERE col_float4 = 111.1111 OR col_int2 = 500",
+        '("col_float4" = (111.1111)::double precision)',
+    ),
+    (
+        "float4_ne_inexact",
+        "WHERE col_float4 <> 111.1111",
+        '("col_float4" <> (111.1111)::double precision)',
+    ),
+    (
+        "float4_lt_rounds_down",
+        "WHERE col_float4 < 111.1111",
+        "(\"col_float4\" < '111.11111'::real)",
+    ),
+    (
+        "float4_ge_rounds_down",
+        "WHERE col_float4 >= 111.1111",
+        "(\"col_float4\" >= '111.11111'::real)",
+    ),
+    (
+        "float4_gt_rounds_down",
+        "WHERE col_float4 > 111.1111",
+        "(\"col_float4\" > '111.1111'::real)",
+    ),
+    (
+        "float4_gt_rounds_up",
+        "WHERE col_float4 > -222.22222",
+        "(\"col_float4\" > '-222.22223'::real)",
+    ),
+    (
+        "float4_le_rounds_up",
+        "WHERE col_float4 <= -222.22222 OR col_int2 = 500",
+        "(\"col_float4\" <= '-222.22223'::real)",
+    ),
+    (
+        "float8_le_float4",
+        "WHERE 111.1111 <= col_float4",
+        "('111.11111'::real <= \"col_float4\")",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "test_id, operator_expression, expected_expression",
+    constant_type_cases,
+    ids=[test_case[0] for test_case in constant_type_cases],
+)
+def test_constant_keeps_postgres_type(
+    create_maxtest_datatypes_table,
+    pg_conn,
+    test_id,
+    operator_expression,
+    expected_expression,
+):
+    query = "SELECT * FROM maxtest_datatypes.tbl " + operator_expression
+    assert_query_results_on_tables(
+        query, pg_conn, ["maxtest_datatypes.tbl"], ["maxtest_datatypes.heap_tbl"]
+    )
+    assert_remote_query_contains_expression(query, expected_expression, pg_conn)
+
+
+def test_arithmetic_with_constant_in_target_list(
+    create_maxtest_datatypes_table, pg_conn
+):
+    query = """
+        SELECT col_int2 + 32767, col_int2 * 100, col_float4 * 3, col_real + 1
+        FROM maxtest_datatypes.tbl ORDER BY col_int4
+    """
+    assert_query_results_on_tables(
+        query,
+        pg_conn,
+        ["maxtest_datatypes.tbl"],
+        ["maxtest_datatypes.heap_tbl"],
+        tolerance=0,
+    )
+
+
+def test_constant_keeps_postgres_type_in_foreign_scan(
+    create_maxtest_datatypes_table, pg_conn
+):
+    run_command("SET pg_lake_table.enable_full_query_pushdown TO false;", pg_conn)
+    try:
+        for operator_expression, expected_expression in [
+            ("WHERE col_int2 * 100 > col_int4", '("col_int2" * 100::integer)'),
+            ("WHERE col_float4 >= 111.1111", "(\"col_float4\" >= '111.11111'::real)"),
+        ]:
+            query = "SELECT * FROM maxtest_datatypes.tbl " + operator_expression
+            assert_query_not_pushdownable(query, pg_conn)
+            assert_query_results_on_tables(
+                query,
+                pg_conn,
+                ["maxtest_datatypes.tbl"],
+                ["maxtest_datatypes.heap_tbl"],
+            )
+            assert_remote_query_contains_expression(query, expected_expression, pg_conn)
+    finally:
+        run_command("RESET pg_lake_table.enable_full_query_pushdown;", pg_conn)
 
 
 # Create the table on both Postgres
