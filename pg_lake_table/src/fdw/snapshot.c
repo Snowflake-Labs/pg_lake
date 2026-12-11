@@ -844,6 +844,22 @@ CreateTableScanForExternalTableChanges(Oid relationId, IcebergTableMetadata * me
 
 	/* the transaction's own files go after those the equality deletes cover */
 	*fileScans = list_concat(*fileScans, addedFileScans);
+
+	/*
+	 * A scan with equality deletes reads only the read groups, so the
+	 * transaction's files need a group of their own. The snapshot's equality
+	 * deletes do not apply to them: the commit gives them a higher sequence
+	 * number.
+	 */
+	if (*equalityDeleteReadGroups != NIL && addedFileScans != NIL)
+	{
+		PgLakeEqualityDeleteReadGroup *addedGroup =
+			palloc0(sizeof(PgLakeEqualityDeleteReadGroup));
+
+		addedGroup->fileScans = addedFileScans;
+		addedGroup->deleteScans = NIL;
+		*equalityDeleteReadGroups = lappend(*equalityDeleteReadGroups, addedGroup);
+	}
 }
 
 
