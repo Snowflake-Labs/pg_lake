@@ -175,7 +175,7 @@ def _create_server(conn, name, endpoint, catalog_name=None):
         f"""
         CREATE SERVER {name} TYPE 'rest'
             FOREIGN DATA WRAPPER iceberg_catalog
-            OPTIONS (rest_endpoint '{endpoint}',
+            OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                      rest_auth_type 'none',
                      enable_vended_credentials 'false',
                      location_prefix 's3://{TEST_BUCKET}'{catalog_name_opt})

@@ -52,6 +52,24 @@ GRANT SELECT ON public.hits TO app_user;
 The user mapping options are added to the server's `conninfo`. Settings that are the same for
 every user, such as `sslmode` and `sslrootcert`, go in the `conninfo`.
 
+The column list can be left out. pg_lake then asks the engine for the columns of the table,
+connecting with the user mapping of the user that creates the foreign table, and declares
+them with the PostgreSQL types of their DuckDB types, as it does for files:
+
+```sql
+CREATE FOREIGN TABLE public.hits ()
+SERVER analytics
+OPTIONS (schema_name 'main', table_name 'hits');
+```
+
+Partitions and tables created with `INHERITS` take their columns from their parent instead.
+
+Columns of fixed-size array types, such as DuckDB's `INTEGER[3]`, are not supported, including
+inside a struct or map. PostgreSQL arrays have no fixed size, and the engine would not compare
+or combine such a column with an array of another size, as in `WHERE c = ARRAY[1, 2]`. A
+foreign table can instead read a view on the engine that casts the column to a list, such as
+`INTEGER[]`.
+
 ## Privileges
 
 No role has `USAGE` on the `pg_lake_remote` wrapper, so only superusers create its servers. A
@@ -141,8 +159,23 @@ DuckDB does not have. The engine has to return these columns in the declared typ
   `uuid_extract_version_pg`, and the macros `lake_regexp_matches`, `generate_series_int`,
   `generate_series_int_step` and `jsonb`. It also uses DuckDB's `json` and `icu` extensions,
   and `spatial` for geospatial queries.
+- The session's `TimeZone`, as an IANA zone name or an `Etc/GMT` offset, so that the engine
+  computes with it. The first time a backend uses a zone on an engine, pg_lake sends
+  `SET TimeZone = '<zone>'` followed by `SELECT current_setting('TimeZone')`, which has to
+  answer with the zone, to check that the engine took it, and falls back to `UTC` with a
+  warning if it did not. An engine that does not support a zone has to ignore the `SET`, as
+  pgduck_server does, or reject it as an invalid value (SQLSTATE `22023`), as PostgreSQL
+  does; another error fails the query. Later connections that run a query add the zone that
+  the engine took as `-c TimeZone=<zone>` to their `options`, after the `options` of the
+  server's `conninfo`, and send only the `SET` if the engine does not report that zone when
+  the connection starts, as PostgreSQL does. An engine, or a connection pooler in front of
+  it, has to accept `options` or ignore it. If the `conninfo` names a `service` but no
+  `options`, pg_lake only sends the `SET`, so as not to replace the options of the service
+  file.
 - `explain (format 'json') <query>`, which returns DuckDB's plan in the second column of one
   row, for `EXPLAIN`.
+- `DESCRIBE SELECT * FROM <table>`, which returns the name and the DuckDB type of each column
+  in its first two columns, for creating a foreign table without a column list.
 - Only the engine's own tables and views for a table name. An engine must not read a name that
   it does not know as a file or URL for the user of a user mapping, as DuckDB does.
 

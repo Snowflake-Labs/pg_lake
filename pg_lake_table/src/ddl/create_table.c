@@ -27,6 +27,7 @@
 #include "catalog/pg_attribute.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_foreign_server.h"
+#include "catalog/pg_foreign_table.h"
 #include "commands/dbcommands.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
@@ -74,6 +75,7 @@
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/map.h"
 #include "pg_lake/pgduck/numeric.h"
+#include "pg_lake/pgduck/query_engine.h"
 #include "pg_lake/pgduck/read_data.h"
 #include "pg_lake/pgduck/region.h"
 #include "pg_lake/pgduck/remote_storage.h"
@@ -81,6 +83,7 @@
 #include "pg_lake/planner/dbt.h"
 #include "pg_lake/query/execute.h"
 #include "pg_lake/object_store_catalog/object_store_catalog.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/storage/storage_credentials.h"
@@ -91,6 +94,8 @@ PgLakeIsReservedColumnNameHookType PgLakeIsReservedColumnNameHook = NULL;
 
 
 static bool IsCreateLakeTable(CreateForeignTableStmt *createStmt);
+static bool IsExternalEngineServerName(const char *serverName);
+static bool ProcessCreateExternalEngineTable(ProcessUtilityParams * params);
 static void AddLakeTableColumnDefinitions(CreateForeignTableStmt *createStmt);
 static bool IsJsonOrCSVBackedTable(PgLakeTableType tableType, List *options);
 static void ErrorIfUnsupportedColumnTypeForJsonOrCSVTables(List *columnDefList);
@@ -639,8 +644,9 @@ IsConflictingColumnNameForReadParquet(const char *columnName)
  * statements for creating pg_lake tables.
  *
  * Currently this code implements:
- * 1. Adding columns definitions to lake tables:
+ * 1. Adding columns definitions to lake tables and external engine tables:
  *   - CREATE FOREIGN TABLE name () SERVER pg_lake OPTIONS (path 's3://...')
+ *   - CREATE FOREIGN TABLE name () SERVER <pg_lake_remote server> OPTIONS (...)
  *
  * 2. CREATE TABLE USING syntax for iceberg tables:
  *   - CREATE TABLE name (<col_defs>) USING pg_lake_iceberg WITH (location = <>)
@@ -662,6 +668,10 @@ ProcessCreatePgLakeTable(ProcessUtilityParams * params, void *arg)
 		else if (IsPgLakeServerName(createStmt->servername))
 		{
 			return ProcessCreateLakeTable(params);
+		}
+		else if (IsExternalEngineServerName(createStmt->servername))
+		{
+			return ProcessCreateExternalEngineTable(params);
 		}
 	}
 	else if (IsA(plannedStmt->utilityStmt, CreateStmt))
@@ -868,6 +878,37 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			if (aclresult != ACLCHECK_OK)
 				aclcheck_error(aclresult, OBJECT_FOREIGN_SERVER, catalog);
 		}
+
+		/*
+		 * A server without managed 'true' holds only tables whose state lives
+		 * in the catalog, since pg_lake may not be allowed to maintain the
+		 * tables of that catalog.
+		 */
+		if (RestCatalogServerHasUnmanagedTables(catalog) &&
+			!HasReadOnlyOption(createStmt->options))
+		{
+			DefElem    *managedOption =
+				GetOption(createStmt->options, MANAGED_CATALOG_TABLE_OPTION);
+
+			if (managedOption == NULL)
+				createStmt->options =
+					lappend(createStmt->options,
+							makeDefElem(MANAGED_CATALOG_TABLE_OPTION,
+										(Node *) makeString("false"), -1));
+			else if (defGetBoolean(managedOption) &&
+					 pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("catalog \"%s\" only has unmanaged tables", catalog),
+						 errhint("Use catalog '%s' for tables that pg_lake manages.",
+								 REST_CATALOG_NAME)));
+			else if (defGetBoolean(managedOption))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("catalog server \"%s\" only has unmanaged tables", catalog),
+						 errhint("Set the server option managed to 'true' to let "
+								 "pg_lake manage the tables of the server.")));
+		}
 	}
 
 	if (hasObjectStoreCatalogOption || hasRestCatalogOption)
@@ -881,18 +922,25 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * Instead, the table is created only in PostgreSQL’s system
 		 * catalogs. When the table is queried, its metadata is fetched on
 		 * demand from the external catalog.
+		 *
+		 * A managed=false REST table attaches to its catalog table the same
+		 * way. It differs only in that pg_lake may also write it.
 		 */
-		bool		hasExternalCatalogReadOnlyOption = HasReadOnlyOption(createStmt->options);
+		bool		attachesToCatalogTable =
+			HasReadOnlyOption(createStmt->options) ||
+			(hasRestCatalogOption && HasUnmanagedCatalogTableOption(createStmt->options));
 
 		/*
 		 * Snowflake stores unquoted identifiers in uppercase, so a table
 		 * attached through catalog='snowflake' would otherwise need every
-		 * column quoted. Fold the inferred column names by default; an
-		 * explicit lowercase_column_names option, including false, wins.
+		 * column quoted. Fold the inferred column names of a read_only table
+		 * by default; an explicit lowercase_column_names option, including
+		 * false, wins. Unmanaged tables are written by column name, so they
+		 * keep the names of the catalog.
 		 */
 		DefElem    *attachCatalogOption = GetOption(createStmt->options, "catalog");
 
-		if (hasExternalCatalogReadOnlyOption &&
+		if (HasReadOnlyOption(createStmt->options) &&
 			createStmt->base.tableElts == NIL &&
 			attachCatalogOption != NULL &&
 			pg_strcasecmp(strVal(attachCatalogOption->arg), SNOWFLAKE_CATALOG_NAME) == 0 &&
@@ -902,16 +950,19 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 						makeDefElem(LOWERCASE_COLUMN_NAMES_OPTION,
 									(Node *) makeString("true"), -1));
 
-		if (hasExternalCatalogReadOnlyOption &&
+		if (attachesToCatalogTable &&
 			GetOption(createStmt->options, "partition_by") != NULL)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-							errmsg("read-only external catalog iceberg tables do not "
+							errmsg("external catalog iceberg tables do not "
 								   "allow the partition_by option"),
-							errdetail("Partitioning of a read-only table is derived "
+							errdetail("Partitioning of an external catalog table is derived "
 									  "from the source table in the external catalog.")));
 
 		char	   *metadataLocation = NULL;
 		Jsonb	   *catalogTableMetadata = NULL;
+
+		/* an external table with columns that the catalog does not have yet */
+		bool		createInCatalog = false;
 		char	   *catalogNamespace = NULL;
 		char	   *catalogTableName = NULL;
 		char	   *catalogName = NULL;
@@ -924,7 +975,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 		 * to default values. The default values are the table's schema name
 		 * and table name.
 		 */
-		if (catalogNamespaceProvided == NULL && hasExternalCatalogReadOnlyOption)
+		if (catalogNamespaceProvided == NULL && attachesToCatalogTable)
 		{
 			catalogNamespace = get_namespace_name(namespaceId);
 
@@ -940,7 +991,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 
 		char	   *catalogTableNameProvided = GetStringOption(createStmt->options, "catalog_table_name", false);
 
-		if (catalogTableNameProvided == NULL && hasExternalCatalogReadOnlyOption)
+		if (catalogTableNameProvided == NULL && attachesToCatalogTable)
 		{
 			catalogTableName = pstrdup(createStmt->base.relation->relname);
 			createStmt->options =
@@ -954,7 +1005,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 
 		char	   *catalogNameProvided = GetStringOption(createStmt->options, "catalog_name", false);
 
-		if (catalogNameProvided == NULL && hasExternalCatalogReadOnlyOption)
+		if (catalogNameProvided == NULL && attachesToCatalogTable)
 		{
 			if (hasRestCatalogOption)
 			{
@@ -980,7 +1031,20 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			catalogName = catalogNameProvided;
 		}
 
-		if (hasRestCatalogOption && hasExternalCatalogReadOnlyOption)
+		if (hasRestCatalogOption && attachesToCatalogTable &&
+			!HasReadOnlyOption(createStmt->options) &&
+			createStmt->base.tableElts != NIL)
+		{
+			char	   *catalogOptionValue = GetStringOption(createStmt->options, "catalog", false);
+			RestCatalogOptions *opts =
+				ResolveRestCatalogOptions(catalogOptionValue);
+
+			createInCatalog = !RestCatalogTableExists(opts, catalogName,
+													  catalogNamespace,
+													  catalogTableName);
+		}
+
+		if (hasRestCatalogOption && attachesToCatalogTable && !createInCatalog)
 		{
 			char	   *catalogOptionValue = GetStringOption(createStmt->options, "catalog", false);
 			RestCatalogOptions *opts =
@@ -999,7 +1063,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 			metadataLocation = loadResult.metadataLocation;
 			catalogTableMetadata = loadResult.metadata;
 		}
-		else if (hasObjectStoreCatalogOption && hasExternalCatalogReadOnlyOption)
+		else if (hasObjectStoreCatalogOption && attachesToCatalogTable)
 		{
 			ErrorIfExternalObjectStoreCatalogDoesNotExist(catalogName);
 
@@ -1009,7 +1073,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 																	   catalogTableName);
 		}
 
-		if (!hasExternalCatalogReadOnlyOption)
+		if (!attachesToCatalogTable)
 		{
 			/*
 			 * Writable tables derive catalog_namespace and catalog_table_name
@@ -1055,7 +1119,7 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 											(Node *) makeString(writableCatalogName), -1));
 			}
 		}
-		else if (createStmt->base.tableElts == NIL && hasExternalCatalogReadOnlyOption)
+		else if (createStmt->base.tableElts == NIL && attachesToCatalogTable)
 		{
 			/*
 			 * Infer the columns from the metadata the catalog inlined in its
@@ -1099,6 +1163,13 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 
 			/* Keep in sync with the writable-table call below. */
 			RecordIcebergCatalogServerDependency(readOnlyRelId, createStmt->options);
+
+			if (hasRestCatalogOption && !HasReadOnlyOption(createStmt->options))
+				ErrorIfPgLakeManagesCatalogTable(readOnlyRelId);
+
+			if (createInCatalog)
+				CreateExternalRestCatalogTableInCatalog(readOnlyRelId,
+														createStmt->base.tableElts);
 
 			return true;
 		}
@@ -1655,6 +1726,91 @@ EnsureCreateIcebergTableSupported(CreateStmt *createStmt)
 	EnsureCreateIcebergTableColumnOptions(createStmt);
 
 	return;
+}
+
+
+/*
+ * ProcessCreateExternalEngineTable handles
+ * - CREATE FOREIGN TABLE name () SERVER <pg_lake_remote server> OPTIONS (...)
+ *
+ * by filling in the column definitions based on the columns of the table on
+ * the query engine.
+ */
+static bool
+ProcessCreateExternalEngineTable(ProcessUtilityParams * params)
+{
+	CreateForeignTableStmt *createStmt =
+		(CreateForeignTableStmt *) params->plannedStmt->utilityStmt;
+
+	/* partitions and inheritors get their columns from their parents */
+	if (createStmt->base.tableElts != NIL ||
+		createStmt->base.partbound != NULL ||
+		createStmt->base.inhRelations != NIL)
+		return false;
+
+	/* let PostgreSQL skip a table that exists in the schema to create it in */
+	if (createStmt->base.if_not_exists)
+	{
+		RangeVar   *relation = createStmt->base.relation;
+		Oid			namespaceId = RangeVarGetCreationNamespace(relation);
+
+		if (OidIsValid(get_relname_relid(relation->relname, namespaceId)))
+			return false;
+	}
+
+	ForeignServer *server = GetForeignServerByName(createStmt->servername, false);
+	ForeignDataWrapper *foreignDataWrapper = GetForeignDataWrapper(server->fdwid);
+
+	/*
+	 * Before we connect to the engine, check what CREATE FOREIGN TABLE
+	 * checks: USAGE on the server, and the options of the table, which only
+	 * superusers can set, since they decide what the engine reads.
+	 */
+	AclResult	aclResult = object_aclcheck(ForeignServerRelationId, server->serverid,
+											GetUserId(), ACL_USAGE);
+
+	if (aclResult != ACLCHECK_OK)
+		aclcheck_error(aclResult, OBJECT_FOREIGN_SERVER, server->servername);
+
+	transformGenericOptions(ForeignTableRelationId, PointerGetDatum(NULL),
+							createStmt->options, foreignDataWrapper->fdwvalidator);
+
+	/* get a writable copy of the parse tree */
+	if (params->readOnlyTree)
+		createStmt = (CreateForeignTableStmt *) CopyUtilityStmt(params);
+
+	createStmt->base.tableElts =
+		DescribeColumnsForExternalEngineTable(server->serverid, createStmt->options);
+
+	/*
+	 * Rerun all DDL handlers. We will not re-enter this path since the
+	 * tableElts is no longer NIL.
+	 */
+	PgLakeCommonProcessUtility(params);
+	return true;
+}
+
+
+/*
+ * IsExternalEngineServerName returns whether the given server is a server of
+ * the pg_lake_remote foreign data wrapper.
+ */
+static bool
+IsExternalEngineServerName(const char *serverName)
+{
+	bool		missingOK = true;
+	ForeignServer *foreignServer = GetForeignServerByName(serverName, missingOK);
+
+	if (foreignServer == NULL)
+	{
+		/* server does not exist, let postgres handle it */
+		return false;
+	}
+
+	ForeignDataWrapper *foreignDataWrapper =
+		GetForeignDataWrapper(foreignServer->fdwid);
+
+	return strcmp(foreignDataWrapper->fdwname, PG_LAKE_REMOTE_FDW_NAME) == 0;
 }
 
 

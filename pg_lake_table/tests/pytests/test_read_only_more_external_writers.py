@@ -1,7 +1,8 @@
 """Iceberg tables written other ways than by Spark's Iceberg writer read the
 same in pg_lake, attached read-only, as they do in Spark: a Hive table that
 Spark migrates in place, and tables PyIceberg and DuckDB write through a REST
-catalog. COPY FROM applies the deletes of a table Spark writes."""
+catalog. COPY FROM applies the deletes of a table Spark writes, including an
+equality delete on the partition column of a migrated Hive table."""
 
 import datetime
 import json
@@ -263,6 +264,17 @@ def test_migrated_hive_table_with_equality_deletes(spark_table, tmp_path):
         ]
         == 0
     )
+    copied = f'"{spark_table.namespace}".copied'
+    run_command(
+        f"CREATE TABLE {copied} (LIKE {spark_table.pg_name})",
+        spark_table.pg_conn,
+    )
+    run_command(
+        f"COPY {copied} FROM '{metadata_location(spark_table)}' WITH (format 'iceberg')",
+        spark_table.pg_conn,
+    )
+    spark_table.pg_conn.commit()
+    spark_table.assert_same_rows(columns=HIVE_PROJECTION, pg_table=copied)
 
 
 @pytest.mark.parametrize("format_version", [2, 3])

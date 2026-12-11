@@ -91,6 +91,68 @@ runs:
           chmod 755 /home/postgres/pgsql-${{ inputs.from_pg_version }}/lib/*.so
         fi
 
+    # pgduck_server runs INSTALL spatial during startup, before it binds its
+    # socket.  spatial is not linked into libduckdb, so on a fresh container
+    # that INSTALL downloads it from extensions.duckdb.org, and nothing bounds
+    # the whole download: DuckDB's 30 s HTTP timeout applies to each socket
+    # read, so a stalled transfer can hold startup for minutes.  The pytest
+    # helper gives up after 60 s and the installcheck step below after 120 s,
+    # with "INSTALL spatial" as the last line in the server log.
+    #
+    # INSTALL is a no-op when the extension file is already in the extension
+    # directory, so restore that directory from the cache and fill it before
+    # any test starts the server.  The pytest helper starts pgduck_server
+    # without --extensions_dir, so DuckDB uses $HOME/.duckdb/extensions.  The
+    # Makefile pins DUCKDB_VERSION, which picks the v<version> subdirectory.
+    - uses: actions/cache@v5
+      name: Cache DuckDB extensions
+      with:
+        path: ~/.duckdb/extensions
+        key: duckdb-extensions-${{ inputs.container_os }}-${{ hashFiles('duckdb_pglake/Makefile') }}
+
+    # On a cache miss, let pgduck_server itself do the INSTALL so the file
+    # lands under the right version and platform, and kill and retry an
+    # attempt that stalls.  SIGKILL, because pgduck_server holds SIGTERM until
+    # startup completes.  If every attempt fails, the tests will try again on
+    # their own, so only warn.
+    - name: Pre-install DuckDB extensions
+      shell: bash
+      run: |
+        for attempt in 1 2 3; do
+          warm_dir=$(mktemp -d)
+          pgduck_server --unix_socket_directory "$warm_dir" --port 5399 \
+            --duckdb_database_file_path "$warm_dir/warm.db" \
+            --cache_dir "$warm_dir/cache" > "$warm_dir/log" 2>&1 &
+          warm_pid=$!
+
+          for _ in $(seq 1 90); do
+            if [ -S "$warm_dir/.s.PGSQL.5399" ] || ! kill -0 $warm_pid 2>/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          kill -9 $warm_pid 2>/dev/null || true
+          wait $warm_pid 2>/dev/null || true
+
+          if [ -S "$warm_dir/.s.PGSQL.5399" ]; then
+            rm -rf "$warm_dir"
+            break
+          fi
+
+          echo "::warning::pgduck_server did not start in attempt $attempt while installing DuckDB extensions"
+          cat "$warm_dir/log"
+          rm -rf "$warm_dir"
+        done
+
+        # A killed attempt can leave its partial download behind.
+        find ~/.duckdb/extensions -name '*.tmp-*' -delete 2>/dev/null || true
+
+        # The installcheck server below uses its own extension directory.
+        mkdir -p /tmp/extensions
+        cp -a ~/.duckdb/extensions/. /tmp/extensions/ 2>/dev/null || true
+        find ~/.duckdb/extensions -name '*.duckdb_extension' -ls || true
+
     - uses: actions/cache@v5
       id: cache_pipenv
       name: Cache pipenv

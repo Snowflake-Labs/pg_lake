@@ -45,7 +45,9 @@
 #include "nodes/parsenodes.h"
 #include "utils/syscache.h"
 
+#include "pg_lake/parsetree/options.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
+#include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/string_utils.h"
 
 
@@ -104,6 +106,9 @@ static const IcebergCatalogOptionDesc iceberg_catalog_option_descs[] = {
 		CATALOG_OPT_NONEMPTY,
 	CATALOG_OPT_CTX_SERVER | CATALOG_OPT_CTX_USER_MAPPING},
 	{"enable_vended_credentials", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, enableVendedCredentials),
+		0,
+	CATALOG_OPT_CTX_SERVER},
+	{"managed", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, managedTables),
 		0,
 	CATALOG_OPT_CTX_SERVER},
 	{"location_prefix", CATALOG_OPT_LOCATION_PREFIX, offsetof(RestCatalogOptions, locationPrefix),
@@ -276,8 +281,8 @@ ApplyCatalogOptionValue(RestCatalogOptions * opts,
  *
  *   - ForeignServerRelationId:  CREATE SERVER / ALTER SERVER OPTIONS.
  *     Anything non-credential: rest_endpoint, rest_auth_type,
- *     oauth_endpoint, scope, enable_vended_credentials, location_prefix,
- *     catalog_name, warehouse.
+ *     oauth_endpoint, scope, enable_vended_credentials, managed,
+ *     location_prefix, catalog_name, warehouse.
  *
  *   - UserMappingRelationId:    CREATE USER MAPPING / ALTER USER MAPPING
  *     OPTIONS.  Per-user credentials: client_id, client_secret, and
@@ -361,6 +366,68 @@ ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server)
 
 		ApplyCatalogOptionValue(opts, desc, def);
 	}
+}
+
+
+/*
+ * RestCatalogServerHasUnmanagedTables returns whether catalog names a
+ * user-created iceberg_catalog server whose tables all keep their state in
+ * the catalog, which is the case unless the server has managed 'true'. The
+ * 'snowflake' alias of the built-in REST catalog has only unmanaged tables
+ * too, while 'rest' and the other built-in catalogs have managed tables. It
+ * reads only the server options, so it needs no credentials.
+ */
+bool
+RestCatalogServerHasUnmanagedTables(const char *catalog)
+{
+	if (catalog == NULL || IsBuiltinCatalogServerName(catalog))
+		return false;
+
+	ForeignServer *server = NULL;
+
+	if (pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
+	{
+		/*
+		 * A server named snowflake from before the alias existed keeps its
+		 * own option, and catalog='snowflake' is ambiguous while it exists.
+		 */
+		server = GetForeignServerByName(catalog, true);
+
+		if (server == NULL ||
+			strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
+			return true;
+	}
+	else if (IsCatalogOwnedByExtension(catalog))
+		return false;
+	else
+		server = GetForeignServerByName(catalog, true);
+
+	if (server == NULL ||
+		strcmp(GetForeignDataWrapper(server->fdwid)->fdwname, ICEBERG_CATALOG_FDW_NAME) != 0)
+		return false;
+
+	return !GetBoolOption(server->options, "managed", false);
+}
+
+
+/*
+ * IsUnmanagedRestCatalogTableCreate returns whether CREATE TABLE with the
+ * given options attaches or creates an unmanaged REST catalog table, by its
+ * own managed option or that of the catalog server it names. Options
+ * without a catalog may not be for an Iceberg table at all.
+ */
+bool
+IsUnmanagedRestCatalogTableCreate(List *options)
+{
+	DefElem    *managedOption = GetOption(options, MANAGED_CATALOG_TABLE_OPTION);
+
+	if (managedOption != NULL)
+		return !defGetBoolean(managedOption);
+
+	if (HasReadOnlyOption(options))
+		return false;
+
+	return RestCatalogServerHasUnmanagedTables(GetStringOption(options, "catalog", false));
 }
 
 

@@ -504,6 +504,295 @@ def test_non_superuser_cannot_choose_the_remote_table(
         superuser_conn.commit()
 
 
+def test_create_without_column_list(
+    superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
+):
+    run_command(
+        f"""
+        CREATE TABLE {ENGINE_SCHEMA}.typed (
+            id bigint, price decimal(10,2), happened timestamptz, day date,
+            ok boolean, tags integer[], "Mixed Case" varchar);
+        INSERT INTO {ENGINE_SCHEMA}.typed VALUES
+            (1, 12.34, '2026-01-02 03:04:05+00', '2026-01-02', true, [1, 2], 'x');
+    """,
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE ext_engine.events_described ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'events');
+        CREATE FOREIGN TABLE ext_engine.typed ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'typed');
+        GRANT SELECT ON ext_engine.events_described, ext_engine.typed TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        columns_query = """
+            SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+            WHERE attrelid = '{}'::regclass AND attnum > 0 ORDER BY attnum
+        """
+
+        # the columns are in the order of the engine's table
+        columns = run_query(
+            columns_query.format("ext_engine.events_described"), superuser_conn
+        )
+        assert columns == [
+            ["label", "text"],
+            ["id", "integer"],
+            ["amount", "double precision"],
+        ]
+
+        columns = run_query(columns_query.format("ext_engine.typed"), superuser_conn)
+        assert columns == [
+            ["id", "bigint"],
+            ["price", "numeric(10,2)"],
+            ["happened", "timestamp with time zone"],
+            ["day", "date"],
+            ["ok", "boolean"],
+            ["tags", "integer[]"],
+            ["Mixed Case", "text"],
+        ]
+
+        for full_pushdown in [True, False]:
+            set_full_pushdown(full_pushdown, pg_conn)
+
+            query = "SELECT id, label FROM ext_engine.events_described WHERE id = 3"
+            assert run_query(query, pg_conn) == [[3, "event 3"]]
+
+            query = """
+                SELECT id, price::text, happened = '2026-01-02 03:04:05+00', day::text,
+                       ok, tags, "Mixed Case"
+                FROM ext_engine.typed
+            """
+            assert run_query(query, pg_conn) == [
+                [1, "12.34", True, "2026-01-02", True, [1, 2], "x"]
+            ]
+
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command(
+            "DROP FOREIGN TABLE ext_engine.events_described, ext_engine.typed",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+        run_command(f"DROP TABLE {ENGINE_SCHEMA}.typed", pgduck_conn)
+        pgduck_conn.commit()
+
+
+def test_create_without_column_list_refuses_fixed_size_arrays(
+    superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
+):
+    # the engine would compare and combine them as arrays of their size
+    for column_type in [
+        "INTEGER[3]",
+        "INTEGER[2][]",
+        "INTEGER[][2]",
+        "STRUCT(x INTEGER[2])",
+        "STRUCT(x INTEGER)[2]",
+        "MAP(VARCHAR, INTEGER[2])",
+    ]:
+        run_command(
+            f"CREATE TABLE {ENGINE_SCHEMA}.fixed_array (c {column_type})", pgduck_conn
+        )
+        pgduck_conn.commit()
+
+        try:
+            error = run_command(
+                f"""CREATE FOREIGN TABLE ext_engine.fixed_array ()
+                        SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_array')""",
+                superuser_conn,
+                raise_error=False,
+            )
+            assert (
+                f'type {column_type} of column "c" is not supported' in error
+            ), column_type
+            superuser_conn.rollback()
+        finally:
+            run_command(f"DROP TABLE {ENGINE_SCHEMA}.fixed_array", pgduck_conn)
+            pgduck_conn.commit()
+
+    # but not lists, nor brackets in a field name or an ENUM value, and a view
+    # on the engine that casts a fixed-size array to a list can be read
+    run_command(
+        f"""
+        CREATE TABLE {ENGINE_SCHEMA}.fixed_arrays (
+            ints INTEGER[3], lists INTEGER[][], maps MAP(VARCHAR, INTEGER)[],
+            s STRUCT("x[2]" INTEGER), e ENUM('a[1]', 'b'));
+        INSERT INTO {ENGINE_SCHEMA}.fixed_arrays VALUES (
+            [1, 2, 3], [[1, 2], [3, 4]], [MAP {{'k': 1}}, MAP {{'j': 2}}],
+            {{'x[2]': 5}}, 'a[1]');
+        CREATE VIEW {ENGINE_SCHEMA}.fixed_arrays_as_lists AS
+            SELECT ints::INTEGER[] AS ints, lists, maps, s, e
+            FROM {ENGINE_SCHEMA}.fixed_arrays;
+    """,
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE ext_engine.fixed_arrays ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'fixed_arrays_as_lists');
+        GRANT SELECT ON ext_engine.fixed_arrays TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        columns = run_query(
+            """SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute
+               WHERE attrelid = 'ext_engine.fixed_arrays'::regclass AND attnum > 0
+               ORDER BY attnum""",
+            superuser_conn,
+        )
+        types = dict(columns)
+        assert types["ints"] == "integer[]"
+        assert types["lists"] == "integer[]"
+        assert types["maps"].endswith("[]")
+        assert not types["s"].endswith("[]")
+
+        for full_pushdown in [True, False]:
+            set_full_pushdown(full_pushdown, pg_conn)
+
+            query = "SELECT ints, lists, maps, s, e FROM ext_engine.fixed_arrays"
+            assert run_query(query, pg_conn) == [
+                [
+                    [1, 2, 3],
+                    [[1, 2], [3, 4]],
+                    r'{"{\"(k,1)\"}","{\"(j,2)\"}"}',
+                    "(5)",
+                    "a[1]",
+                ]
+            ], full_pushdown
+
+            query = "SELECT ints FROM ext_engine.fixed_arrays WHERE ints = ARRAY[1, 2]"
+            assert run_query(query, pg_conn) == [], full_pushdown
+
+            query = """SELECT ints FROM ext_engine.fixed_arrays
+                       UNION ALL SELECT ARRAY[9, 9] ORDER BY 1"""
+            assert run_query(query, pg_conn) == [[[1, 2, 3]], [[9, 9]]], full_pushdown
+
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command("DROP FOREIGN TABLE ext_engine.fixed_arrays", superuser_conn)
+        superuser_conn.commit()
+        run_command(
+            f"""DROP VIEW {ENGINE_SCHEMA}.fixed_arrays_as_lists;
+                DROP TABLE {ENGINE_SCHEMA}.fixed_arrays""",
+            pgduck_conn,
+        )
+        pgduck_conn.commit()
+
+
+def test_create_without_column_list_checks_first(
+    superuser_conn, pg_conn, pgduck_conn, engine_server, app_user
+):
+    # an existing table is skipped without asking the engine about a missing one
+    run_command(
+        f"""CREATE FOREIGN TABLE IF NOT EXISTS ext_engine.events ()
+                SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'missing')""",
+        superuser_conn,
+    )
+    superuser_conn.rollback()
+
+    # but only one in the schema that the table would be created in
+    run_command(
+        f"""
+        CREATE SCHEMA ext_engine_first;
+        CREATE SCHEMA ext_engine_second;
+        CREATE FOREIGN TABLE ext_engine_second.events (id int)
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'events');
+        SET LOCAL search_path TO ext_engine_first, ext_engine_second;
+        CREATE FOREIGN TABLE IF NOT EXISTS events ()
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'events');
+    """,
+        superuser_conn,
+    )
+    columns = run_query(
+        """SELECT attname FROM pg_attribute
+           WHERE attrelid = 'ext_engine_first.events'::regclass AND attnum > 0
+           ORDER BY attnum""",
+        superuser_conn,
+    )
+    assert columns == [["label"], ["id"], ["amount"]]
+    superuser_conn.rollback()
+
+    error = run_command(
+        f"""CREATE FOREIGN TABLE ext_engine.missing ()
+                SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'missing')""",
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "missing does not exist" in error
+    superuser_conn.rollback()
+
+    error = run_command(
+        "CREATE FOREIGN TABLE ext_engine.no_name () SERVER ext_engine",
+        superuser_conn,
+        raise_error=False,
+    )
+    assert '"table_name" option is required' in error
+    superuser_conn.rollback()
+
+    long_name = "c" * 70
+    run_command(
+        f'CREATE TABLE {ENGINE_SCHEMA}.long_name ("{long_name}" int)', pgduck_conn
+    )
+    pgduck_conn.commit()
+
+    try:
+        error = run_command(
+            f"""CREATE FOREIGN TABLE ext_engine.long_name ()
+                    SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'long_name')""",
+            superuser_conn,
+            raise_error=False,
+        )
+        assert f'column name "{long_name}" is too long' in error
+        superuser_conn.rollback()
+    finally:
+        run_command(f"DROP TABLE {ENGINE_SCHEMA}.long_name", pgduck_conn)
+        pgduck_conn.commit()
+
+    # a non-superuser gets the errors of CREATE FOREIGN TABLE, not the engine's
+    secret = "OPTIONS (table_name '/tmp/secret.csv')"
+    error = run_command(
+        f"CREATE FOREIGN TABLE mine () SERVER ext_engine {secret}",
+        pg_conn,
+        raise_error=False,
+    )
+    assert "permission denied for foreign server ext_engine" in error
+    pg_conn.rollback()
+
+    run_command(
+        f"GRANT USAGE ON FOREIGN SERVER ext_engine TO {app_user}", superuser_conn
+    )
+    superuser_conn.commit()
+
+    try:
+        error = run_command(
+            f"CREATE FOREIGN TABLE mine () SERVER ext_engine {secret}",
+            pg_conn,
+            raise_error=False,
+        )
+        assert "table_name and schema_name are superuser-only" in error
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command(
+            f"REVOKE USAGE ON FOREIGN SERVER ext_engine FROM {app_user}",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
 @pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
 def test_scan_and_filter(pg_conn, engine_server, full_pushdown):
     set_full_pushdown(full_pushdown, pg_conn)
@@ -1110,6 +1399,56 @@ def test_prepared_generic_plan(pg_conn, engine_server, full_pushdown):
     pg_conn.rollback()
 
 
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_uses_session_timezone(
+    superuser_conn, pg_conn, pgduck_conn, engine_server, app_user, full_pushdown
+):
+    run_command(
+        f"""
+        CREATE TABLE {ENGINE_SCHEMA}.moments (ts timestamptz);
+        INSERT INTO {ENGINE_SCHEMA}.moments
+            VALUES ('2024-01-01 20:00:00+00'), ('2024-01-02 01:00:00+00');
+    """,
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE ext_engine.moments (ts timestamptz)
+            SERVER ext_engine OPTIONS (schema_name '{ENGINE_SCHEMA}', table_name 'moments');
+        GRANT SELECT ON ext_engine.moments TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        set_full_pushdown(full_pushdown, pg_conn)
+        run_command("SET TimeZone TO 'Asia/Tokyo'", pg_conn)
+
+        # both are on January 2 in Tokyo, but not in UTC
+        query = "SELECT date_trunc('day', ts) FROM ext_engine.moments ORDER BY ts"
+        plan = explain(query, pg_conn)
+        assert "date_trunc" in plan
+
+        expected = run_query(
+            """SELECT date_trunc('day', ts) FROM (VALUES
+                   ('2024-01-01 20:00:00+00'::timestamptz),
+                   ('2024-01-02 01:00:00+00'::timestamptz)) v(ts) ORDER BY ts""",
+            pg_conn,
+        )
+        assert run_query(query, pg_conn) == expected
+        assert len({row[0] for row in expected}) == 1
+        pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command("DROP FOREIGN TABLE ext_engine.moments", superuser_conn)
+        superuser_conn.commit()
+        run_command(f"DROP TABLE {ENGINE_SCHEMA}.moments", pgduck_conn)
+        pgduck_conn.commit()
+
+
 def run_query_in_thread(query, conn):
     """Start running a query in a thread, and return the thread and its errors."""
     errors = []
@@ -1677,6 +2016,250 @@ def test_engine_errors_name_the_server(pg_conn, pg_engine):
         )
         assert 'server "ext_engine_pg" did not return a DuckDB query plan' in error
         pg_conn.rollback()
+
+
+def test_engine_gets_session_timezone(superuser_conn, pg_conn, pg_engine, app_user):
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone AS
+            SELECT current_setting('TimeZone') AS name;
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone TO {PG_ENGINE_READER};
+        CREATE FOREIGN TABLE ext_engine.zone (name text)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone');
+        GRANT SELECT ON ext_engine.zone TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    try:
+        for zone in ["America/New_York", "Etc/GMT-3", "UTC"]:
+            run_command(f"SET TimeZone TO '{zone}'", pg_conn)
+            assert run_query("SELECT name FROM ext_engine.zone", pg_conn) == [[zone]]
+            pg_conn.rollback()
+    finally:
+        rollback(pg_conn, superuser_conn)
+        run_command(
+            f"""
+            DROP FOREIGN TABLE ext_engine.zone;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+def test_engine_timezone_for_remote_users_with_other_defaults(
+    superuser_conn, pg_engine, app_user
+):
+    # the remote users default to different zones, and the view, which belongs
+    # to another user, is read as the remote owner
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        ALTER ROLE {PG_ENGINE_READER} SET TimeZone = 'America/Los_Angeles';
+        ALTER ROLE {PG_ENGINE_OWNER} SET TimeZone = 'UTC';
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone AS
+            SELECT current_setting('TimeZone') AS name;
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone TO {PG_ENGINE_READER}, {PG_ENGINE_OWNER};
+        CREATE FOREIGN TABLE ext_engine.zone (name text)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone');
+
+        CREATE ROLE ext_engine_pg_zone_owner;
+        GRANT USAGE ON SCHEMA ext_engine TO ext_engine_pg_zone_owner;
+        GRANT SELECT ON ext_engine.zone TO ext_engine_pg_zone_owner, {app_user};
+        CREATE USER MAPPING FOR ext_engine_pg_zone_owner SERVER ext_engine_pg
+            OPTIONS (user '{PG_ENGINE_OWNER}', password {password});
+        CREATE VIEW ext_engine.zone_owner AS SELECT name FROM ext_engine.zone;
+        ALTER VIEW ext_engine.zone_owner OWNER TO ext_engine_pg_zone_owner;
+        GRANT SELECT ON ext_engine.zone_owner TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    # a new backend, which has learned nothing of the engine yet
+    conn = open_pg_conn(app_user)
+
+    try:
+        run_command("SET TimeZone TO 'America/Los_Angeles'", conn)
+
+        # the session's zone is the reader's default
+        result = run_query("SELECT name FROM ext_engine.zone", conn)
+        assert result == [["America/Los_Angeles"]]
+
+        # but not the owner's, who still gets the session's zone
+        result = run_query("SELECT name FROM ext_engine.zone_owner", conn)
+        assert result == [["America/Los_Angeles"]]
+        conn.rollback()
+    finally:
+        conn.close()
+        rollback(superuser_conn)
+        run_command(
+            f"""
+            DROP VIEW ext_engine.zone_owner;
+            DROP FOREIGN TABLE ext_engine.zone;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone;
+            DROP OWNED BY ext_engine_pg_zone_owner;
+            DROP ROLE ext_engine_pg_zone_owner;
+            ALTER ROLE {PG_ENGINE_READER} RESET TimeZone;
+            ALTER ROLE {PG_ENGINE_OWNER} RESET TimeZone;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+@pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])
+def test_engine_gets_timezone_when_connecting(
+    superuser_conn, pg_conn, pg_engine, app_user, full_pushdown
+):
+    # the source of a zone from the options of a connection is "client", and
+    # "session" after a SET; the options of the server's conninfo still apply
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone_source AS
+            SELECT setting AS zone, source, current_setting('work_mem') AS work_mem
+            FROM pg_settings WHERE name = 'TimeZone';
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone_source TO {PG_ENGINE_READER};
+
+        CREATE SERVER ext_engine_pg_options FOREIGN DATA WRAPPER pg_lake_remote
+            OPTIONS (conninfo 'host=127.0.0.1 port={server_params.PG_PORT} dbname={server_params.PG_DATABASE} options=''-c work_mem=12MB''');
+        CREATE USER MAPPING FOR {app_user} SERVER ext_engine_pg_options
+            OPTIONS (user '{PG_ENGINE_READER}', password {password});
+
+        CREATE FOREIGN TABLE ext_engine.zone_source (zone text, source text, work_mem text)
+            SERVER ext_engine_pg OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        CREATE FOREIGN TABLE ext_engine.zone_source_options (zone text, source text, work_mem text)
+            SERVER ext_engine_pg_options OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        GRANT SELECT ON ext_engine.zone_source, ext_engine.zone_source_options TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    # a new backend, which has not set a zone on these engines yet
+    conn = open_pg_conn(app_user)
+
+    try:
+        set_full_pushdown(full_pushdown, conn)
+        run_command("SET TimeZone TO 'America/New_York'", conn)
+
+        # the first connection sets the zone, and later ones ask for it
+        for source in ["session", "client"]:
+            result = run_query("SELECT zone, source FROM ext_engine.zone_source", conn)
+            assert result == [["America/New_York", source]]
+
+            result = run_query(
+                "SELECT zone, source, work_mem FROM ext_engine.zone_source_options",
+                conn,
+            )
+            assert result == [["America/New_York", source, "12MB"]]
+
+        conn.rollback()
+    finally:
+        conn.close()
+        rollback(pg_conn, superuser_conn)
+        run_command(
+            f"""
+            DROP SERVER ext_engine_pg_options CASCADE;
+            DROP FOREIGN TABLE ext_engine.zone_source;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+
+def test_engine_without_the_session_zone(superuser_conn, pg_engine, app_user):
+    # a proxy in front of the engine renames the session's zone, as if the
+    # engine's tzdata lacked it
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+
+    def forward(source, target, rename):
+        try:
+            while data := source.recv(65536):
+                if rename:
+                    data = data.replace(b"Asia/Tokyo", b"Asia/Xxxxx")
+                target.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for sock in (source, target):
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+
+    def serve():
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                return
+
+            engine = socket.create_connection(("127.0.0.1", server_params.PG_PORT))
+            for source, target, rename in [
+                (client, engine, True),
+                (engine, client, False),
+            ]:
+                threading.Thread(
+                    target=forward, args=(source, target, rename), daemon=True
+                ).start()
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    password = quote_literal(PG_ENGINE_PASSWORD)
+    run_command(
+        f"""
+        CREATE VIEW {PG_ENGINE_SCHEMA}.zone_source AS
+            SELECT setting AS zone, source FROM pg_settings WHERE name = 'TimeZone';
+        GRANT SELECT ON {PG_ENGINE_SCHEMA}.zone_source TO {PG_ENGINE_READER};
+
+        CREATE SERVER ext_engine_pg_proxy FOREIGN DATA WRAPPER pg_lake_remote
+            OPTIONS (conninfo 'host=127.0.0.1 port={port} dbname={server_params.PG_DATABASE} sslmode=disable');
+        CREATE USER MAPPING FOR {app_user} SERVER ext_engine_pg_proxy
+            OPTIONS (user '{PG_ENGINE_READER}', password {password});
+        CREATE FOREIGN TABLE ext_engine.zone_source_proxy (zone text, source text)
+            SERVER ext_engine_pg_proxy OPTIONS (schema_name '{PG_ENGINE_SCHEMA}', table_name 'zone_source');
+        GRANT SELECT ON ext_engine.zone_source_proxy TO {app_user};
+    """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
+
+    conn = open_pg_conn(app_user)
+
+    try:
+        run_command("SET TimeZone TO 'Asia/Tokyo'", conn)
+
+        # the engine rejects the zone, so the query falls back to UTC with a
+        # warning, and later connections ask for UTC
+        for source in ["session", "client"]:
+            result = run_query(
+                "SELECT zone, source FROM ext_engine.zone_source_proxy", conn
+            )
+            assert result == [["UTC", source]]
+
+        warnings = [n for n in conn.notices if 'TimeZone "Asia/Tokyo", using UTC' in n]
+        assert len(warnings) == 1
+        conn.rollback()
+    finally:
+        conn.close()
+        listener.close()
+        rollback(superuser_conn)
+        run_command(
+            f"""
+            DROP SERVER ext_engine_pg_proxy CASCADE;
+            DROP VIEW {PG_ENGINE_SCHEMA}.zone_source;
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
 
 
 @pytest.mark.parametrize("full_pushdown", [True, False], ids=["pushdown", "fdw"])

@@ -16,6 +16,8 @@
  */
 
 #include "postgres.h"
+
+#include <ctype.h>
 #include "catalog/pg_type_d.h"
 
 #include "common/int.h"
@@ -32,6 +34,9 @@
 #include "catalog/pg_type.h"
 #include "utils/lsyscache.h"
 #include "utils/typcache.h"
+
+
+static bool IcebergTypeNamesEqual(const char *left, const char *right);
 
 static FieldStructElement * DeepCopyFieldStructElement(FieldStructElement * structElementField);
 static bool FieldTypesEqual(const Field * fieldA, const Field * fieldB);
@@ -436,7 +441,32 @@ ScalarLeafStorageDiverges(Field * storageField, Oid surfaceOid, int32 surfaceTyp
 	char	   *surfaceName =
 		PostgresBaseTypeIdToIcebergTypeName(MakePGType(surfaceOid, surfaceTypmod));
 
-	return strcmp(surfaceName, storageField->field.scalar.typeName) != 0;
+	return !IcebergTypeNamesEqual(surfaceName, storageField->field.scalar.typeName);
+}
+
+
+/*
+ * IcebergTypeNamesEqual compares Iceberg type names ignoring whitespace, since
+ * other engines write "decimal(10, 2)" where we write "decimal(10,2)".
+ */
+static bool
+IcebergTypeNamesEqual(const char *left, const char *right)
+{
+	while (true)
+	{
+		while (isspace((unsigned char) *left))
+			left++;
+		while (isspace((unsigned char) *right))
+			right++;
+
+		if (*left != *right)
+			return false;
+		if (*left == '\0')
+			return true;
+
+		left++;
+		right++;
+	}
 }
 
 

@@ -521,11 +521,13 @@ ConvertTypeTree(Oid typeOid, int32 typeMod, int level,
 			return false;
 
 		/* keep the original type for whichever side the leaf rule left alone */
-		Oid			newMapKeyOid = keyRewritten ? rewrittenKeyOid : origKeyType.postgresTypeOid;
-		Oid			newMapValueOid = valueRewritten ? rewrittenValueOid : origValueType.postgresTypeOid;
+		PGType		newMapKeyType = keyRewritten ?
+			MakePGType(rewrittenKeyOid, rewrittenKeyMod) : origKeyType;
+		PGType		newMapValueType = valueRewritten ?
+			MakePGType(rewrittenValueOid, rewrittenValueMod) : origValueType;
 		const char *mapTypeName = psprintf("MAP(%s,%s)",
-										   GetFullDuckDBTypeNameForPGType(MakePGTypeOid(newMapKeyOid), DATA_FORMAT_ICEBERG),
-										   GetFullDuckDBTypeNameForPGType(MakePGTypeOid(newMapValueOid), DATA_FORMAT_ICEBERG));
+										   GetFullDuckDBTypeNameForPGType(newMapKeyType, DATA_FORMAT_ICEBERG),
+										   GetFullDuckDBTypeNameForPGType(newMapValueType, DATA_FORMAT_ICEBERG));
 
 		*outTypeOid = GetOrCreatePGMapType(mapTypeName);
 		*outTypeMod = -1;

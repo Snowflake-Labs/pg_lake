@@ -27,6 +27,8 @@
 #include "utils/rel.h"
 
 #include "pg_lake/partitioning/partition_by_parser.h"
+#include "pg_lake/fdw/partition_transform.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/partitioning/partition_spec_catalog.h"
 #include "pg_lake/fdw/schema_operations/field_id_mapping_catalog.h"
 #include "pg_lake/iceberg/api/table_metadata.h"
@@ -567,6 +569,21 @@ IsTimeOrTimestampType(Oid typeOid)
 			typeOid == TIMETZOID ||
 			typeOid == TIMESTAMPOID ||
 			typeOid == TIMESTAMPTZOID);
+}
+
+
+/*
+ * IsPartitionedForWrites returns whether new data files of the table go into
+ * partitions: by its partition_by option, or for an unmanaged REST catalog
+ * table, by the default spec in the catalog.
+ */
+bool
+IsPartitionedForWrites(Oid relationId)
+{
+	if (IsWritableExternalRestCatalogTable(relationId))
+		return CurrentPartitionTransformList(relationId) != NIL;
+
+	return GetIcebergTablePartitionByOption(relationId) != NULL;
 }
 
 
