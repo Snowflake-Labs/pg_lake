@@ -75,9 +75,13 @@
 #include "nodes/parsenodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/print.h"
+#include "nodes/miscnodes.h"
+#include "parser/parse_func.h"
 #include "parser/parse_relation.h"
+#include "pg_lake/extensions/pg_lake_engine.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
 #include "utils/fmgroids.h"
-#include "utils/datum.h"
 #include "utils/lsyscache.h"
 #include "utils/numeric.h"
 #include "utils/ruleutils.h"
@@ -93,9 +97,9 @@ typedef struct IsShippableContext
 	bool		srfAllowed;
 
 	/*
-	 * whether the current subtree is in a CASE, COALESCE or OR, or in an AND
-	 * other than the ones at the top of a condition, which PostgreSQL
-	 * evaluates only in part
+	 * whether the current subtree is in an OR, or in an AND other than the
+	 * ones at the top of a condition, of which PostgreSQL might evaluate one
+	 * argument where DuckDB evaluates both
 	 */
 	bool		evaluatedInPart;
 
@@ -179,7 +183,9 @@ static void RemoveUnusedParametersFromList(Query *query, ParamListInfo paramList
 static bool FindAllParams(Node *node, List **allParams);
 static bool ContainsComputableIOCast(Node *node, void *context);
 static Node *ComputeIOCastsMutator(Node *node, ComputeIOCastsContext * context);
-static Node *ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState);
+static Const *ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState,
+							char **errorMessage);
+static Node *MakeQueryEngineError(const char *message, Oid resultType, Oid resultCollid);
 static ParamListInfo AddNullParameters(ParamListInfo paramList, List *queryParams,
 									   int lastParamId, List *paramTypes);
 static List *CreateInternalCustomScanTargetList(List *existingTargetlist);
@@ -706,8 +712,9 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 
 	/*
 	 * We compute a text cast of a nested type that does not depend on the
-	 * rows when the scan starts, so only its result has to be shippable. Not
-	 * where PostgreSQL evaluates only in part, and might not run it at all.
+	 * rows when the scan starts, so only its result has to be shippable. A
+	 * value that fails is sent as an error that DuckDB raises only when it
+	 * evaluates it, so not where DuckDB evaluates more than PostgreSQL.
 	 */
 	if (IsA(node, CoerceViaIO) && !context->evaluatedInPart &&
 		IsComputableIOCast((CoerceViaIO *) node))
@@ -1022,8 +1029,7 @@ ProcessNotShippableExpressionWalker(Node *node, IsShippableContext * context)
 	bool		evaluatedInPart = context->evaluatedInPart;
 	bool		isAnd = IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR;
 
-	if (IsA(node, CaseExpr) || IsA(node, CoalesceExpr) ||
-		(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == OR_EXPR) ||
+	if ((IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == OR_EXPR) ||
 		(isAnd && !inCondition))
 		context->evaluatedInPart = true;
 
@@ -2184,12 +2190,43 @@ ComputeIOCastsMutator(Node *node, ComputeIOCastsContext * context)
 		return (Node *) query_tree_mutator((Query *) node, ComputeIOCastsMutator,
 										   context, 0);
 
+	/*
+	 * DuckDB computes the list of an ANY or ALL also where no row reaches it,
+	 * so a comparison with a list that fails becomes the error itself.
+	 */
+	if (IsA(node, ScalarArrayOpExpr) && !context->explainOnly &&
+		IsA(lsecond(((ScalarArrayOpExpr *) node)->args), CoerceViaIO) &&
+		IsComputableIOCast(lsecond(((ScalarArrayOpExpr *) node)->args)))
+	{
+		ScalarArrayOpExpr *arrayOpExpr = copyObject((ScalarArrayOpExpr *) node);
+		char	   *errorMessage = NULL;
+		Const	   *array = ComputeIOCast(lsecond(arrayOpExpr->args),
+										  context->planState, &errorMessage);
+
+		if (array == NULL)
+			return MakeQueryEngineError(errorMessage, BOOLOID, InvalidOid);
+
+		arrayOpExpr->args = list_make2(ComputeIOCastsMutator(linitial(arrayOpExpr->args),
+															 context),
+									   array);
+		return (Node *) arrayOpExpr;
+	}
+
 	if (IsA(node, CoerceViaIO) && IsComputableIOCast((CoerceViaIO *) node))
 	{
 		CoerceViaIO *coerceExpr = (CoerceViaIO *) node;
 
 		if (!context->explainOnly)
-			return ComputeIOCast(coerceExpr, context->planState);
+		{
+			char	   *errorMessage = NULL;
+			Const	   *value = ComputeIOCast(coerceExpr, context->planState, &errorMessage);
+
+			if (value == NULL)
+				return MakeQueryEngineError(errorMessage, coerceExpr->resulttype,
+											coerceExpr->resultcollid);
+
+			return (Node *) value;
+		}
 
 		Param	   *param = makeNode(Param);
 
@@ -2210,26 +2247,87 @@ ComputeIOCastsMutator(Node *node, ComputeIOCastsContext * context)
 
 /*
  * ComputeIOCast computes a text cast with the parameters of the query, and
- * returns its value as a Const.
+ * returns its value as a Const. For a value that the cast rejects, or an
+ * array that a DuckDB list can't hold, it returns NULL and the message of the
+ * error, which the caller sends as one that DuckDB raises only if it
+ * evaluates it, as PostgreSQL would raise only for a row that reaches the
+ * cast.
  */
-static Node *
-ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState)
+static Const *
+ComputeIOCast(CoerceViaIO *coerceExpr, PlanState *planState, char **errorMessage)
 {
 	EState	   *estate = planState->state;
-	ExprState  *exprState = ExecPrepareExpr((Expr *) copyObject(coerceExpr), estate);
+	Node	   *arg = (Node *) coerceExpr->arg;
+	ExprState  *exprState = ExecPrepareExpr((Expr *) copyObject(arg), estate);
 	bool		isNull = false;
-	Datum		value = ExecEvalExprSwitchContext(exprState, planState->ps_ExprContext,
-												  &isNull);
+	Datum		argValue = ExecEvalExprSwitchContext(exprState, planState->ps_ExprContext,
+													 &isNull);
+	Datum		value = (Datum) 0;
 	int16		typeLength = 0;
 	bool		typeByValue = false;
 
 	get_typlenbyval(coerceExpr->resulttype, &typeLength, &typeByValue);
 
 	if (!isNull)
-		value = datumCopy(value, typeByValue, typeLength);
+	{
+		Oid			outputFunctionId = InvalidOid;
+		bool		isVarlena = false;
+		Oid			inputFunctionId = InvalidOid;
+		Oid			typeIOParam = InvalidOid;
+		FmgrInfo	inputFunction;
+		ErrorSaveContext escontext = {T_ErrorSaveContext};
 
-	return (Node *) makeConst(coerceExpr->resulttype, -1, coerceExpr->resultcollid,
-							  typeLength, value, isNull, typeByValue);
+		getTypeOutputInfo(exprType(arg), &outputFunctionId, &isVarlena);
+		getTypeInputInfo(coerceExpr->resulttype, &inputFunctionId, &typeIOParam);
+		fmgr_info(inputFunctionId, &inputFunction);
+		escontext.details_wanted = true;
+
+		char	   *text = OidOutputFunctionCall(outputFunctionId, argValue);
+
+		if (!InputFunctionCallSafe(&inputFunction, text, typeIOParam, -1,
+								   (Node *) &escontext, &value))
+		{
+			*errorMessage = escontext.error_data->message;
+			return NULL;
+		}
+
+		if (type_is_array(getBaseType(coerceExpr->resulttype)))
+		{
+			ArrayType  *array = DatumGetArrayTypeP(value);
+
+			if (ARR_NDIM(array) > 1 || (ARR_NDIM(array) == 1 && ARR_LBOUND(array)[0] != 1))
+			{
+				*errorMessage = "cannot push down an array with more than one dimension "
+					"or with custom lower bounds";
+				return NULL;
+			}
+		}
+	}
+
+	return makeConst(coerceExpr->resulttype, -1, coerceExpr->resultcollid,
+					 typeLength, value, isNull, typeByValue);
+}
+
+
+/*
+ * MakeQueryEngineError returns a call of DuckDB's error() with the given
+ * message, of the given type.
+ */
+static Node *
+MakeQueryEngineError(const char *message, Oid resultType, Oid resultCollid)
+{
+	List	   *functionName = list_make2(makeString(PG_LAKE_INTERNAL_NSP),
+										  makeString("error"));
+	Oid			argTypes[] = {TEXTOID};
+	Oid			functionId = LookupFuncName(functionName, 1, argTypes, false);
+	Const	   *messageConst = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+										 CStringGetTextDatum(message), false, false);
+	FuncExpr   *errorCall = makeFuncExpr(functionId, TEXTOID, list_make1(messageConst),
+										 DEFAULT_COLLATION_OID, DEFAULT_COLLATION_OID,
+										 COERCE_EXPLICIT_CALL);
+
+	return (Node *) makeRelabelType((Expr *) errorCall, resultType, -1, resultCollid,
+									COERCE_EXPLICIT_CAST);
 }
 
 

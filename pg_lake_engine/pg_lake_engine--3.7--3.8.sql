@@ -26,3 +26,12 @@ AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
 DROP FUNCTION __lake__internal__nsp__.to_base64(bytea);
 DROP FUNCTION __lake__internal__nsp__.from_base64(text);
 DROP FUNCTION __lake__internal__nsp__.from_hex(text);
+
+-- DuckDB's error(), which raises its message when DuckDB evaluates it; a
+-- pushed-down query calls it in place of a text cast that failed when it
+-- was computed
+CREATE FUNCTION __lake__internal__nsp__.error(text)
+ RETURNS text
+ LANGUAGE C
+ VOLATILE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;

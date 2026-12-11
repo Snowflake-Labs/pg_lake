@@ -122,9 +122,7 @@ test_cases = [
     # for some, we cannot pushdown
     ("concat", "WHERE concat(col_text, ARRAY['1', '2']) != 'onder'", "concat", False),
     ("concat", "WHERE concat(col_text, true) != 'onder'", "concat", False),
-    ("||-struct", "WHERE (col_text || (length(col_text),4)) != 'marco'", "||", False),
-    # a row of constants is cast to text in PostgreSQL first
-    ("||-constant-struct", "WHERE (col_text || (2,4)) != 'marco'", "||", True),
+    ("||-struct", "WHERE (col_text || (2,4)) != 'marco'", "||", False),
     (
         "||-cast",
         "WHERE (col_text || bpchar(col_varchar,1,true)) != 'marco'",

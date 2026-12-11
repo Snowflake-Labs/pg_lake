@@ -332,9 +332,12 @@ ParseQuery(char *command, List *paramList)
 	int			paramCount = list_length(paramList);
 	Oid		   *paramOidList = (Oid *) palloc(paramCount * sizeof(Oid));
 
-	/* a parameter can be an expression that we compute, not just a Param */
 	for (int i = 0; i < paramCount; i++)
-		paramOidList[i] = exprType((Node *) list_nth(paramList, i));
+	{
+		Param	   *param = (Param *) list_nth(paramList, i);
+
+		paramOidList[i] = param->paramtype;
+	}
 
 	RawStmt    *rawStmt = (RawStmt *) linitial(parseTreeList);
 	List	   *queryTreeList =
