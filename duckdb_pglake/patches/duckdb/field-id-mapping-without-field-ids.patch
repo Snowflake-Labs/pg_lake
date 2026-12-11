@@ -1,8 +1,8 @@
 diff --git a/src/common/multi_file/multi_file_column_mapper.cpp b/src/common/multi_file/multi_file_column_mapper.cpp
-index db8ba4e..a6eaa6e 100644
+index 64594a840e2..f1f422440a8 100644
 --- a/src/common/multi_file/multi_file_column_mapper.cpp
 +++ b/src/common/multi_file/multi_file_column_mapper.cpp
-@@ -88,8 +88,8 @@ struct FieldIdMapper : public ColumnMapper {
+@@ -99,8 +99,8 @@ struct FieldIdMapper : public ColumnMapper {
  		for (idx_t col_idx = 0; col_idx < columns.size(); col_idx++) {
  			auto &column = columns[col_idx];
  			if (column.identifier.IsNull()) {
@@ -12,8 +12,8 @@ index db8ba4e..a6eaa6e 100644
 +				continue;
  			}
  			auto field_id = column.GetIdentifierFieldId();
- 			field_id_map.emplace(field_id, MultiFileLocalColumnId(col_idx));
-@@ -769,6 +769,21 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
+ 			field_id_map.emplace(field_id, MultiFileLocalIndex(col_idx));
+@@ -1022,6 +1022,21 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
  	return result;
  }
  
@@ -35,7 +35,7 @@ index db8ba4e..a6eaa6e 100644
  ResultColumnMapping MultiFileColumnMapper::CreateColumnMapping(MultiFileColumnMappingMode mapping_mode) {
  	auto &reader = *reader_data.reader;
  	auto &local_columns = reader.GetColumns();
-@@ -789,6 +804,17 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMapping(MultiFileColumnMa
+@@ -1042,6 +1057,17 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMapping(MultiFileColumnMa
  
  		// we have expected types: create a map of field_id -> column index
  		FieldIdMapper field_id_map(local_columns);

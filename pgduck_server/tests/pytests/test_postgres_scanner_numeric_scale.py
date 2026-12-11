@@ -1,5 +1,5 @@
 """
-Verify postgres_scan reads a numeric with a negative scale (PostgreSQL 15+).
+Verify the postgres scanner reads a numeric with a negative scale (PostgreSQL 15+).
 
 numeric(5,-2) holds integers below 10^7 rounded to hundreds. The upstream
 scanner decodes the typmod with unsigned arithmetic, so the negative scale
@@ -25,8 +25,33 @@ def _connstr():
     )
 
 
+PG_SCAN_DB = "pg_scanner"
+
+
+def _quote_ident(name):
+    return '"' + name.replace('"', '""') + '"'
+
+
 def _scan(table, schema="public"):
-    return f"postgres_scan('{_connstr()}', '{schema}', '{table}')"
+    return f"{PG_SCAN_DB}.{_quote_ident(schema)}.{_quote_ident(table)}"
+
+
+@pytest.fixture(autouse=True)
+def pg_scanner_attached(postgres, pgduck_conn, pg_numeric_scale_tables):
+    """Attach the test database for _scan.
+
+    duckdb-postgres removed postgres_scan in favour of ATTACH, which reads
+    through the same scanner. An attached database caches its catalog, so
+    attach it afresh for each test to see the tables its fixtures created.
+    """
+    # the previous test's reads leave their transaction open on the database
+    pgduck_conn.rollback()
+    run_command(f"DETACH DATABASE IF EXISTS {PG_SCAN_DB}", pgduck_conn)
+    run_command(
+        f"ATTACH '{_connstr()}' AS {PG_SCAN_DB} (TYPE postgres, READ_ONLY)",
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
 
 
 @pytest.fixture(scope="module")
@@ -91,7 +116,8 @@ def test_negative_scale_types(pg_numeric_scale_tables, pgduck_conn):
             "DOUBLE",
             "DECIMAL(3,5)",
             "DECIMAL(7,0)[]",
-            "DECIMAL(7,0)",
+            # an attached database reads a column of a domain as its text
+            "VARCHAR",
         )
     ]
 

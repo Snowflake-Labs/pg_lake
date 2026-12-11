@@ -1102,6 +1102,9 @@ VacuumCompactMetadata(Oid relationId, bool isVerbose)
 	if (!ActiveSnapshotSet())
 		PushActiveSnapshot(GetTransactionSnapshot());
 
+	/* keep the table from being dropped between the check and its use */
+	LockRelationOid(relationId, AccessShareLock);
+
 	PgLakeTableType tableType = GetPgLakeTableType(relationId);
 
 	if (tableType != PG_LAKE_ICEBERG_TABLE_TYPE)
@@ -1540,6 +1543,9 @@ VacuumRegisterMissingFields(Oid relationId)
 		/* nothing to do for dropped tables */
 		return;
 	}
+
+	/* keep the table from being dropped between the check and its use */
+	LockRelationOid(relationId, AccessShareLock);
 
 	if (!IsInternalIcebergTable(relationId))
 	{
