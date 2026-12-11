@@ -20,8 +20,16 @@ When a query touches Iceberg tables or data lake files, pg_lake translates as mu
 can into a DuckDB query and sends it to pgduck_server. This is called *pushdown*. What cannot
 be pushed down, such as a function DuckDB does not implement the same way, runs in PostgreSQL
 on the rows DuckDB returns. So do casts between text and arrays, composite types or maps,
-since DuckDB writes and reads them as text in another format. Results are always the same;
-only the speed differs.
+since DuckDB writes and reads them as text in another format, unless they do not depend on
+the rows and call only immutable functions, such as a cast of a constant or of a query
+parameter: in a query that is pushed down in full, pg_lake computes those once, when the query
+starts, and sends DuckDB the value. A value that the cast rejects becomes an error that DuckDB
+raises only for a row that reaches it, as PostgreSQL does. In an `OR`, and in an `AND` other
+than the ones at the top of a `WHERE` or `JOIN` condition, of which DuckDB evaluates both sides
+where PostgreSQL might evaluate one, such a cast still runs on the rows, and so does a cast of a
+constant that spells a multi-dimensional array, since pg_lake sends an array to DuckDB as a list
+of one dimension. A query parameter with such a value fails the query where it is used.
+Otherwise results are always the same; only the speed differs.
 
 There are two levels of pushdown:
 

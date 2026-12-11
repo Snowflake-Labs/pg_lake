@@ -44,7 +44,9 @@
 #include "catalog/pg_type.h"
 #include "catalog/pg_type_d.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/optimizer.h"
 #include "parser/parsetree.h"
+#include "parser/scansup.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
@@ -116,6 +118,8 @@ static void LoadShippablePgduckOperators(const PGDuckShippableOperator * operato
 static bool IsShippableStructType(Oid objectId);
 static char *GetObjectDescription(Oid classId, Oid objectId);
 static bool ArraySubscriptMayBeNegative(SubscriptingRef *sbsref);
+static bool DependsOnRowsWalker(Node *node, void *context);
+static bool IsMultiDimensionalArrayConst(CoerceViaIO *coerceExpr);
 static bool IsPostgresOnlyBuiltinFunction(Oid functionId);
 
 /*
@@ -882,6 +886,93 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
 	}
 
 	return InvalidOid;
+}
+
+
+/*
+ * IsComputableIOCast returns whether a cast that GetIOCastNestedType finds
+ * can be computed in PostgreSQL when a scan starts, and sent to DuckDB as a
+ * value: its argument has no columns, only the query's own parameters, and
+ * only immutable functions, so that it folds into a constant unless it has a
+ * parameter.
+ *
+ * A constant that spells a multi-dimensional array, or one with explicit
+ * bounds, stays in PostgreSQL: a DuckDB list can't hold its value.
+ */
+bool
+IsComputableIOCast(CoerceViaIO *coerceExpr)
+{
+	Node	   *arg = (Node *) coerceExpr->arg;
+
+	return OidIsValid(GetIOCastNestedType(coerceExpr)) &&
+		!DependsOnRowsWalker(arg, NULL) &&
+		!contain_mutable_functions(arg) &&
+		!expression_returns_set(arg) &&
+		!IsMultiDimensionalArrayConst(coerceExpr);
+}
+
+
+/*
+ * IsMultiDimensionalArrayConst returns whether a cast to an array type is of
+ * a constant whose text has more than one dimension, '{{1,2},{3,4}}', or
+ * explicit bounds, '[0:1]={1,2}'. The constant can be an expression that
+ * folds into one, as PostgreSQL's planner folds it, such as a concatenation.
+ */
+static bool
+IsMultiDimensionalArrayConst(CoerceViaIO *coerceExpr)
+{
+	Node	   *arg = eval_const_expressions(NULL, copyObject((Node *) coerceExpr->arg));
+
+	arg = strip_implicit_coercions(arg);
+
+	if (!IsA(arg, Const) || ((Const *) arg)->constisnull ||
+		!type_is_array(getBaseType(coerceExpr->resulttype)))
+		return false;
+
+	Const	   *constExpr = (Const *) arg;
+	Oid			outputFunction = InvalidOid;
+	bool		isVarlena = false;
+
+	getTypeOutputInfo(constExpr->consttype, &outputFunction, &isVarlena);
+
+	const char *literal = OidOutputFunctionCall(outputFunction, constExpr->constvalue);
+
+	while (scanner_isspace(*literal))
+		literal++;
+
+	if (*literal == '[')
+		return true;
+
+	if (*literal != '{')
+		return false;
+
+	literal++;
+	while (scanner_isspace(*literal))
+		literal++;
+
+	return *literal == '{';
+}
+
+
+/*
+ * DependsOnRowsWalker returns whether an expression has a column of any query
+ * level, a CASE operand, an aggregate, a window function, a subquery, or a
+ * parameter other than one of the query.
+ */
+static bool
+DependsOnRowsWalker(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Var) || IsA(node, PlaceHolderVar) || IsA(node, CaseTestExpr) ||
+		IsA(node, Aggref) || IsA(node, GroupingFunc) || IsA(node, WindowFunc) ||
+		IsA(node, SubLink) || IsA(node, SubPlan) || IsA(node, AlternativeSubPlan) ||
+		IsA(node, CurrentOfExpr) ||
+		(IsA(node, Param) && ((Param *) node)->paramkind != PARAM_EXTERN))
+		return true;
+
+	return expression_tree_walker(node, DependsOnRowsWalker, context);
 }
 
 
