@@ -193,6 +193,7 @@ static Node *RewriteFuncExprInverseTrigonometry(Node *node, void *context);
 static Node *RewriteFuncExprHyperbolic(Node *node, void *context);
 static Node *RewriteFuncExprUuid(Node *node, void *context);
 static Node *RewriteFuncExprInitcap(Node *node, void *context);
+static Node *RewriteFuncExprRegexpReplace(Node *node, void *context);
 static Node *RewriteFuncExprJsonbArrayLength(Node *node, void *context);
 static Node *RewriteFuncExprEncode(Node *node, void *context);
 static Node *RewriteFuncExprDecode(Node *node, void *context);
@@ -340,6 +341,9 @@ static FunctionCallRewriteRuleByName BuiltinFunctionCallRewriteRulesByName[] =
 	/* text functions */
 	{
 		"pg_catalog", "initcap", RewriteFuncExprInitcap, 0
+	},
+	{
+		"pg_catalog", "regexp_replace", RewriteFuncExprRegexpReplace, 0
 	},
 
 	/* explicit calls to cast functions */
@@ -3177,6 +3181,54 @@ RewriteFuncExprInitcap(Node *node, void *context)
 	int			argCount = 1;
 
 	funcExpr->funcid = LookupFuncName(funcName, argCount, argTypes, false);
+
+	return (Node *) funcExpr;
+}
+
+
+/*
+ * RewriteFuncExprRegexpReplace puts DuckDB's s option before the flags of
+ * regexp_replace(..) calls, so that . matches a newline, as it does in
+ * PostgreSQL. A newline-sensitive flag of the call comes after it, and still
+ * applies. DuckDB only takes constant flags.
+ */
+static Node *
+RewriteFuncExprRegexpReplace(Node *node, void *context)
+{
+	FuncExpr   *funcExpr = castNode(FuncExpr, node);
+	int			argCount = list_length(funcExpr->args);
+	char	   *flags = "";
+
+	if (argCount == 4)
+	{
+		Node	   *flagsArg = lfourth(funcExpr->args);
+
+		if (!IsA(flagsArg, Const) || ((Const *) flagsArg)->constisnull ||
+			((Const *) flagsArg)->consttype != TEXTOID)
+			return node;
+
+		flags = TextDatumGetCString(((Const *) flagsArg)->constvalue);
+	}
+	else if (argCount != 3)
+		return node;
+
+	Const	   *flagsConst = makeConst(TEXTOID, -1, DEFAULT_COLLATION_OID, -1,
+									   CStringGetTextDatum(psprintf("s%s", flags)),
+									   false, false);
+
+	funcExpr = copyObject(funcExpr);
+
+	if (argCount == 3)
+	{
+		List	   *funcName = list_make2(makeString("pg_catalog"),
+										  makeString("regexp_replace"));
+		Oid			argTypes[] = {TEXTOID, TEXTOID, TEXTOID, TEXTOID};
+
+		funcExpr->funcid = LookupFuncName(funcName, 4, argTypes, false);
+		funcExpr->args = lappend(funcExpr->args, flagsConst);
+	}
+	else
+		lfourth(funcExpr->args) = flagsConst;
 
 	return (Node *) funcExpr;
 }

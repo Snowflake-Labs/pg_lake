@@ -432,10 +432,13 @@ duckdb_global_init(char *databaseFilePath,
 	 * couple, turn into a lookup table?
 	 */
 
-	/* This handles case-insensitive match based on third arg */
+	/*
+	 * This handles case-insensitive match based on third arg. The s option
+	 * lets . match a newline, as it does in PostgreSQL.
+	 */
 	if (run_command_on_duckdb("CREATE OR REPLACE MACRO lake_regexp_matches(a,b,c) "
-							  "AS CASE WHEN c THEN regexp_matches(a,b,'i') "
-							  "ELSE regexp_matches(a,b) END") == DuckDBError)
+							  "AS CASE WHEN c THEN regexp_matches(a,b,'is') "
+							  "ELSE regexp_matches(a,b,'s') END") == DuckDBError)
 		return DUCKDB_INITIALIZATION_ERROR;
 
 
