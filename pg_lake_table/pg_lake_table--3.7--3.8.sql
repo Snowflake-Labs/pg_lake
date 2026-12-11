@@ -15,3 +15,23 @@ LANGUAGE C STRICT;
 CREATE FOREIGN DATA WRAPPER pg_lake_remote
   HANDLER pg_lake_table_handler
   VALIDATOR pg_lake_remote_validator;
+
+-- The connections that a backend keeps to external query engines, as
+-- postgres_fdw_get_connections() and postgres_fdw_disconnect() for postgres_fdw.
+CREATE FUNCTION pg_lake_remote_get_connections(OUT server_name text,
+                                               OUT user_name text,
+                                               OUT valid boolean,
+                                               OUT in_use boolean)
+RETURNS SETOF record
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT PARALLEL RESTRICTED;
+
+CREATE FUNCTION pg_lake_remote_disconnect(server_name text)
+RETURNS boolean
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT PARALLEL RESTRICTED;
+
+CREATE FUNCTION pg_lake_remote_disconnect_all()
+RETURNS boolean
+AS 'MODULE_PATHNAME'
+LANGUAGE C STRICT PARALLEL RESTRICTED;
