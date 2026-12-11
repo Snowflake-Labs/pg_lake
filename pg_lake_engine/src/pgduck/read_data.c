@@ -45,6 +45,7 @@
 #include "utils/lsyscache.h"
 #include "access/htup_details.h"
 #include "utils/typcache.h"
+#include "pg_extension_base/pg_compat.h"
 
 
 /* the type of the nested fields of a column in read_parquet's schema */
@@ -104,7 +105,9 @@ static char *BuildStorageToSurfaceProjection(const char *lookupName,
 											 DataFileSchema * storageSchema);
 static char *GetLogFormatRegex(List *options);
 static char *GetLogTimestampFormat(List *options);
-
+static char *ApplyEqualityDeleteFilter(char *readFunctionCall,
+									   DataFileSchema * schema,
+									   List *equalityDeleteScans);
 
 static DuckDBTypeInfo VARCHAR_TYPE =
 {
@@ -124,6 +127,7 @@ static DuckDBTypeInfo VARCHAR_TYPE =
 char *
 ReadDataSourceQuery(List *sourcePaths,
 					List *positionDeletePaths,
+					List *equalityDeleteScans,
 					CopyDataFormat sourceFormat,
 					CopyDataCompression sourceCompression,
 					TupleDesc expectedDesc,
@@ -229,7 +233,12 @@ ReadDataSourceQuery(List *sourcePaths,
 														  readRowLocationMode,
 														  emitRowId);
 
-	appendStringInfo(&command, "FROM %s", readFunctionCall);
+	if (equalityDeleteScans != NIL)
+		appendStringInfo(&command, "FROM (%s)",
+						 ApplyEqualityDeleteFilter(readFunctionCall, schema,
+												   equalityDeleteScans));
+	else
+		appendStringInfo(&command, "FROM %s", readFunctionCall);
 
 	if (expectedDesc != NULL)
 	{
@@ -279,6 +288,65 @@ ReadDataSourceQuery(List *sourcePaths,
 	return command.data;
 }
 
+/*
+ * ApplyEqualityDeleteFilter wraps a read so rows whose stored equality key
+ * matches a delete file are removed. The comparison uses the names that
+ * read_parquet assigned, before the caller's alias list renames them.
+ */
+static char *
+ApplyEqualityDeleteFilter(char *readFunctionCall, DataFileSchema * schema,
+						  List *equalityDeleteScans)
+{
+	StringInfoData wrapped;
+	bool		first = true;
+	bool		dataCollision = DataFileSchemaHasCaseCollision(schema);
+
+	initStringInfo(&wrapped);
+	appendStringInfo(&wrapped, "SELECT * FROM %s AS d", readFunctionCall);
+
+	foreach_ptr(ReadDataEqualityDeleteScan, deletion, equalityDeleteScans)
+	{
+		char	   *deleteQuery;
+		bool		deleteCollision;
+
+		/*
+		 * Read the delete files as plain Parquet, with no position or
+		 * equality deletes of their own.
+		 */
+		deleteQuery = ReadDataSourceQuery(deletion->paths,
+										  NIL, NIL,
+										  DATA_FORMAT_PARQUET,
+										  DATA_COMPRESSION_INVALID,
+										  NULL, NIL,
+										  deletion->schema, NULL, NULL,
+										  NO_STATISTICS, 0);
+		deleteCollision = DataFileSchemaHasCaseCollision(deletion->schema);
+
+		appendStringInfo(&wrapped,
+						 "%s NOT EXISTS (SELECT 1 FROM (%s) AS e WHERE ",
+						 first ? " WHERE" : " AND", deleteQuery);
+
+		for (size_t i = 0; i < deletion->schema->nfields; i++)
+		{
+			DataFileSchemaField *field = &deletion->schema->fields[i];
+			const char *dataName =
+				duckdb_quote_identifier(DuckDBNameForFieldId(field->name,
+															 field->id,
+															 dataCollision));
+			const char *deleteName =
+				duckdb_quote_identifier(DuckDBNameForFieldId(field->name,
+															 field->id,
+															 deleteCollision));
+
+			appendStringInfo(&wrapped, "%sd.%s IS NOT DISTINCT FROM e.%s",
+							 i == 0 ? "" : " AND ", dataName, deleteName);
+		}
+
+		appendStringInfoChar(&wrapped, ')');
+		first = false;
+	}
+	return wrapped.data;
+}
 
 static char *
 JsonKeyPath(const char *key)

@@ -61,6 +61,7 @@ typedef struct PgLakeFileConstant
 extern PGDLLEXPORT List *FileConstantsForDataFiles(IcebergTableMetadata * metadata,
 												   List *dataFiles);
 extern PGDLLEXPORT char *FileConstantsArgument(List *paths, List *fileConstants);
+extern PGDLLEXPORT char *FileScanConstantsArgument(List *fileScans);
 
 /*
  * PgLakeTableScan represents a single table to scan.
@@ -116,3 +117,7 @@ extern PGDLLEXPORT void CreateTableScanForIcebergMetadata(Oid relationId,
 														  List **equalityDeleteReadGroups);
 extern void ErrorIfSchemasDoNotMatch(Oid relationId, IcebergTableMetadata * metadata);
 extern bool TypesAreCompatible(PGType pgType, PGType icebergType);
+extern PGDLLEXPORT void BuildIcebergMetadataFileScans(IcebergTableMetadata * metadata, List *dataFiles,
+													  List *deleteFiles, List **fileScans,
+													  List **positionDeleteScans, List **equalityDeleteScans,
+													  List **equalityDeleteReadGroups);

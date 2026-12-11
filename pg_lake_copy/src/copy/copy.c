@@ -48,6 +48,7 @@
 #include "pg_lake/fdw/partition_pushdown.h"
 #include "pg_lake/fdw/partition_transform.h"
 #include "pg_lake/fdw/snapshot.h"
+#include "pg_lake/fdw/equality_delete.h"
 #include "pg_lake/fdw/writable_table.h"
 #include "pg_lake/fdw/schema_operations/register_field_ids.h"
 #include "pg_lake/partitioning/partition_by_parser.h"
@@ -893,6 +894,28 @@ GenerateReadDataSourceQuery(char *sourcePath, CopyDataFormat sourceFormat,
 
 		FetchAllDataAndDeleteFilesFromCurrentSnapshot(metadata, &dataFiles, &deleteFiles);
 
+		List	   *fileScans = NIL;
+		List	   *positionDeleteScans = NIL;
+		List	   *equalityDeleteScans = NIL;
+		List	   *equalityDeleteReadGroups = NIL;
+
+		BuildIcebergMetadataFileScans(metadata, dataFiles, deleteFiles,
+									  &fileScans, &positionDeleteScans,
+									  &equalityDeleteScans, &equalityDeleteReadGroups);
+		if (equalityDeleteReadGroups != NIL)
+		{
+			uint64		rowCount = 0;
+
+			if (EnableEqualityDeleteValidation)
+				ValidateEqualityDeleteFiles(equalityDeleteScans);
+
+			return EqualityDeleteReadQuery(equalityDeleteReadGroups,
+										   GetFileScanPathList(positionDeleteScans,
+															   &rowCount, false),
+										   sourceCompression, tupleDesc, options,
+										   schema, columnNameSchema, readFlags);
+		}
+
 		foreach_ptr(DataFile, dataFile, dataFiles)
 		{
 			ErrorIfDataFileNotParquet(dataFile);
@@ -915,6 +938,7 @@ GenerateReadDataSourceQuery(char *sourcePath, CopyDataFormat sourceFormat,
 
 	return ReadDataSourceQuery(dataFileList,
 							   positionDeleteList,
+							   NIL,
 							   sourceFormat,
 							   sourceCompression,
 							   tupleDesc,

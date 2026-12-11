@@ -738,14 +738,31 @@ CreateTableScanForIcebergMetadata(Oid relationId, IcebergTableMetadata * metadat
 	FetchAllDataAndDeleteFilesFromCurrentSnapshot(metadata, &dataFiles, &deleteFiles);
 
 	List	   *retainedFiles = PruneDataFiles(relationId, dataFiles, baseRestrictInfoList, PARTIAL_MATCH);
-	List	   *fileConstants = FileConstantsForDataFiles(metadata, retainedFiles);
 
-	ConvertIcebergDataFilesToFileScan(retainedFiles, deleteFiles, fileConstants,
-									  fileScans, positionDeleteScans);
-	*equalityDeleteReadGroups = PlanIcebergEqualityDeletes(metadata, retainedFiles, deleteFiles,
-														   *fileScans, equalityDeleteScans);
+	BuildIcebergMetadataFileScans(metadata, retainedFiles, deleteFiles,
+								  fileScans, positionDeleteScans,
+								  equalityDeleteScans, equalityDeleteReadGroups);
 }
 
+/*
+ * BuildIcebergMetadataFileScans builds file scans, position-delete scans and
+ * equality-delete read groups for the given data files. The caller has
+ * already decided which data files to include. File constants for identity
+ * partition columns are attached to each data-file scan.
+ */
+void
+BuildIcebergMetadataFileScans(IcebergTableMetadata * metadata, List *dataFiles,
+							  List *deleteFiles, List **fileScans,
+							  List **positionDeleteScans, List **equalityDeleteScans,
+							  List **equalityDeleteReadGroups)
+{
+	List	   *fileConstants = FileConstantsForDataFiles(metadata, dataFiles);
+
+	ConvertIcebergDataFilesToFileScan(dataFiles, deleteFiles, fileConstants,
+									  fileScans, positionDeleteScans);
+	*equalityDeleteReadGroups = PlanIcebergEqualityDeletes(metadata, dataFiles, deleteFiles,
+														   *fileScans, equalityDeleteScans);
+}
 
 /*
  * CreateTableScanForExternalTableChanges creates a table scan for an external
@@ -1125,6 +1142,27 @@ FileConstantsArgument(List *paths, List *fileConstants)
 		return NULL;
 
 	return quote_literal_cstr(lines.data);
+}
+
+
+/*
+ * FileScanConstantsArgument returns the file_constants argument of
+ * read_parquet for the constants of the given PgLakeFileScans, or NULL if
+ * they have none.
+ */
+char *
+FileScanConstantsArgument(List *fileScans)
+{
+	List	   *paths = NIL;
+	List	   *fileConstants = NIL;
+
+	foreach_ptr(PgLakeFileScan, fileScan, fileScans)
+	{
+		paths = lappend(paths, fileScan->path);
+		fileConstants = lappend(fileConstants, fileScan->constants);
+	}
+
+	return FileConstantsArgument(paths, fileConstants);
 }
 
 

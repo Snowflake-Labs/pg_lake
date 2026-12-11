@@ -21,6 +21,7 @@ from pyiceberg.schema import Schema
 from pyiceberg.types import (
     DecimalType,
     FixedType,
+    IntegerType,
     LongType,
     NestedField,
     StringType,
@@ -28,7 +29,13 @@ from pyiceberg.types import (
 )
 
 from utils_pytest import *
+from helpers import server_params
 from helpers.polaris import *
+from helpers.spark import (
+    create_spark_catalog_database,
+    spark_rest_catalog,
+    spark_session,
+)
 
 
 NAMESPACE = "external_writable"
@@ -1249,6 +1256,94 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
         rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
+
+
+def test_update_delete_rejected_with_equality_deletes(
+    rest_catalog, spark_rest_catalog, set_polaris_gucs, installcheck
+):
+    """UPDATE and DELETE cannot read the row locations of a table whose
+    snapshot has equality deletes, so they stop with an error."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server and Spark")
+
+    table = rest_catalog.create_table(
+        f"{NAMESPACE}.equality_deletes",
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=True),
+            NestedField(2, "val", StringType(), required=False),
+        ),
+    )
+    table.append(
+        pyarrow.Table.from_pylist(
+            [{"id": 1, "val": "keep"}, {"id": 2, "val": "gone"}],
+            schema=pyarrow.schema(
+                [
+                    pyarrow.field("id", pyarrow.int32(), nullable=False),
+                    pyarrow.field("val", pyarrow.string()),
+                ]
+            ),
+        )
+    )
+
+    # another engine deletes id 2 with an equality delete; the key is an
+    # int because py4j passes Python ints to Java as Integer
+    jvm = spark_rest_catalog._jvm
+    iceberg = jvm.org.apache.iceberg
+    spark_table = iceberg.spark.Spark3Util.loadIcebergTable(
+        spark_rest_catalog._jsparkSession,
+        f"{server_params.SPARK_REST_CATALOG}.{NAMESPACE}.equality_deletes",
+    )
+    names = jvm.java.util.ArrayList()
+    names.add("id")
+    keys = spark_table.schema().select(names)
+    ids = spark_rest_catalog.sparkContext._gateway.new_array(jvm.int, 1)
+    ids[0] = 1
+    factory = (
+        getattr(iceberg.data, "GenericFileWriterFactory$Builder")(spark_table)
+        .equalityFieldIds(ids)
+        .equalityDeleteRowSchema(keys)
+        .build()
+    )
+    output = iceberg.encryption.EncryptedFiles.encryptedOutput(
+        spark_table.io().newOutputFile(
+            f"{spark_table.location()}/data/equality-delete.parquet"
+        ),
+        iceberg.encryption.EncryptionKeyMetadata.empty(),
+    )
+    writer = factory.newEqualityDeleteWriter(output, spark_table.spec(), None)
+    try:
+        record = iceberg.data.GenericRecord.create(keys)
+        record.setField("id", 2)
+        writer.write(record)
+    finally:
+        writer.close()
+    spark_table.newRowDelta().addDeletes(writer.toDeleteFile()).commit()
+
+    pg_name = f'"{NAMESPACE}".equality_deletes'
+    conn = autocommit_conn()
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
+            conn,
+        )
+        assert run_query(f"SELECT * FROM {pg_name}", conn) == [[1, "keep"]]
+
+        for statement in [
+            f"UPDATE {pg_name} SET val = 'changed' WHERE id = 1",
+            f"DELETE FROM {pg_name} WHERE id = 1",
+        ]:
+            error = run_command(statement, conn, raise_error=False)
+            assert "because it has equality delete files" in str(error), statement
+
+        # nothing reached the catalog
+        table.refresh()
+        assert len(table.snapshots()) == 2
+        assert run_query(f"SELECT * FROM {pg_name}", conn) == [[1, "keep"]]
+    finally:
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(f"{NAMESPACE}.equality_deletes")
 
 
 def test_decimal_columns_keep_precision(rest_catalog, set_polaris_gucs, installcheck):

@@ -123,7 +123,7 @@ DeleteFromParquetQuery(char *sourceDataFilePath, List *positionDeleteFiles,
 	List	   *formatOptions = NIL;
 
 	char	   *readFileQuery =
-		ReadDataSourceQuery(list_make1(sourceDataFilePath), positionDeleteFiles,
+		ReadDataSourceQuery(list_make1(sourceDataFilePath), positionDeleteFiles, NIL,
 							DATA_FORMAT_PARQUET, DATA_COMPRESSION_INVALID,
 							expectedDesc, formatOptions, schema, NULL, NULL,
 							stats, READ_DATA_READ_ROW_LOCATION);
