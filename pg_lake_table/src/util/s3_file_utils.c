@@ -45,8 +45,11 @@ PG_FUNCTION_INFO_V1(pg_lake_delete_file);
 
 static bool IsFileListSupportedUrl(char *path);
 
-/* lake_file.enable_delete_function setting */
-bool		EnableDeleteFileFunction = false;
+/*
+ * pg_lake_table.enable_delete_file_function, deprecated: EXECUTE on
+ * lake_file.delete decides who can delete files. To be removed.
+ */
+bool		EnableDeleteFileFunction = true;
 
 
 /*

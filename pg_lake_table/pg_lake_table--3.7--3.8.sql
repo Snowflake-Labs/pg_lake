@@ -15,3 +15,7 @@ LANGUAGE C STRICT;
 CREATE FOREIGN DATA WRAPPER pg_lake_remote
   HANDLER pg_lake_table_handler
   VALIDATOR pg_lake_remote_validator;
+
+-- Deleting a file is gated by EXECUTE on lake_file.delete rather than by
+-- pg_lake_table.enable_delete_file_function, which is deprecated.
+REVOKE ALL ON FUNCTION lake_file.delete(text) FROM public;

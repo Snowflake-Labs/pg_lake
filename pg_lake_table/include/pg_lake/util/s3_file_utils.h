@@ -17,5 +17,5 @@
 
 #pragma once
 
-/* lake_file.enable_delete_function setting */
+/* pg_lake_table.enable_delete_file_function, deprecated */
 extern bool EnableDeleteFileFunction;
