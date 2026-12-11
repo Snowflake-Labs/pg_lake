@@ -591,7 +591,9 @@ with `load_from` or `definition_from`, and by `COPY ... FROM` an Iceberg metadat
 ## Reading external equality deletes
 
 Read-only external Iceberg v2 tables apply Parquet equality delete files as well as
-position deletes. Equality keys are Iceberg field IDs, independent of column
+position deletes. `COPY ... FROM` an Iceberg metadata file applies them the same way.
+UPDATE and DELETE on a writable external table whose snapshot has equality delete
+files are rejected with an error. Equality keys are Iceberg field IDs, independent of column
 names or physical column order. Single and composite keys, NULL values, multiple
 key sets, and duplicate rows are supported. Deletes apply only to older data
 sequence numbers and matching partition specs and tuples; a delete written with

@@ -249,6 +249,17 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 
 	if (tableScan->equalityDeleteReadGroups != NIL)
 	{
+		/*
+		 * The equality delete read does not emit the row locations that
+		 * UPDATE and DELETE need.
+		 */
+		if (tableScan->isUpdateDelete)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("UPDATE and DELETE are not supported on table \"%s\" "
+							"because it has equality delete files",
+							get_rel_name(relationId))));
+
 		if (EnableEqualityDeleteValidation && !tableScan->equalityDeleteFilesValidated)
 		{
 			ValidateEqualityDeleteFiles(tableScan->equalityDeleteScans);
