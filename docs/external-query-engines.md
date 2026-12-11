@@ -144,7 +144,8 @@ that changed is closed and replaced. A kept connection first gets an empty query
 of the session's `TimeZone`, so that one a firewall dropped while it was idle turns out broken
 before the scan sends its query, and a new connection replaces it: a query is never sent twice.
 A connection whose packets are dropped without a reset only turns out broken when TCP gives up
-on it, which libpq's `tcp_user_timeout` in the server's `conninfo` brings forward. With
+on it, which libpq's `tcp_user_timeout` in the server's `conninfo` brings forward. If
+`statement_timeout` fires first, the query fails as canceled instead of reconnecting. With
 `keep_connections` set to `false` on a server, each scan connects and disconnects.
 
 ```sql

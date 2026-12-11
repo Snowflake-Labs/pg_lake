@@ -539,7 +539,8 @@ CloseIdleQueryEngineConnections(QueryEngineConnectionCacheEntry * cacheEntry)
 
 /*
  * CloseInvalidatedQueryEngineConnections closes the idle connections of the
- * cache entries whose server or user mapping changed.
+ * cache entries whose server or user mapping changed, and removes the entries
+ * left without connections, such as those of a dropped server or role.
  */
 static void
 CloseInvalidatedQueryEngineConnections(void)
@@ -555,6 +556,9 @@ CloseInvalidatedQueryEngineConnections(void)
 	{
 		if (cacheEntry->invalidated)
 			CloseIdleQueryEngineConnections(cacheEntry);
+
+		if (cacheEntry->idleConnections == NIL && cacheEntry->connectionsInUse == 0)
+			hash_search(QueryEngineConnectionCache, &cacheEntry->key, HASH_REMOVE, NULL);
 	}
 }
 
