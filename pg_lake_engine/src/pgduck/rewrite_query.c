@@ -2940,10 +2940,18 @@ RewriteFuncExprArrayLength(Node *node, void *context)
 	if (list_length(funcExpr->args) != 2 || funcExpr->funcid != F_ARRAY_LENGTH)
 		return node;
 
-	/* wrap in nullif(..., 0) to cancel out 0 value */
+	/*
+	 * wrap in nullif(..., 0) to cancel out 0 value, with the operator and
+	 * result type that the parser gives NULLIF, which the planner and deparse
+	 * look up
+	 */
 	NullIfExpr *nullifExpr = makeNode(NullIfExpr);
 
+	nullifExpr->opno = Int4EqualOperator;
+	nullifExpr->opfuncid = F_INT4EQ;
+	nullifExpr->opresulttype = INT4OID;
 	nullifExpr->args = list_make2(funcExpr, MakeIntConst(0));
+	nullifExpr->location = -1;
 
 	return (Node *) nullifExpr;
 }
