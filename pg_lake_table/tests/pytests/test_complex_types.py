@@ -230,6 +230,44 @@ def test_struct_decimal_field_keeps_precision(pg_conn, pgduck_conn, s3, extensio
     pg_conn.rollback()
 
 
+def test_map_decimal_value_keeps_precision(
+    pg_conn, superuser_conn, pgduck_conn, s3, extension
+):
+    """The type made for a map keeps the precision and scale of a decimal
+    value, also when a map type with plain numeric values exists."""
+    url = f"s3://{TEST_BUCKET}/test_map_decimal_value_keeps_precision/data.parquet"
+    run_command(
+        f"COPY (SELECT MAP {{'a': 1.25::DECIMAL(10,2)}} AS m) TO '{url}'",
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    # the type a version that dropped the typmod made for the same map
+    run_command("SELECT map_type.create('text', 'numeric')", superuser_conn)
+    superuser_conn.commit()
+
+    run_command(
+        f"CREATE FOREIGN TABLE map_decimal () SERVER pg_lake OPTIONS (path '{url}')",
+        pg_conn,
+    )
+
+    value_type = run_query(
+        """SELECT col.atttypid::regtype::text, format_type(val.atttypid, val.atttypmod)
+           FROM pg_attribute col
+           JOIN pg_type map ON map.oid = col.atttypid
+           JOIN pg_type pairs ON pairs.oid = map.typbasetype
+           JOIN pg_type pair ON pair.oid = pairs.typelem
+           JOIN pg_attribute val ON val.attrelid = pair.typrelid AND val.attname = 'val'
+           WHERE col.attrelid = 'map_decimal'::regclass AND col.attname = 'm'""",
+        pg_conn,
+    )
+    assert value_type == [["map_type.key_text_val_numeric_10_2", "numeric(10,2)"]]
+
+    assert run_query("SELECT m->'a' FROM map_decimal", pg_conn) == [[Decimal("1.25")]]
+
+    pg_conn.rollback()
+
+
 # This test verifies #788 behavior and fix for a MAP type as part of a composite type
 def test_map_inside_composite_type(pg_conn, extension, s3):
     url = f"s3://{TEST_BUCKET}/test_map_inside_composite_type/data.parquet"

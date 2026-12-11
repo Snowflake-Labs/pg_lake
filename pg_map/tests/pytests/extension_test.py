@@ -160,6 +160,94 @@ def test_array_keys_and_vals(pg_conn, pg_map):
     pg_conn.rollback()
 
 
+def test_type_modifiers(pg_conn, pg_map):
+    run_command(
+        "CREATE TEMP TABLE typmods (n numeric(10,2), v varchar(20), t timestamptz(3))",
+        pg_conn,
+    )
+    typmods = dict(
+        run_query(
+            "SELECT attname, atttypmod FROM pg_attribute "
+            "WHERE attrelid = 'typmods'::regclass AND attnum > 0",
+            pg_conn,
+        )
+    )
+
+    # no modifier keeps the name of the form without them
+    result = run_query(
+        "SELECT map_type.create('text', 'numeric', NULL, -1, NULL)", pg_conn
+    )
+    assert result[0]["create"] == "map_type.key_text_val_numeric"
+
+    # a modifier is kept, and named, so maps that differ only in it differ
+    for _ in range(2):
+        result = run_query(
+            f"SELECT map_type.create('text', 'numeric', NULL, -1, {typmods['n']})",
+            pg_conn,
+        )
+        assert result[0]["create"] == "map_type.key_text_val_numeric_10_2"
+
+    result = run_query(
+        f"""SELECT map_type.create('varchar', 'timestamptz[]', NULL,
+                                   {typmods['v']}, {typmods['t']}),
+                   map_type.create('text', 'numeric[]', NULL, -1, {typmods['n']})""",
+        pg_conn,
+    )
+    assert list(result[0]) == [
+        "map_type.key_varchar_20_val_timestamptz_3_array",
+        "map_type.key_text_val_numeric_10_2_array",
+    ]
+
+    result = run_query(
+        """SELECT a.attname, format_type(a.atttypid, a.atttypmod)
+           FROM pg_type t JOIN pg_attribute a ON a.attrelid = t.typrelid
+           WHERE t.typname IN ('pair_text_numeric_10_2', 'pair_varchar_20_timestamptz_3_array')
+           ORDER BY t.typname, a.attnum""",
+        pg_conn,
+    )
+    assert result == [
+        ["key", "text"],
+        ["val", "numeric(10,2)"],
+        ["key", "character varying(20)"],
+        ["val", "timestamp(3) with time zone[]"],
+    ]
+
+    # values are coerced to the modifier
+    result = run_query(
+        """SELECT '{"(a,1.234)"}'::map_type.key_text_val_numeric_10_2->'a'""",
+        pg_conn,
+    )
+    assert str(result[0][0]) == "1.23"
+
+    result = run_query(
+        "SELECT map_type.create('text', 'integer', NULL, -1, 5)",
+        pg_conn,
+        raise_error=False,
+    )
+    assert "type integer does not take a type modifier" in result
+    pg_conn.rollback()
+
+    result = run_query(
+        "SELECT map_type.create('text', 'numeric', NULL, -1, -2)",
+        pg_conn,
+        raise_error=False,
+    )
+    assert "invalid type modifier -2" in result
+    pg_conn.rollback()
+
+    # a type of the given name is only reused if its modifiers match
+    run_query("SELECT map_type.create('text', 'numeric')", pg_conn)
+    result = run_query(
+        f"""SELECT map_type.create('text', 'numeric', 'key_text_val_numeric',
+                                   -1, {typmods['n']})""",
+        pg_conn,
+        raise_error=False,
+    )
+    assert "has mismatched value types; expected: numeric(10,2), got: numeric" in result
+
+    pg_conn.rollback()
+
+
 def test_nested_values(pg_conn, pg_map):
     # Test creating nested map type
     result = run_query(
