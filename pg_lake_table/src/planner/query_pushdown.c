@@ -1700,33 +1700,48 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	 */
 	ParamListInfo planParamListInfo = copyParamList(paramListInfo);
 
-	if (scanState->computesIOCasts)
+	bool		explainRequested = eflags & EXEC_FLAG_EXPLAIN_ONLY;
+	List	   *queryParams = NIL;
+	int			numParams = paramListInfo != NULL ? paramListInfo->numParams : 0;
+	int			lastParamId = numParams;
+
+	if (explainRequested || scanState->computesIOCasts)
 	{
-		List	   *queryParams = NIL;
-		int			lastParamId = paramListInfo != NULL ? paramListInfo->numParams : 0;
 		ListCell   *paramCell = NULL;
 
 		FindAllParams((Node *) scanState->query, &queryParams);
 
 		foreach(paramCell, queryParams)
 			lastParamId = Max(lastParamId, ((Param *) lfirst(paramCell))->paramid);
+	}
 
+	/* the casts that EXPLAIN without ANALYZE shows as parameters */
+	List	   *castParamTypes = NIL;
+
+	if (scanState->computesIOCasts)
+	{
 		ComputeIOCastsContext context = {
 			.planState = &node->ss.ps,
-			.explainOnly = (eflags & EXEC_FLAG_EXPLAIN_ONLY) != 0,
+			.explainOnly = explainRequested,
 			.nextParamId = lastParamId + 1,
 			.paramTypes = NIL
 		};
 		Node	   *computedQuery = ComputeIOCastsMutator(copyObject((Node *) scanState->query),
 														  &context);
 
-		/* the casts of EXPLAIN without ANALYZE are parameters without values */
-		if (context.paramTypes != NIL)
-			paramListInfo = AddNullParameters(paramListInfo, queryParams,
-											  lastParamId, context.paramTypes);
-
+		castParamTypes = context.paramTypes;
 		scanState->query = RewriteQueryTreeForPGDuck((Query *) computedQuery);
 	}
+
+	/*
+	 * EXPLAIN without ANALYZE has DuckDB explain the query with NULL for the
+	 * parameters without values, as with GENERIC_PLAN, and for those casts.
+	 * Those are the ones past the end of the list: copyParamList above
+	 * fetched a value, or NULL, into each of its slots.
+	 */
+	if (explainRequested && (lastParamId > numParams || castParamTypes != NIL))
+		paramListInfo = AddNullParameters(paramListInfo, queryParams,
+										  lastParamId, castParamTypes);
 
 	/* in some scenarios, we modify the query */
 	Query	   *scanQuery = copyObject(scanState->query);
@@ -1783,8 +1798,6 @@ QueryPushdownBeginScan(CustomScanState *node, EState *estate, int eflags)
 	PgLakeScanSnapshot *snapshot =
 		CreatePgLakeScanSnapshot(rteList, relationRestrictionsList, planParamListInfo,
 								 includeChildren, InvalidOid);
-
-	bool		explainRequested = eflags & EXEC_FLAG_EXPLAIN_ONLY;
 
 	if (!explainRequested)
 		CountCatalogTableScans(rteList);
