@@ -4,5 +4,5 @@ default_version = '3.8'
 module_pathname = '$libdir/pg_lake'
 relocatable = false
 schema = pg_catalog
-requires = 'pg_lake_table,pg_lake_copy'
+requires = 'pg_lake_table,pg_lake_copy,pg_extension_updater'
 #!shared_preload_libraries = '$libdir/pg_lake'
