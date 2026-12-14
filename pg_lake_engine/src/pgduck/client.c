@@ -16,17 +16,23 @@
  */
 
 #include "postgres.h"
+
+#include <poll.h>
+
 #include "utils/hsearch.h"
 #include "miscadmin.h"
 #include "libpq-fe.h"
 
 #include "access/hash.h"
 #include "access/xact.h"
+#include "foreign/foreign.h"
 #include "pg_lake/pgduck/client.h"
 #include "pgtime.h"
 #include "storage/latch.h"
 #include "utils/builtins.h"
+#include "utils/inval.h"
 #include "utils/memutils.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
@@ -52,6 +58,8 @@ static void PGDuckClientSubtransactionCallback(SubXactEvent event,
 											   SubTransactionId parentSubid,
 											   void *arg);
 static uint32 ReleaseAllPGDuckConnections(SubTransactionId subTransactionId);
+static void ReleasePGDuckConnectionToCache(PGDuckConnection * pgDuckConnection,
+										   bool keepIfIdle);
 static void CancelRunningCommandOnConnection(PGconn *conn);
 static bool CancelQuery(PGconn *conn);
 static bool StartCancelQuery(PGconn *conn, TimestampTz endtime);
@@ -59,6 +67,16 @@ static bool FinishCancelQuery(PGconn *conn, TimestampTz endtime, bool consume_in
 static bool WaitForLastResultWithTimeout(PGconn *conn, TimestampTz endtime,
 										 PGresult **result, bool *timed_out);
 typedef struct PGDuckTimeZoneEntry PGDuckTimeZoneEntry;
+typedef struct QueryEngineConnectionCacheEntry QueryEngineConnectionCacheEntry;
+
+static void SetupQueryEngineConnectionCache(void);
+static void InvalidateQueryEngineConnections(Datum arg, int cacheId, uint32 hashValue);
+static QueryEngineConnectionCacheEntry * GetQueryEngineConnectionCacheEntry(Oid serverId,
+																			Oid userId,
+																			Oid userMappingId);
+static void CloseIdleQueryEngineConnections(QueryEngineConnectionCacheEntry * cacheEntry);
+static void CloseInvalidatedQueryEngineConnections(void);
+static bool IdleConnectionHasInput(PGconn *connection);
 
 static void LogPGDuckErrorClass(const char *errorClass);
 static void SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId);
@@ -84,6 +102,16 @@ static HTAB *PgDuckConnectionHash = NULL;
 static MemoryContext PgDuckConnectionMemoryContext = NULL;
 static bool IsPGDuckClientInitialized = false;
 
+/* key of the cached connections to an external query engine */
+typedef struct QueryEngineConnectionCacheKey
+{
+	Oid			serverId;
+	Oid			userId;
+}			QueryEngineConnectionCacheKey;
+
+static QueryEngineConnectionInfo * MakeQueryEngineConnectionInfo(QueryEngineConnectionCacheKey key,
+																 bool valid, bool inUse);
+
 /* hash entry */
 typedef struct PgDuckServerConnectionHashEntry
 {
@@ -94,7 +122,51 @@ typedef struct PgDuckServerConnectionHashEntry
 	/* opened by ConnectToExternalQueryEngine, which reserved an fd */
 	bool		releaseExternalFD;
 
+	/*
+	 * Cache that a connection to an external query engine goes back to when
+	 * it is released, with an InvalidOid server if it is not kept, and the
+	 * generation of the cache entry that it was opened in.
+	 */
+	QueryEngineConnectionCacheKey cacheKey;
+	uint32		cacheGeneration;
+
 }			PgDuckServerConnectionHashEntry;
+
+/* a connection in the cache that no one uses */
+typedef struct IdleQueryEngineConnection
+{
+	PGconn	   *conn;
+	char	   *timeZoneName;
+}			IdleQueryEngineConnection;
+
+/*
+ * Connections that a user keeps to the external query engine of a foreign
+ * server, which reach it with the user mapping userMappingId.
+ *
+ * Connections are not shared between users, even through the PUBLIC user
+ * mapping, since whether a user has to authenticate with a password depends
+ * on the user.
+ */
+struct QueryEngineConnectionCacheEntry
+{
+	QueryEngineConnectionCacheKey key;
+	Oid			userMappingId;
+	uint32		serverHashValue;
+	uint32		userMappingHashValue;
+
+	/*
+	 * The server or the user mapping changed, so the connections are closed
+	 * instead of reused. Reopening the entry starts a new generation, whose
+	 * connections the ones still in use from before are not part of.
+	 */
+	bool		invalidated;
+	uint32		generation;
+
+	List	   *idleConnections;
+	int			connectionsInUse;
+};
+
+static HTAB *QueryEngineConnectionCache = NULL;
 
 /*
  * Query engine zone to set for a session TimeZone this backend has used on a
@@ -130,6 +202,7 @@ InitializePGDuckClient(void)
 	RegisterSubXactCallback(PGDuckClientSubtransactionCallback, NULL);
 
 	SetupPgDuckConnectionHash();
+	SetupQueryEngineConnectionCache();
 
 	IsPGDuckClientInitialized = true;
 }
@@ -164,6 +237,32 @@ SetupPgDuckConnectionHash(void)
 
 	PgDuckConnectionHash = hash_create("pgduck_server connection cache hash",
 									   16, &hashInfo, hashFlags);
+}
+
+
+/*
+ * SetupQueryEngineConnectionCache sets up the cache of connections to
+ * external query engines, which outlive transactions, and closes them once
+ * their server or user mapping changes.
+ */
+static void
+SetupQueryEngineConnectionCache(void)
+{
+	HASHCTL		hashInfo;
+
+	memset(&hashInfo, 0, sizeof(hashInfo));
+	hashInfo.keysize = sizeof(QueryEngineConnectionCacheKey);
+	hashInfo.entrysize = sizeof(QueryEngineConnectionCacheEntry);
+	hashInfo.hcxt = PgDuckConnectionMemoryContext;
+
+	QueryEngineConnectionCache = hash_create("query engine connection cache",
+											 8, &hashInfo,
+											 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	CacheRegisterSyscacheCallback(FOREIGNSERVEROID,
+								  InvalidateQueryEngineConnections, (Datum) 0);
+	CacheRegisterSyscacheCallback(USERMAPPINGOID,
+								  InvalidateQueryEngineConnections, (Datum) 0);
 }
 
 
@@ -246,7 +345,9 @@ TryGetPGDuckConnection(char **errorMessage)
 /*
  * TryGetPGDuckConnectionWithConninfo is like TryGetPGDuckConnection, but
  * connects to the external query engine of the given foreign server at the
- * given conninfo.
+ * given conninfo, for the given user, who reaches it with the given user
+ * mapping. With a valid serverId, releasing the connection keeps it in the
+ * cache for TakeCachedQueryEngineConnection.
  *
  * The engine may be on another host, so unlike pgduck_server's socket the
  * connection attempt can block for long, and statement_timeout or a cancel
@@ -254,6 +355,7 @@ TryGetPGDuckConnection(char **errorMessage)
  */
 PGDuckConnection *
 TryGetPGDuckConnectionWithConninfo(const char *conninfo, const char *serverName,
+								   Oid serverId, Oid userId, Oid userMappingId,
 								   char **errorMessage)
 {
 	InitializePGDuckClient();
@@ -275,7 +377,326 @@ TryGetPGDuckConnectionWithConninfo(const char *conninfo, const char *serverName,
 		return NULL;
 	}
 
-	return TrackPGDuckConnection(connection, serverName, true);
+	PGDuckConnection *pgDuckConnection = TrackPGDuckConnection(connection, serverName, true);
+	const char *reportedZoneName = PQparameterStatus(connection, "TimeZone");
+
+	if (reportedZoneName != NULL)
+		pgDuckConnection->timeZoneName =
+			MemoryContextStrdup(PgDuckConnectionMemoryContext, reportedZoneName);
+
+	if (OidIsValid(serverId))
+	{
+		QueryEngineConnectionCacheEntry *cacheEntry =
+			GetQueryEngineConnectionCacheEntry(serverId, userId, userMappingId);
+		PgDuckServerConnectionHashEntry *entry =
+			hash_search(PgDuckConnectionHash, &pgDuckConnection->connectionId,
+						HASH_FIND, NULL);
+
+		entry->cacheKey = cacheEntry->key;
+		entry->cacheGeneration = cacheEntry->generation;
+		cacheEntry->connectionsInUse++;
+	}
+
+	return pgDuckConnection;
+}
+
+
+/*
+ * TakeCachedQueryEngineConnection returns an idle connection to the external
+ * query engine of the given foreign server that the given user kept, or NULL.
+ *
+ * A connection that the engine closed is dropped, as is one that did not use
+ * a password if the user now has to use one, which happens when a superuser
+ * stops being one.
+ */
+PGDuckConnection *
+TakeCachedQueryEngineConnection(Oid serverId, Oid userId, Oid userMappingId,
+								bool passwordRequired, const char *serverName)
+{
+	InitializePGDuckClient();
+
+	QueryEngineConnectionCacheEntry *cacheEntry =
+		GetQueryEngineConnectionCacheEntry(serverId, userId, userMappingId);
+
+	while (cacheEntry->idleConnections != NIL)
+	{
+		IdleQueryEngineConnection *idleConnection = linitial(cacheEntry->idleConnections);
+		PGconn	   *connection = idleConnection->conn;
+		char	   *timeZoneName = idleConnection->timeZoneName;
+
+		cacheEntry->idleConnections = list_delete_first(cacheEntry->idleConnections);
+		pfree(idleConnection);
+
+		if (PQstatus(connection) != CONNECTION_OK ||
+			IdleConnectionHasInput(connection) ||
+			(passwordRequired && !PQconnectionUsedPassword(connection)))
+		{
+			DisconnectFromExternalQueryEngine(connection);
+
+			if (timeZoneName != NULL)
+				pfree(timeZoneName);
+
+			continue;
+		}
+
+		PGDuckConnection *pgDuckConnection = TrackPGDuckConnection(connection, serverName, true);
+		PgDuckServerConnectionHashEntry *entry =
+			hash_search(PgDuckConnectionHash, &pgDuckConnection->connectionId,
+						HASH_FIND, NULL);
+
+		pgDuckConnection->timeZoneName = timeZoneName;
+		pgDuckConnection->kept = true;
+		entry->cacheKey = cacheEntry->key;
+		entry->cacheGeneration = cacheEntry->generation;
+		cacheEntry->connectionsInUse++;
+
+		return pgDuckConnection;
+	}
+
+	return NULL;
+}
+
+
+/*
+ * IdleConnectionHasInput returns whether the engine sent something on an idle
+ * connection, or closed it, such as when it terminated the backend that
+ * served the connection.
+ */
+static bool
+IdleConnectionHasInput(PGconn *connection)
+{
+	struct pollfd pollFd = {.fd = PQsocket(connection),.events = POLLIN};
+
+	/* a poll that fails, such as when a signal interrupts it, tells nothing */
+	return poll(&pollFd, 1, 0) > 0;
+}
+
+
+/*
+ * GetQueryEngineConnectionCacheEntry returns the cache entry of the given
+ * server and user. An entry that was invalidated, or whose user now reaches
+ * the server with another user mapping, closes its idle connections and
+ * starts a new generation.
+ */
+static QueryEngineConnectionCacheEntry *
+GetQueryEngineConnectionCacheEntry(Oid serverId, Oid userId, Oid userMappingId)
+{
+	QueryEngineConnectionCacheKey key = {.serverId = serverId,.userId = userId};
+	bool		found = false;
+	QueryEngineConnectionCacheEntry *cacheEntry =
+		hash_search(QueryEngineConnectionCache, &key, HASH_ENTER, &found);
+
+	if (!found)
+	{
+		cacheEntry->idleConnections = NIL;
+		cacheEntry->connectionsInUse = 0;
+		cacheEntry->generation = 0;
+	}
+	else if (cacheEntry->invalidated || cacheEntry->userMappingId != userMappingId)
+	{
+		CloseIdleQueryEngineConnections(cacheEntry);
+		cacheEntry->generation++;
+	}
+	else
+		return cacheEntry;
+
+	cacheEntry->userMappingId = userMappingId;
+	cacheEntry->serverHashValue =
+		GetSysCacheHashValue1(FOREIGNSERVEROID, ObjectIdGetDatum(serverId));
+	cacheEntry->userMappingHashValue = OidIsValid(userMappingId) ?
+		GetSysCacheHashValue1(USERMAPPINGOID, ObjectIdGetDatum(userMappingId)) : 0;
+	cacheEntry->invalidated = false;
+
+	return cacheEntry;
+}
+
+
+/*
+ * CloseIdleQueryEngineConnections closes the idle connections of a cache
+ * entry.
+ */
+static void
+CloseIdleQueryEngineConnections(QueryEngineConnectionCacheEntry * cacheEntry)
+{
+	ListCell   *idleCell = NULL;
+
+	foreach(idleCell, cacheEntry->idleConnections)
+	{
+		IdleQueryEngineConnection *idleConnection = lfirst(idleCell);
+
+		DisconnectFromExternalQueryEngine(idleConnection->conn);
+
+		if (idleConnection->timeZoneName != NULL)
+			pfree(idleConnection->timeZoneName);
+
+		pfree(idleConnection);
+	}
+
+	list_free(cacheEntry->idleConnections);
+	cacheEntry->idleConnections = NIL;
+}
+
+
+/*
+ * CloseInvalidatedQueryEngineConnections closes the idle connections of the
+ * cache entries whose server or user mapping changed, and removes the entries
+ * left without connections, such as those of a dropped server or role.
+ */
+static void
+CloseInvalidatedQueryEngineConnections(void)
+{
+	if (QueryEngineConnectionCache == NULL)
+		return;
+
+	HASH_SEQ_STATUS status;
+	QueryEngineConnectionCacheEntry *cacheEntry = NULL;
+
+	hash_seq_init(&status, QueryEngineConnectionCache);
+	while ((cacheEntry = hash_seq_search(&status)) != NULL)
+	{
+		if (cacheEntry->invalidated)
+			CloseIdleQueryEngineConnections(cacheEntry);
+
+		if (cacheEntry->idleConnections == NIL && cacheEntry->connectionsInUse == 0)
+			hash_search(QueryEngineConnectionCache, &cacheEntry->key, HASH_REMOVE, NULL);
+	}
+}
+
+
+/*
+ * InvalidateQueryEngineConnections marks the cache entries of a foreign
+ * server or user mapping that changed, or all of them for a hash value of 0.
+ * Connections are only closed later, since this can run in the middle of a
+ * query that uses them.
+ */
+static void
+InvalidateQueryEngineConnections(Datum arg, int cacheId, uint32 hashValue)
+{
+	HASH_SEQ_STATUS status;
+	QueryEngineConnectionCacheEntry *cacheEntry = NULL;
+
+	hash_seq_init(&status, QueryEngineConnectionCache);
+	while ((cacheEntry = hash_seq_search(&status)) != NULL)
+	{
+		if (hashValue == 0 ||
+			(cacheId == FOREIGNSERVEROID && cacheEntry->serverHashValue == hashValue) ||
+			(cacheId == USERMAPPINGOID && cacheEntry->userMappingHashValue == hashValue))
+			cacheEntry->invalidated = true;
+	}
+}
+
+
+/*
+ * GetQueryEngineConnectionInfo returns a QueryEngineConnectionInfo for each
+ * connection to an external query engine that this backend keeps, idle or in
+ * use.
+ */
+List *
+GetQueryEngineConnectionInfo(void)
+{
+	List	   *connections = NIL;
+
+	if (QueryEngineConnectionCache == NULL)
+		return NIL;
+
+	HASH_SEQ_STATUS status;
+	QueryEngineConnectionCacheEntry *cacheEntry = NULL;
+
+	hash_seq_init(&status, QueryEngineConnectionCache);
+	while ((cacheEntry = hash_seq_search(&status)) != NULL)
+	{
+		for (int idleIndex = 0; idleIndex < list_length(cacheEntry->idleConnections); idleIndex++)
+			connections = lappend(connections,
+								  MakeQueryEngineConnectionInfo(cacheEntry->key,
+																!cacheEntry->invalidated,
+																false));
+	}
+
+	/*
+	 * A connection in use can be from an earlier generation of its cache
+	 * entry, which is closed when it is released.
+	 */
+	PgDuckServerConnectionHashEntry *entry = NULL;
+
+	hash_seq_init(&status, PgDuckConnectionHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		if (!OidIsValid(entry->cacheKey.serverId))
+			continue;
+
+		cacheEntry = hash_search(QueryEngineConnectionCache, &entry->cacheKey,
+								 HASH_FIND, NULL);
+
+		bool		valid = cacheEntry != NULL && !cacheEntry->invalidated &&
+			cacheEntry->generation == entry->cacheGeneration;
+
+		connections = lappend(connections,
+							  MakeQueryEngineConnectionInfo(entry->cacheKey, valid, true));
+	}
+
+	return connections;
+}
+
+
+/*
+ * MakeQueryEngineConnectionInfo returns a QueryEngineConnectionInfo of a
+ * connection that the given cache key keeps.
+ */
+static QueryEngineConnectionInfo *
+MakeQueryEngineConnectionInfo(QueryEngineConnectionCacheKey key, bool valid, bool inUse)
+{
+	QueryEngineConnectionInfo *info = palloc0(sizeof(QueryEngineConnectionInfo));
+
+	info->serverId = key.serverId;
+	info->userId = key.userId;
+	info->valid = valid;
+	info->inUse = inUse;
+	return info;
+}
+
+
+/*
+ * DisconnectQueryEngineConnections closes the idle connections that this
+ * backend keeps to the external query engine of the given foreign server, or
+ * of every server for InvalidOid, and returns whether it closed any. Those
+ * in use are closed when they are released, with a warning now.
+ */
+bool
+DisconnectQueryEngineConnections(Oid serverId)
+{
+	bool		closedAny = false;
+
+	if (QueryEngineConnectionCache == NULL)
+		return false;
+
+	HASH_SEQ_STATUS status;
+	QueryEngineConnectionCacheEntry *cacheEntry = NULL;
+
+	hash_seq_init(&status, QueryEngineConnectionCache);
+	while ((cacheEntry = hash_seq_search(&status)) != NULL)
+	{
+		if (OidIsValid(serverId) && cacheEntry->key.serverId != serverId)
+			continue;
+
+		closedAny |= cacheEntry->idleConnections != NIL;
+		CloseIdleQueryEngineConnections(cacheEntry);
+
+		if (cacheEntry->connectionsInUse > 0)
+		{
+			ForeignServer *server = GetForeignServerExtended(cacheEntry->key.serverId,
+															 FSV_MISSING_OK);
+
+			ereport(WARNING,
+					(errmsg("cannot close a connection to server \"%s\" while it is in use",
+							server != NULL ? server->servername : "?"),
+					 errdetail("It is closed once the query that uses it ends.")));
+
+			/* so that it is closed, not kept, when it is released */
+			cacheEntry->invalidated = true;
+		}
+	}
+
+	return closedAny;
 }
 
 
@@ -290,6 +711,14 @@ void
 SetQueryEngineTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId)
 {
 	SetPGDuckTimeZone(pgDuckConnection, serverId);
+
+	const char *engineZoneName = GetQueryEngineTimeZoneName(serverId);
+
+	if (pgDuckConnection->timeZoneName != NULL)
+		pfree(pgDuckConnection->timeZoneName);
+
+	pgDuckConnection->timeZoneName = engineZoneName != NULL ?
+		MemoryContextStrdup(PgDuckConnectionMemoryContext, engineZoneName) : NULL;
 }
 
 
@@ -334,6 +763,11 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
 		entry->pgDuckConnection.serverName =
 			serverName != NULL ?
 			MemoryContextStrdup(PgDuckConnectionMemoryContext, serverName) : NULL;
+		entry->pgDuckConnection.timeZoneName = NULL;
+		entry->pgDuckConnection.kept = false;
+		entry->cacheKey.serverId = InvalidOid;
+		entry->cacheKey.userId = InvalidOid;
+		entry->cacheGeneration = 0;
 	}
 
 	return &entry->pgDuckConnection;
@@ -591,11 +1025,24 @@ RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
 
 /*
  * ReleasePGDuckConnection closes the current connection to the
- * pgduck_server, if any. Releasing a connection that was already released
- * is a no-op.
+ * pgduck_server, if any, or puts a connection to an external query engine
+ * that is kept back into the cache. Releasing a connection that was already
+ * released is a no-op.
  */
 void
 ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection)
+{
+	ReleasePGDuckConnectionToCache(pgDuckConnection, true);
+}
+
+
+/*
+ * ReleasePGDuckConnectionToCache closes a connection, or, with keepIfIdle,
+ * puts a connection to an external query engine that is kept back into the
+ * cache if it does not run a command, so that its state is known.
+ */
+static void
+ReleasePGDuckConnectionToCache(PGDuckConnection * pgDuckConnection, bool keepIfIdle)
 {
 	/*
 	 * GetPGDuckConnection never hands out an entry with a NULL conn, so a
@@ -623,7 +1070,10 @@ ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection)
 
 	PGconn	   *conn = entry->pgDuckConnection.conn;
 	char	   *serverName = entry->pgDuckConnection.serverName;
+	char	   *timeZoneName = entry->pgDuckConnection.timeZoneName;
 	bool		releaseExternalFD = entry->releaseExternalFD;
+	QueryEngineConnectionCacheKey cacheKey = entry->cacheKey;
+	uint32		cacheGeneration = entry->cacheGeneration;
 
 	/*
 	 * Clear the handle before removing the entry: HASH_REMOVE returns a
@@ -632,11 +1082,46 @@ ReleasePGDuckConnection(PGDuckConnection * pgDuckConnection)
 	 */
 	entry->pgDuckConnection.conn = NULL;
 	entry->pgDuckConnection.serverName = NULL;
+	entry->pgDuckConnection.timeZoneName = NULL;
 
 	hash_search(PgDuckConnectionHash, &connectionId, HASH_REMOVE, NULL);
 
 	if (serverName != NULL)
 		pfree(serverName);
+
+	QueryEngineConnectionCacheEntry *cacheEntry = OidIsValid(cacheKey.serverId) ?
+		hash_search(QueryEngineConnectionCache, &cacheKey, HASH_FIND, NULL) : NULL;
+
+	if (cacheEntry != NULL)
+	{
+		cacheEntry->connectionsInUse--;
+
+		/*
+		 * Keep at most one idle connection per server and user: each holds a
+		 * backend on the engine and an external file descriptor, out of the
+		 * budget that postgres_fdw and dblink use too.
+		 */
+		if (keepIfIdle && !cacheEntry->invalidated &&
+			cacheEntry->idleConnections == NIL &&
+			cacheEntry->generation == cacheGeneration &&
+			PQstatus(conn) == CONNECTION_OK &&
+			PQtransactionStatus(conn) == PQTRANS_IDLE)
+		{
+			MemoryContext oldContext = MemoryContextSwitchTo(PgDuckConnectionMemoryContext);
+			IdleQueryEngineConnection *idleConnection = palloc(sizeof(IdleQueryEngineConnection));
+
+			idleConnection->conn = conn;
+			idleConnection->timeZoneName = timeZoneName;
+			cacheEntry->idleConnections = lappend(cacheEntry->idleConnections,
+												  idleConnection);
+			MemoryContextSwitchTo(oldContext);
+
+			return;
+		}
+	}
+
+	if (timeZoneName != NULL)
+		pfree(timeZoneName);
 
 	if (releaseExternalFD)
 		DisconnectFromExternalQueryEngine(conn);
@@ -802,9 +1287,12 @@ ExecuteOptionalCommandInPGDuck(char *command)
  * On a send failure we error instead of reconnecting and re-sending:
  * PQsendQuery can report failure after the query already reached the server,
  * so re-sending a write (e.g. a COPY ... TO that creates a data file) could
- * execute it twice. Every caller gets a fresh connection right before this,
- * so there is nothing to rescue by resending; the transaction just aborts and
- * retries.
+ * execute it twice. A connection to pgduck_server is a fresh one, so there is
+ * nothing to rescue by resending; the transaction just aborts and retries. A
+ * connection to an external query engine can be kept from an earlier query,
+ * and then first gets an empty query or the SET of the session's TimeZone,
+ * which runs again once on a new connection if the kept one broke while it
+ * was idle (see GetQueryEngineConnection).
  */
 PGresult *
 ExecuteQueryOnPGDuckConnection(PGDuckConnection * pgDuckConnection,
@@ -1083,6 +1571,8 @@ PGDuckClientTransactionCallback(XactEvent event, void *arg)
 			elog(WARNING, "released %d connections on transaction commit",
 				 releasedConnections);
 		}
+
+		CloseInvalidatedQueryEngineConnections();
 	}
 }
 
@@ -1113,8 +1603,8 @@ ReleaseAllPGDuckConnections(SubTransactionId subTransactionId)
 			/* cancel any running command on the connection */
 			CancelRunningCommandOnConnection(entry->pgDuckConnection.conn);
 
-			/* release the connection */
-			ReleasePGDuckConnection(&entry->pgDuckConnection);
+			/* a connection the caller did not release is in an unknown state */
+			ReleasePGDuckConnectionToCache(&entry->pgDuckConnection, false);
 
 			++releasedConnections;
 		}
