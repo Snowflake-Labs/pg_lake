@@ -19,15 +19,13 @@
 
 #include "pg_lake/fdw/snapshot.h"
 #include "pg_lake/parquet/field.h"
+#include "pg_lake/pgduck/read_data.h"
 
-extern bool EnableEqualityDeleteValidation;
+extern PGDLLEXPORT bool EnableEqualityDeleteValidation;
+extern PGDLLEXPORT void ValidateEqualityDeleteFiles(List *deleteScans);
 
 /* Files with one canonical equality ID set, after applicability filtering. */
-typedef struct PgLakeEqualityDeleteScan
-{
-	DataFileSchema *schema;
-	List	   *paths;
-}			PgLakeEqualityDeleteScan;
+typedef ReadDataEqualityDeleteScan PgLakeEqualityDeleteScan;
 
 /* Each retained data file occurs in exactly one group. */
 typedef struct PgLakeEqualityDeleteReadGroup
@@ -39,4 +37,9 @@ typedef struct PgLakeEqualityDeleteReadGroup
 extern List *PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata,
 										List *dataFiles, List *deleteFiles,
 										List *fileScans, List **equalityDeleteScans);
-extern void ValidateEqualityDeleteFiles(List *deleteScans);
+extern PGDLLEXPORT char *EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
+												 CopyDataCompression compression,
+												 TupleDesc tupleDesc, List *options,
+												 DataFileSchema * schema,
+												 DataFileSchema * columnNameSchema,
+												 int readFlags);

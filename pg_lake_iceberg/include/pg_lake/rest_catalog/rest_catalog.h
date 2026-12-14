@@ -173,6 +173,7 @@ typedef struct RestCatalogOptions
 								 * NULL to send no query string */
 	int			authType;
 	bool		enableVendedCredentials;
+	bool		managedTables;	/* tables of the server are managed='true' */
 	bool		isBuiltin;		/* the extension-owned built-in server, whose
 								 * endpoint no user can choose; gates every
 								 * deployment-wide credential */
@@ -391,6 +392,8 @@ typedef bool (*PgLakeRestCatalogAuthProvider) (const RestCatalogAuthRequest * re
  * so external callers should not depend on these.
  */
 void		ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server);
+extern PGDLLEXPORT bool RestCatalogServerHasUnmanagedTables(const char *catalog);
+extern PGDLLEXPORT bool IsUnmanagedRestCatalogTableCreate(List *options);
 void		ApplyUserMappingOverrides(RestCatalogOptions * opts, ForeignServer *server);
 void		ApplyUserMappingOptionsList(RestCatalogOptions * opts, List *options, Oid umOid);
 List	   *LookupUserMappingOptionsByOid(Oid umOid, Oid *serverOidOut);
@@ -433,6 +436,8 @@ typedef struct RestCatalogStagedTable
 }			RestCatalogStagedTable;
 
 extern PGDLLEXPORT RestCatalogStagedTable StartStageRestCatalogIcebergTableCreate(Oid relationId, DataFileSchema * dataFileSchema, const char *requestedLocation);
+extern PGDLLEXPORT RestCatalogStagedTable CreateRestCatalogIcebergTable(Oid relationId, DataFileSchema * dataFileSchema,
+																		const char *requestedLocation, bool stageCreate);
 extern PGDLLEXPORT char *FinishStageRestCatalogIcebergTableCreateRestRequest(Oid relationId, DataFileSchema * dataFileSchema, List *partitionSpecs, const char *stagedUuid);
 extern PGDLLEXPORT RestCatalogLoadTableResult ResolveReadOnlyRestCatalogTable(RestCatalogOptions * opts, char **catalogName,
 																			  char **namespaceName, char **tableName);
@@ -445,6 +450,8 @@ extern PGDLLEXPORT char *LoadRestCatalogMetadataLocation(RestCatalogOptions * op
 extern PGDLLEXPORT RestCatalogLoadTableResult LoadTableFromRestCatalog(RestCatalogOptions * opts, const char *restCatalogName,
 																	   const char *namespaceName, const char *relationName);
 extern PGDLLEXPORT RestCatalogLoadTableResult LoadTableFromRestCatalogForIcebergTable(Oid relationId);
+extern PGDLLEXPORT bool RestCatalogTableExists(RestCatalogOptions * opts, const char *catalogName,
+											   const char *namespaceName, const char *tableName);
 extern PGDLLEXPORT char *GetMetadataLocationForRestCatalogForIcebergTable(Oid relationId);
 extern PGDLLEXPORT bool RestCatalogVendingEnabledForRelation(Oid relationId);
 
@@ -467,6 +474,10 @@ extern PGDLLEXPORT List *DeleteHeadersWithAuth(RestCatalogOptions * opts);
 extern PGDLLEXPORT HttpResult SendRequestToRestCatalog(RestCatalogOptions * opts, RestCatalogOp op,
 													   HttpMethod method, const char *url,
 													   const char *body, List *headers);
+extern PGDLLEXPORT HttpResult SendNonIdempotentRequestToRestCatalog(RestCatalogOptions * opts,
+																	RestCatalogOp op,
+																	HttpMethod method, const char *url,
+																	const char *body, List *headers);
 extern PGDLLEXPORT HttpResult SendCredentialRequestToRestCatalog(RestCatalogOptions * opts, const char *url,
 																 const char *body, List *headers);
 extern PGDLLEXPORT RestCatalogRequest * GetAddSnapshotCatalogRequest(IcebergSnapshot * newSnapshot, Oid relationId);

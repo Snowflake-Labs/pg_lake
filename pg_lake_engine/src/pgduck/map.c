@@ -34,7 +34,7 @@
 
 char	   *ParseDuckDBFieldType(char **sourceString, bool *isArray);
 
-static Oid	GetMapCreateFunctionOid(void);
+static Oid	GetMapCreateFunctionOid(int nargs);
 static Oid	PgMapSchemaOwner(void);
 
 /*
@@ -139,9 +139,10 @@ GetOrCreatePGMapType(const char *inputName)
 	 * underlying map types.
 	 */
 
-	int			typeMod = -1;
-	Oid			keyOid = GetOrCreatePGTypeForDuckDBTypeName(keyType, &typeMod);
-	Oid			valOid = GetOrCreatePGTypeForDuckDBTypeName(valType, &typeMod);
+	int			keyTypeMod = -1;
+	int			valTypeMod = -1;
+	Oid			keyOid = GetOrCreatePGTypeForDuckDBTypeName(keyType, &keyTypeMod);
+	Oid			valOid = GetOrCreatePGTypeForDuckDBTypeName(valType, &valTypeMod);
 
 	if (!OidIsValid(keyOid) || !OidIsValid(valOid))
 	{
@@ -172,20 +173,36 @@ GetOrCreatePGMapType(const char *inputName)
 	GetUserIdAndSecContext(&savedUserId, &savedSecurityContext);
 	SetUserIdAndSecContext(PgMapSchemaOwner(), SECURITY_LOCAL_USERID_CHANGE);
 
-	Oid			mapCreateFunctionOid = GetMapCreateFunctionOid();
+	/*
+	 * pg_map before 3.8 has only the form without type modifiers, which makes
+	 * numeric(10,2) values plain numeric.
+	 */
+	int			nargs = 5;
+	Oid			mapCreateFunctionOid = GetMapCreateFunctionOid(nargs);
+
+	if (!OidIsValid(mapCreateFunctionOid))
+	{
+		nargs = 3;
+		mapCreateFunctionOid = GetMapCreateFunctionOid(nargs);
+	}
+
+	if (!OidIsValid(mapCreateFunctionOid))
+		ereport(ERROR, (errmsg("could not find internal map creation function"),
+						errhint("is the pg_map extension installed?"),
+						errcode(ERRCODE_INTERNAL_ERROR)));
 
 	/*
-	 * We need to pass in NULL for last argument, so can't use
-	 * OidFunctionCall3() directly; instead setup and call FunctionCallInvoke
+	 * We need to pass in NULL for the type name, so can't use
+	 * OidFunctionCall5() directly; instead setup and call FunctionCallInvoke
 	 * directly.
 	 */
 
 	FmgrInfo	flinfo;
 
 	fmgr_info(mapCreateFunctionOid, &flinfo);
-	LOCAL_FCINFO(fcinfo, 3);
+	LOCAL_FCINFO(fcinfo, 5);
 
-	InitFunctionCallInfoData(*fcinfo, &flinfo, 3, InvalidOid, NULL, NULL);
+	InitFunctionCallInfoData(*fcinfo, &flinfo, nargs, InvalidOid, NULL, NULL);
 
 	fcinfo->args[0].value = ObjectIdGetDatum(keyOid);
 	fcinfo->args[0].isnull = false;
@@ -193,6 +210,10 @@ GetOrCreatePGMapType(const char *inputName)
 	fcinfo->args[1].isnull = false;
 	fcinfo->args[2].value = (Datum) 0;
 	fcinfo->args[2].isnull = true;
+	fcinfo->args[3].value = Int32GetDatum(keyTypeMod);
+	fcinfo->args[3].isnull = false;
+	fcinfo->args[4].value = Int32GetDatum(valTypeMod);
+	fcinfo->args[4].isnull = false;
 
 	Datum		createMapTypeResult = FunctionCallInvoke(fcinfo);
 
@@ -202,24 +223,20 @@ GetOrCreatePGMapType(const char *inputName)
 }
 
 
-/* This helper will identify the creation function for maps */
+/*
+ * GetMapCreateFunctionOid returns the form of map_type.create with nargs
+ * arguments, 3 or 5, or InvalidOid if there is none.
+ */
 static Oid
-GetMapCreateFunctionOid()
+GetMapCreateFunctionOid(int nargs)
 {
-	const Oid	argTypes[3] = {REGTYPEOID, REGTYPEOID, TEXTOID};
+	const Oid	argTypes[5] = {REGTYPEOID, REGTYPEOID, TEXTOID, INT4OID, INT4OID};
+
+	Assert(nargs == 3 || nargs == 5);
 
 	/* could probably cache this */
-	Oid			mapCreateFunctionOid = LookupFuncName(list_make2(makeString(MAP_TYPES_SCHEMA), makeString("create")), 3, argTypes, true);
-
-	if (!OidIsValid(mapCreateFunctionOid))
-	{
-		ereport(ERROR, (errmsg("could not find internal map creation function"),
-						errhint("is the pg_map extension installed?"),
-						errcode(ERRCODE_INTERNAL_ERROR)));
-		return InvalidOid;
-	}
-
-	return mapCreateFunctionOid;
+	return LookupFuncName(list_make2(makeString(MAP_TYPES_SCHEMA), makeString("create")),
+						  nargs, argTypes, true);
 }
 
 

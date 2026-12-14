@@ -105,6 +105,7 @@
 #include "pg_lake/pgduck/write_data.h"
 #include "pg_lake/planner/restriction_collector.h"
 #include "pg_lake/storage/local_storage.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "pg_lake/util/item_pointer_utils.h"
 #include "pg_lake/util/rel_utils.h"
@@ -1146,7 +1147,7 @@ postgresGetForeignPaths(PlannerInfo *root,
 			continue;
 
 		/* See if it is safe to send to remote */
-		if (!is_foreign_condition(root, baserel, rinfo->clause))
+		if (!is_foreign_expr(root, baserel, rinfo->clause))
 			continue;
 
 		/* Calculate required outer rels for the resulting path */
@@ -1222,7 +1223,7 @@ postgresGetForeignPaths(PlannerInfo *root,
 					continue;
 
 				/* See if it is safe to send to remote */
-				if (!is_foreign_condition(root, baserel, rinfo->clause))
+				if (!is_foreign_expr(root, baserel, rinfo->clause))
 					continue;
 
 				/* Calculate required outer rels for the resulting path */
@@ -1367,7 +1368,7 @@ postgresGetForeignPlan(PlannerInfo *root,
 				remote_exprs = lappend(remote_exprs, rinfo->clause);
 			else if (list_member_ptr(fpinfo->local_conds, rinfo))
 				local_exprs = lappend(local_exprs, rinfo->clause);
-			else if (is_foreign_condition(root, foreignrel, rinfo->clause))
+			else if (is_foreign_expr(root, foreignrel, rinfo->clause))
 				remote_exprs = lappend(remote_exprs, rinfo->clause);
 			else
 				local_exprs = lappend(local_exprs, rinfo->clause);
@@ -2633,7 +2634,8 @@ postgresIsForeignRelUpdatable(Relation rel)
 	 * By default, all pg_lake foreign tables are assumed not writable. This
 	 * can be overridden by a per-table setting.
 	 */
-	if (!IsWritablePgLakeTable(relationId) && !IsWritableIcebergTable(relationId))
+	if (!IsWritablePgLakeTable(relationId) && !IsWritableIcebergTable(relationId) &&
+		!IsWritableExternalRestCatalogTable(relationId))
 		return 0;
 
 	int			writeFlags = (1 << CMD_INSERT);
@@ -3054,8 +3056,7 @@ FinishForeignModify(PgLakeModifyState * fmstate)
 		 */
 		fmstate->insertDest->rShutdown(fmstate->insertDest);
 
-		bool		partitionedTable =
-			GetIcebergTablePartitionByOption(RelationGetRelid(fmstate->rel)) != NULL;
+		bool		partitionedTable = IsPartitionedForWrites(RelationGetRelid(fmstate->rel));
 
 		List	   *insertModifications =
 			partitionedTable ? GetPartitionedDestReceiverModifications(fmstate->insertDest) :
@@ -3636,6 +3637,9 @@ create_foreign_modify(Relation rel,
 	if (PgLakeModifyValidityCheckHook)
 		PgLakeModifyValidityCheckHook(relationId);
 
+	if (IsWritableExternalRestCatalogTable(relationId))
+		PrepareExternalRestCatalogTableWrite(relationId, operation != CMD_DELETE);
+
 	PgLakeModifyState *fmstate;
 
 	/* Begin constructing PgLakeModifyState. */
@@ -3652,7 +3656,7 @@ create_foreign_modify(Relation rel,
 	/* pg_lake_table additions */
 	if (operation == CMD_INSERT || operation == CMD_UPDATE)
 	{
-		const char *partitionBy = GetIcebergTablePartitionByOption(relationId);
+		bool		partitionedTable = IsPartitionedForWrites(relationId);
 
 		/*
 		 * We ingesting data into a partitioned table, and new data files are
@@ -3662,7 +3666,7 @@ create_foreign_modify(Relation rel,
 		 */
 		int			specId = GetCurrentSpecId(relationId);
 
-		if (partitionBy != NULL)
+		if (partitionedTable)
 		{
 			fmstate->insertDest =
 				CreatePartitionedDestReceiver(relationId, foreignTableFormat, specId);
@@ -4255,8 +4259,8 @@ foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 	foreach(lc, extra->restrictlist)
 	{
 		RestrictInfo *rinfo = lfirst_node(RestrictInfo, lc);
-		bool		is_remote_clause = is_foreign_condition(root, joinrel,
-															rinfo->clause);
+		bool		is_remote_clause = is_foreign_expr(root, joinrel,
+													   rinfo->clause);
 
 		if (IS_OUTER_JOIN(jointype) &&
 			!RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids))
@@ -4725,6 +4729,7 @@ postgresExecForeignTruncate(List *relations,
 	{
 		Relation	relation = lfirst(relationCell);
 		Oid			relationId = RelationGetRelid(relation);
+		bool		externalTable = IsWritableExternalRestCatalogTable(relationId);
 
 		if (IsExternalEngineTable(relationId))
 			ereport(ERROR,
@@ -4733,13 +4738,17 @@ postgresExecForeignTruncate(List *relations,
 							RelationGetRelationName(relation)),
 					 errdetail("Tables of an external query engine are read-only.")));
 
-		ErrorIfReadOnlyIcebergTable(relationId);
+		if (!externalTable)
+			ErrorIfReadOnlyIcebergTable(relationId);
 
 		/* extra checks */
 		if (PgLakeModifyValidityCheckHook)
 			PgLakeModifyValidityCheckHook(relationId);
 
 		BindRelationToXactRestCatalog(relationId);
+
+		if (externalTable)
+			PrepareExternalRestCatalogTableWrite(relationId, false);
 
 		RemoveAllDataFilesFromTable(relationId);
 	}

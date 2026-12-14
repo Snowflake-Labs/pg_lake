@@ -95,14 +95,6 @@ typedef struct foreign_glob_cxt
 	RelOptInfo *foreignrel;		/* the foreign relation we are planning for */
 	Relids		relids;			/* relids of base relations in the underlying
 								 * scan */
-	bool		evaluated_in_part;	/* whether we are in a CASE or OR, or in
-									 * an AND other than the ones at the top
-									 * of a condition, which PostgreSQL
-									 * evaluates only in part */
-	bool		in_condition;	/* whether the node is a WHERE or JOIN
-								 * condition, or an argument of an AND at its
-								 * top: a conjunct, which PostgreSQL evaluates
-								 * for each row that reaches it */
 } foreign_glob_cxt;
 
 /*
@@ -180,7 +172,6 @@ static void deparseExpr(Expr *node, deparse_expr_cxt *context);
 static void deparseVar(Var *node, deparse_expr_cxt *context);
 static void deparseConst(Const *node, deparse_expr_cxt *context, int showtype);
 static void deparseParam(Param *node, deparse_expr_cxt *context);
-static void deparseAsRemoteParam(Expr *node, deparse_expr_cxt *context);
 static void deparseSubscriptingRef(SubscriptingRef *node, deparse_expr_cxt *context);
 static void deparseFuncExpr(FuncExpr *node, deparse_expr_cxt *context);
 static void deparseOpExpr(OpExpr *node, deparse_expr_cxt *context);
@@ -191,8 +182,6 @@ static void deparseScalarArrayOpExpr(ScalarArrayOpExpr *node,
 									 deparse_expr_cxt *context);
 static void deparseRelabelType(RelabelType *node, deparse_expr_cxt *context);
 static void deparseCoerceViaIO(CoerceViaIO *node, deparse_expr_cxt *context);
-static bool is_foreign_expr_internal(PlannerInfo *root, RelOptInfo *baserel,
-									 Expr *expr, bool in_condition);
 static void deparseBoolExpr(BoolExpr *node, deparse_expr_cxt *context);
 static void deparseNullTest(NullTest *node, deparse_expr_cxt *context);
 static void deparseCaseExpr(CaseExpr *node, deparse_expr_cxt *context);
@@ -263,7 +252,7 @@ classifyConditions(PlannerInfo *root,
 	{
 		RestrictInfo *ri = lfirst_node(RestrictInfo, lc);
 
-		if (is_foreign_condition(root, baserel, ri->clause))
+		if (is_foreign_expr(root, baserel, ri->clause))
 			*remote_conds = lappend(*remote_conds, ri);
 		else
 			*local_conds = lappend(*local_conds, ri);
@@ -277,28 +266,6 @@ bool
 is_foreign_expr(PlannerInfo *root,
 				RelOptInfo *baserel,
 				Expr *expr)
-{
-	return is_foreign_expr_internal(root, baserel, expr, false);
-}
-
-/*
- * Like is_foreign_expr, for a WHERE or JOIN condition, whose conjuncts
- * PostgreSQL evaluates for each row that reaches them, so a computable cast
- * in one can be sent as a parameter.
- */
-bool
-is_foreign_condition(PlannerInfo *root,
-					 RelOptInfo *baserel,
-					 Expr *expr)
-{
-	return is_foreign_expr_internal(root, baserel, expr, true);
-}
-
-static bool
-is_foreign_expr_internal(PlannerInfo *root,
-						 RelOptInfo *baserel,
-						 Expr *expr,
-						 bool in_condition)
 {
 	foreign_glob_cxt glob_cxt;
 	foreign_loc_cxt loc_cxt;
@@ -320,8 +287,6 @@ is_foreign_expr_internal(PlannerInfo *root,
 		glob_cxt.relids = fpinfo->outerrel->relids;
 	else
 		glob_cxt.relids = baserel->relids;
-	glob_cxt.evaluated_in_part = false;
-	glob_cxt.in_condition = in_condition;
 	loc_cxt.collation = InvalidOid;
 	loc_cxt.state = FDW_COLLATE_NONE;
 	if (!foreign_expr_walker((Node *) expr, &glob_cxt, &loc_cxt, NULL))
@@ -383,17 +348,6 @@ foreign_expr_walker(Node *node,
 	/* Need do nothing for empty subexpressions */
 	if (node == NULL)
 		return true;
-
-	/*
-	 * Below anything but an AND, a node is no longer a conjunct. A false
-	 * return below rejects the whole expression, so only a successful walk
-	 * needs to restore in_condition.
-	 */
-	bool		in_condition = glob_cxt->in_condition;
-
-	if (!IsA(node, List) &&
-		!(IsA(node, BoolExpr) && ((BoolExpr *) node)->boolop == AND_EXPR))
-		glob_cxt->in_condition = false;
 
 	/* Set up inner_cxt for possible recursion to child nodes */
 	inner_cxt.collation = InvalidOid;
@@ -751,17 +705,6 @@ foreign_expr_walker(Node *node,
 		case T_BoolExpr:
 			{
 				BoolExpr   *b = (BoolExpr *) node;
-				bool		evaluated_in_part = glob_cxt->evaluated_in_part;
-
-				/*
-				 * OR evaluates its arguments only in part, and so does an AND
-				 * other than the ones at the top of a condition.  A false
-				 * return below rejects the whole expression, so only a
-				 * successful walk needs to restore evaluated_in_part.
-				 */
-				if (b->boolop == OR_EXPR ||
-					(b->boolop == AND_EXPR && !in_condition))
-					glob_cxt->evaluated_in_part = true;
 
 				/*
 				 * Recurse to input subexpressions.
@@ -769,8 +712,6 @@ foreign_expr_walker(Node *node,
 				if (!foreign_expr_walker((Node *) b->args,
 										 glob_cxt, &inner_cxt, case_arg_cxt))
 					return false;
-
-				glob_cxt->evaluated_in_part = evaluated_in_part;
 
 				/* Output is always boolean and so noncollatable. */
 				collation = InvalidOid;
@@ -799,13 +740,6 @@ foreign_expr_walker(Node *node,
 				foreign_loc_cxt arg_cxt;
 				foreign_loc_cxt tmp_cxt;
 				ListCell   *lc;
-				bool		evaluated_in_part = glob_cxt->evaluated_in_part;
-
-				/*
-				 * A false return below rejects the whole expression, so only
-				 * a successful walk needs to restore evaluated_in_part.
-				 */
-				glob_cxt->evaluated_in_part = true;
 
 				/*
 				 * Recurse to CASE's arg expression, if any.  Its collation
@@ -873,8 +807,6 @@ foreign_expr_walker(Node *node,
 				if (!foreign_expr_walker((Node *) ce->defresult,
 										 glob_cxt, &inner_cxt, case_arg_cxt))
 					return false;
-
-				glob_cxt->evaluated_in_part = evaluated_in_part;
 
 				/*
 				 * Detect whether node is introducing a collation not derived
@@ -1102,24 +1034,7 @@ foreign_expr_walker(Node *node,
 				CoerceViaIO *coerceExpr = (CoerceViaIO *) node;
 
 				if (OidIsValid(GetIOCastNestedType(coerceExpr)))
-				{
-					/*
-					 * computed in PostgreSQL and sent as a parameter, but not
-					 * in a CASE, where PostgreSQL might not run it at all
-					 */
-					if (!IsComputableIOCast(coerceExpr) || glob_cxt->evaluated_in_part)
-						return false;
-
-					/* collation rules same as Param */
-					collation = coerceExpr->resultcollid;
-					if (collation == InvalidOid ||
-						collation == DEFAULT_COLLATION_OID)
-						state = FDW_COLLATE_NONE;
-					else
-						state = FDW_COLLATE_UNSAFE;
-
-					break;
-				}
+					return false;
 
 				/*
 				 * Recurse to input subexpression.
@@ -1224,8 +1139,6 @@ foreign_expr_walker(Node *node,
 		}
 	}
 
-	glob_cxt->in_condition = in_condition;
-
 	/* It looks OK */
 	return true;
 }
@@ -1273,10 +1186,6 @@ is_foreign_param(PlannerInfo *root,
 		case T_Param:
 			/* Params always have to be sent to the foreign server */
 			return true;
-		case T_CoerceViaIO:
-			/* deparseExpr sends a computable cast as a parameter */
-			return OidIsValid(GetIOCastNestedType((CoerceViaIO *) expr)) &&
-				IsComputableIOCast((CoerceViaIO *) expr);
 		default:
 			break;
 	}
@@ -2899,19 +2808,6 @@ deparseConst(Const *node, deparse_expr_cxt *context, int showtype)
 static void
 deparseParam(Param *node, deparse_expr_cxt *context)
 {
-	deparseAsRemoteParam((Expr *) node, context);
-}
-
-/*
- * Deparse an expression that we compute locally and send as a parameter,
- * such as a Param.
- */
-static void
-deparseAsRemoteParam(Expr *node, deparse_expr_cxt *context)
-{
-	Oid			paramType = exprType((Node *) node);
-	int32		paramTypmod = exprTypmod((Node *) node);
-
 	if (context->params_list)
 	{
 		int			pindex = 0;
@@ -2931,11 +2827,11 @@ deparseAsRemoteParam(Expr *node, deparse_expr_cxt *context)
 			*context->params_list = lappend(*context->params_list, node);
 		}
 
-		printRemoteParam(pindex, paramType, paramTypmod, context);
+		printRemoteParam(pindex, node->paramtype, node->paramtypmod, context);
 	}
 	else
 	{
-		printRemotePlaceholder(paramType, paramTypmod, context);
+		printRemotePlaceholder(node->paramtype, node->paramtypmod, context);
 	}
 }
 
@@ -3290,14 +3186,6 @@ deparseRelabelType(RelabelType *node, deparse_expr_cxt *context)
 static void
 deparseCoerceViaIO(CoerceViaIO *node, deparse_expr_cxt *context)
 {
-	/* foreign_expr_walker only lets through the ones we compute */
-	if (OidIsValid(GetIOCastNestedType(node)))
-	{
-		Assert(IsComputableIOCast(node));
-		deparseAsRemoteParam((Expr *) node, context);
-		return;
-	}
-
 	deparseExpr(node->arg, context);
 
 	if (node->coerceformat != COERCE_IMPLICIT_CAST)

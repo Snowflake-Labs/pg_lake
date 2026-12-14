@@ -892,16 +892,12 @@ GetIOCastNestedType(CoerceViaIO *coerceExpr)
 /*
  * IsComputableIOCast returns whether a cast that GetIOCastNestedType finds
  * can be computed in PostgreSQL when a scan starts, and sent to DuckDB as a
- * value: its argument has no columns and no values that change from row to
- * row or within the query, and only the query's own parameters.
- *
- * Computed then, a cast of an invalid value fails even if no row reaches it,
- * so the callers leave one in a CASE, COALESCE or OR, or in an AND other than
- * the ones at the top of a condition, which PostgreSQL evaluates only in part,
- * to PostgreSQL.
+ * value: its argument has no columns, only the query's own parameters, and
+ * only immutable functions, so that it folds into a constant unless it has a
+ * parameter.
  *
  * A constant that spells a multi-dimensional array, or one with explicit
- * bounds, stays in PostgreSQL too: a DuckDB list can't hold its value.
+ * bounds, stays in PostgreSQL: a DuckDB list can't hold its value.
  */
 bool
 IsComputableIOCast(CoerceViaIO *coerceExpr)
@@ -910,7 +906,7 @@ IsComputableIOCast(CoerceViaIO *coerceExpr)
 
 	return OidIsValid(GetIOCastNestedType(coerceExpr)) &&
 		!DependsOnRowsWalker(arg, NULL) &&
-		!contain_volatile_functions(arg) &&
+		!contain_mutable_functions(arg) &&
 		!expression_returns_set(arg) &&
 		!IsMultiDimensionalArrayConst(coerceExpr);
 }

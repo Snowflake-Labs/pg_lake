@@ -1,4 +1,6 @@
 import json
+from decimal import Decimal
+
 import pytest
 import psycopg2
 import time
@@ -190,6 +192,78 @@ def test_struct_from_user_composite_type(pg_conn, extension):
         "custom_composite",
         pg_conn,
     )
+
+    pg_conn.rollback()
+
+
+def test_struct_decimal_field_keeps_precision(pg_conn, pgduck_conn, s3, extension):
+    """The type made for a struct keeps the precision and scale of a decimal
+    field, also when a type with the same field as plain numeric exists."""
+    url = f"s3://{TEST_BUCKET}/test_struct_decimal_field_keeps_precision/data.parquet"
+    run_command(
+        f"COPY (SELECT {{'d': 3.141592::DECIMAL(10,6)}} AS s) TO '{url}'",
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    # a type made for the same struct by a version that dropped the typmod
+    run_command("CREATE TYPE lake_struct.d_without_typmod AS (d numeric)", pg_conn)
+    run_command(
+        f"CREATE FOREIGN TABLE struct_decimal () SERVER pg_lake OPTIONS (path '{url}')",
+        pg_conn,
+    )
+
+    field_type = run_query(
+        """SELECT format_type(field.atttypid, field.atttypmod)
+           FROM pg_attribute col
+           JOIN pg_type t ON t.oid = col.atttypid
+           JOIN pg_attribute field ON field.attrelid = t.typrelid AND field.attnum > 0
+           WHERE col.attrelid = 'struct_decimal'::regclass AND col.attname = 's'""",
+        pg_conn,
+    )
+    assert field_type == [["numeric(10,6)"]]
+
+    assert run_query("SELECT (s).d FROM struct_decimal", pg_conn) == [
+        [Decimal("3.141592")]
+    ]
+
+    pg_conn.rollback()
+
+
+def test_map_decimal_value_keeps_precision(
+    pg_conn, superuser_conn, pgduck_conn, s3, extension
+):
+    """The type made for a map keeps the precision and scale of a decimal
+    value, also when a map type with plain numeric values exists."""
+    url = f"s3://{TEST_BUCKET}/test_map_decimal_value_keeps_precision/data.parquet"
+    run_command(
+        f"COPY (SELECT MAP {{'a': 1.25::DECIMAL(10,2)}} AS m) TO '{url}'",
+        pgduck_conn,
+    )
+    pgduck_conn.commit()
+
+    # the type a version that dropped the typmod made for the same map
+    run_command("SELECT map_type.create('text', 'numeric')", superuser_conn)
+    superuser_conn.commit()
+
+    run_command(
+        f"CREATE FOREIGN TABLE map_decimal () SERVER pg_lake OPTIONS (path '{url}')",
+        pg_conn,
+    )
+
+    value_type = run_query(
+        """SELECT col.atttypid::regtype::text, format_type(val.atttypid, val.atttypmod)
+           FROM pg_attribute col
+           JOIN pg_type map ON map.oid = col.atttypid
+           JOIN pg_type pairs ON pairs.oid = map.typbasetype
+           JOIN pg_type pair ON pair.oid = pairs.typelem
+           JOIN pg_attribute val ON val.attrelid = pair.typrelid AND val.attname = 'val'
+           WHERE col.attrelid = 'map_decimal'::regclass AND col.attname = 'm'""",
+        pg_conn,
+    )
+    assert value_type == [["map_type.key_text_val_numeric_10_2", "numeric(10,2)"]]
+
+    assert run_query("SELECT m->'a' FROM map_decimal", pg_conn) == [[Decimal("1.25")]]
 
     pg_conn.rollback()
 

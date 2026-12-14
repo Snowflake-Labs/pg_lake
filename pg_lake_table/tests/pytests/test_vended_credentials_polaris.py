@@ -320,7 +320,7 @@ def test_polaris_server_option_enables_vending_with_guc_off(
         run_command(
             f"""CREATE SERVER {server} TYPE 'rest'
                     FOREIGN DATA WRAPPER iceberg_catalog
-                    OPTIONS (rest_endpoint '{endpoint}',
+                    OPTIONS (managed 'true', rest_endpoint '{endpoint}',
                              enable_vended_credentials 'true',
                              location_prefix 's3://{TEST_BUCKET}')""",
             superuser_conn,

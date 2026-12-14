@@ -22,6 +22,7 @@
 #include "pg_lake/iceberg/api/partitioning.h"
 
 extern PGDLLEXPORT const char *GetIcebergTablePartitionByOption(Oid relationId);
+extern PGDLLEXPORT bool IsPartitionedForWrites(Oid relationId);
 extern List *ParseIcebergTablePartitionBy(Oid relationId);
 extern bool IsIcebergTableWithDefaultPartitionSpec(Oid relationId);
 extern List *AnalyzeIcebergTablePartitionBy(Oid relationId, List *parsedTransforms);

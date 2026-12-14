@@ -474,6 +474,8 @@ MergeManifestGroup(ManifestGroup * mergeableManifestGroup, IcebergSnapshot * cur
 
 		List	   *manifestEntries = ReadManifestEntries(newManifest->manifest_path, true);
 
+		InheritManifestEntryFields(newManifest, manifestEntries);
+
 		/*
 		 * set the status of entries to EXISTING if they are from the old
 		 * snapshot. This is crucial for some engines, e.g. snowflake, that
@@ -547,6 +549,8 @@ RemoveDeletedManifestEntriesInternal(IcebergManifest * *manifest, IcebergSnapsho
 	INJECTION_POINT_COMPAT("manifest-merge-read-manifest-entries");
 
 	List	   *manifestEntries = ReadManifestEntries((*manifest)->manifest_path, true);
+
+	InheritManifestEntryFields(*manifest, manifestEntries);
 
 	List	   *newManifestEntries = NIL;
 

@@ -34,6 +34,19 @@ test_cases = [
         "array_length",
         False,
     ),
+    # in an expression with another value, which takes the result type
+    (
+        "array_length_in_sum",
+        "WHERE array_length(col_int_array, 1) + array_length(col_text_array, 1) > 2",
+        "array_length",
+        True,
+    ),
+    (
+        "array_length_compared",
+        "WHERE array_length(col_int_array, 1) <= cardinality(col_text_array)",
+        "array_length",
+        True,
+    ),
     (
         "array_position",
         "WHERE array_position(col_text_array, 'hello') = 1",

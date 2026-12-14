@@ -19,6 +19,7 @@
 #include "catalog/pg_type_d.h"
 
 #include "access/table.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/extensions/postgis.h"
 #include "pg_lake/iceberg/catalog.h"
 #include "pg_lake/fdw/schema_operations/register_field_ids.h"
@@ -99,7 +100,8 @@ IsPushdownableInsertSelectQuery(Query *query)
 
 	Oid			insertIntoRelid = GetInsertRelidFromInsertSelect(query);
 
-	if (!IsWritablePgLakeTable(insertIntoRelid) && !IsWritableIcebergTable(insertIntoRelid))
+	if (!IsWritablePgLakeTable(insertIntoRelid) && !IsWritableIcebergTable(insertIntoRelid) &&
+		!IsWritableExternalRestCatalogTable(insertIntoRelid))
 	{
 		ereport(DEBUG4,
 				(errmsg("INSERT..SELECT into read-only pg_lake table is not pushdownable")));
@@ -134,9 +136,9 @@ IsPushdownableInsertSelectQuery(Query *query)
 	 * Partitioned tables can be pushed down if all transforms are supported
 	 * by DuckDB PARTITION_BY (identity, year, month, day, hour).
 	 */
-	const char *partitionBy = GetIcebergTablePartitionByOption(insertIntoRelid);
+	bool		partitionedTable = IsPartitionedForWrites(insertIntoRelid);
 
-	if (partitionBy != NULL && !EnablePartitionedWritePushdown)
+	if (partitionedTable && !EnablePartitionedWritePushdown)
 	{
 		ereport(DEBUG4,
 				(errmsg("INSERT..SELECT into partitioned table is not "
@@ -145,7 +147,7 @@ IsPushdownableInsertSelectQuery(Query *query)
 		return false;
 	}
 
-	if (partitionBy != NULL &&
+	if (partitionedTable &&
 		GetPartitionByExpressionsForRelation(insertIntoRelid) == NIL)
 	{
 		ereport(DEBUG4,

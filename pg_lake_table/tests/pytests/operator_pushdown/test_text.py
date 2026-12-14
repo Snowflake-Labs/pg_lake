@@ -55,6 +55,16 @@ test_cases = [
         "WHERE col_text !~* '.'",
         'WHERE (NOT "lake_regexp_matches"("col_text", \'.\'::"text", true))',
     ),
+    # A . in a PostgreSQL pattern also matches a newline
+    (
+        "textrematch_newline",
+        "WHERE col_text ~ 'o.o'",
+        'WHERE "lake_regexp_matches"("col_text", \'o.o\'::"text", false)',
+    ),
+    ("textrenmatch_newline", "WHERE col_text !~ 'o.o'", "lake_regexp_matches"),
+    ("textreicmatch_newline", "WHERE col_text ~* 'O.O'", "lake_regexp_matches"),
+    ("textreicnmatch_newline", "WHERE col_text !~* 'O.O'", "lake_regexp_matches"),
+    ("similar_to_newline", "WHERE col_text SIMILAR TO 'mo_o'", "lake_regexp_matches"),
     ("textcat", "WHERE col_text || 'se' = 'moose'", "||"),
     ("starts_with", "WHERE col_text ^@ 'mo'", "^@"),
     # Text functions
@@ -79,7 +89,25 @@ test_cases = [
         "WHERE regexp_replace(col_text, 'o', '$', 'g') = 'm$$'",
         "regexp_replace",
     ),
+    (
+        "regexp_replace_newline",
+        "WHERE regexp_replace(col_text, 'o.o', '$') = 'm$'",
+        "'s'::\"text\")",
+    ),
+    (
+        "regexp_replace_newline_g",
+        "WHERE regexp_replace(col_text, 'o.o', '$', 'g') = 'm$'",
+        "'sg'::\"text\")",
+    ),
+    # a newline-sensitive flag still applies
+    (
+        "regexp_replace_newline_n",
+        "WHERE regexp_replace(col_text, 'o.o', '$', 'n') = E'mo\\no'",
+        "'sn'::\"text\")",
+    ),
     # Unsupported cases should still work, but no pushdown phrase
+    ("regexp_like_newline", "WHERE regexp_like(col_text, 'o.o')", ""),
+    ("regexp_like_flags", "WHERE regexp_like(col_text, 'O.O', 'i')", ""),
     ("regexp_replace", "WHERE regexp_replace(col_text, 'o', '$', 3) = 'mo$'", ""),
     (
         "regexp_replace",
@@ -175,6 +203,8 @@ def create_test_text_comparison_operator_pushdown_table(pg_conn, s3, extension):
                     SELECT 'test'::text as col_text, 'test'::name as col_name, 'test'::varchar as col_varchar, 's'::char
                         UNION ALL
                     SELECT 'moo'::text as col_text, 'moo'::name as col_name, 'moo'::varchar as col_varchar, 'e'::char
+                        UNION ALL
+                    SELECT E'mo\\no'::text as col_text, E'mo\\no'::name as col_name, E'mo\\no'::varchar as col_varchar, 'n'::char
                         UNION ALL
                     SELECT 'true'::text as col_text, 'true'::name as col_name, 'true'::varchar as col_varchar, 't'::char
 				) TO '{url}' WITH (FORMAT 'parquet');

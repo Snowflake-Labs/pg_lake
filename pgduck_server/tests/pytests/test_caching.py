@@ -1099,89 +1099,176 @@ def test_parquet_metadata_cache_invalidation_if_uncache_finds_no_local_file(
     assert len(results[0]) == 3
 
 
+@pytest.fixture
+def gated_http_server():
+    """Serve objects whose GET does not finish until the test releases it.
+
+    CacheFile creates the .pgl-stage file before it sends the GET and renames
+    it once the body is in, so a test that wants to observe a download in
+    progress has to stop it in that window. Against the S3 mock a small object
+    downloads in a couple of milliseconds, which is shorter than a thread
+    needs to get scheduled and poll for the file.
+
+    Each path has its own gate. Releasing a gate lets every GET of that path
+    through, including later ones.
+    """
+
+    gates = {}
+    gates_lock = threading.Lock()
+    gets = {}
+    closing = False
+
+    def gate(path):
+        with gates_lock:
+            event = gates.setdefault(path, threading.Event())
+            if closing:
+                event.set()
+            return event
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _headers(self):
+            self.send_response(200)
+            self.send_header("Content-Length", str(GATED_BODY_SIZE))
+            self.send_header("Accept-Ranges", "bytes")
+            self.end_headers()
+
+        def do_HEAD(self):
+            self._headers()
+
+        def do_GET(self):
+            with gates_lock:
+                gets[self.path] = gets.get(self.path, 0) + 1
+
+            # bounded, so a failed test does not leave the server hanging
+            gate(self.path).wait(timeout=20)
+            self._headers()
+            self.wfile.write(b"x" * GATED_BODY_SIZE)
+            self.wfile.flush()
+
+        def log_message(self, *args):
+            pass
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def release(path):
+        gate(path).set()
+
+    try:
+        yield port, release, gets
+    finally:
+        # let any download still waiting, or yet to arrive, finish before
+        # shutting down
+        with gates_lock:
+            closing = True
+            for event in gates.values():
+                event.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+
+GATED_BODY_SIZE = 16 * 1024
+
+
+def gated_cache_paths(port, name):
+    path = str(
+        Path(
+            f"{server_params.PGDUCK_CACHE_DIR}/http/127.0.0.1:{port}/{CACHE_FILE_PREFIX}{name}"
+        )
+    )
+    return f"http://127.0.0.1:{port}/{name}", path, path + ".pgl-stage"
+
+
+def pgduck_connect():
+    return psycopg2.connect(
+        host=server_params.PGDUCK_UNIX_DOMAIN_PATH, port=server_params.PGDUCK_PORT
+    )
+
+
+def thread_run_query_result(query, conn):
+    """Like thread_run_query, but keep the result for the caller."""
+    result = {}
+
+    def run():
+        result["rows"] = run_query(query, conn)
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, result
+
+
 # we can cache two different files concurrently
-def test_concurrent_cache_uncache_different_files(s3, pgduck_conn):
-    url_1 = f"s3://{TEST_BUCKET}/test_concurrent_cache_file/file_1.csv"
-    path_1 = str(
-        Path(
-            f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_concurrent_cache_file/{CACHE_FILE_PREFIX}file_1.csv"
+def test_concurrent_cache_uncache_different_files(gated_http_server, pgduck_conn):
+    port, release, gets = gated_http_server
+    url_1, path_1, stage_path_1 = gated_cache_paths(port, "file_1.csv")
+    url_2, path_2, stage_path_2 = gated_cache_paths(port, "file_2.csv")
+
+    # Each call needs its own connection: a single connection serializes the
+    # queries sent from both threads, so they would never run at the same time.
+    conn_1 = pgduck_connect()
+    conn_2 = pgduck_connect()
+
+    try:
+        # first, run the first pg_lake_cache_file and wait until the stage
+        # file shows up; its download is held until we release it
+        t1 = thread_run_command(
+            f"""
+            CALL pg_lake_cache_file('{url_1}');
+        """,
+            conn_1,
         )
-    )
-    stage_path_1 = path_1 + ".pgl-stage"
 
-    url_2 = f"s3://{TEST_BUCKET}/test_concurrent_cache_file/file_2.csv"
-    path_2 = str(
-        Path(
-            f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_concurrent_cache_file/{CACHE_FILE_PREFIX}file_2.csv"
+        assert check_file_exist(stage_path_1), "the first file not staged as expected"
+
+        # now, run the second pg_lake_cache_file
+        # and assert both files are in the stage
+        t2 = thread_run_command(
+            f"""
+            CALL pg_lake_cache_file('{url_2}');
+        """,
+            conn_2,
         )
-    )
-    stage_path_2 = path_2 + ".pgl-stage"
+        assert check_file_exist(stage_path_2) and check_file_exist(
+            stage_path_1, timeout_seconds=0.01
+        ), "files are not staged concurrently"
 
-    # Generate a file a ~150KB files
-    run_command(
-        f"""
-        COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,1000) as g(s)) TO '{url_1}';
-        COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,1000) as g(s)) TO '{url_2}';
-    """,
-        pgduck_conn,
-    )
+        release("/file_1.csv")
+        release("/file_2.csv")
+        t1.join()
+        t2.join()
 
-    # first, remove auto-cached files
-    run_command(
-        f"""
-        SELECT * FROM pg_lake_uncache_file('{url_1}');
-        SELECT * FROM pg_lake_uncache_file('{url_2}');
-    """,
-        pgduck_conn,
-    )
+        assert check_file_exist(path_1) and check_file_exist(
+            path_2
+        ), "files are not caches concurrently"
 
-    # first, run the first pg_lake_cache_file
-    # and wait until the stage file shows up
-    t1 = thread_run_command(
-        f"""
-        CALL pg_lake_cache_file('{url_1}');
-    """,
-        pgduck_conn,
-    )
+        # now, uncache both files concurrently
+        t1 = thread_run_command(
+            f"""
+            CALL pg_lake_uncache_file('{url_1}');
+        """,
+            conn_1,
+        )
 
-    assert check_file_exist(stage_path_1), "the first file not staged as expected"
+        t2 = thread_run_command(
+            f"""
+            CALL pg_lake_uncache_file('{url_2}');
+        """,
+            conn_2,
+        )
 
-    # now, run the second pg_lake_cache_file
-    # and assert both files are in the stage
-    t2 = thread_run_command(
-        f"""
-        CALL pg_lake_cache_file('{url_2}');
-    """,
-        pgduck_conn,
-    )
-    assert check_file_exist(stage_path_1) and check_file_exist(
-        stage_path_2
-    ), "files are not staged concurrently"
-
-    t1.join()
-    t2.join()
-
-    assert check_file_exist(path_1) and check_file_exist(
-        path_2
-    ), "files are not caches concurrently"
-
-    # now, uncache both files concurrently
-    t1 = thread_run_command(
-        f"""
-        CALL pg_lake_uncache_file('{url_1}');
-    """,
-        pgduck_conn,
-    )
-
-    t2 = thread_run_command(
-        f"""
-        CALL pg_lake_uncache_file('{url_2}');
-    """,
-        pgduck_conn,
-    )
-
-    t1.join()
-    t2.join()
+        t1.join()
+        t2.join()
+    finally:
+        conn_1.close()
+        conn_2.close()
 
     assert not check_file_exist(path_1, timeout_seconds=0.01) and not check_file_exist(
         path_2, timeout_seconds=0.01
@@ -1198,98 +1285,98 @@ def test_concurrent_cache_uncache_different_files(s3, pgduck_conn):
 
 
 # we cannot cache the same file concurrently
-def test_concurrent_cache_same_file(s3, pgduck_conn):
-    url_1 = f"s3://{TEST_BUCKET}/test_concurrent_cache_file/file_1.csv"
-    path_1 = str(
-        Path(
-            f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_concurrent_cache_file/{CACHE_FILE_PREFIX}file_1.csv"
+def test_concurrent_cache_same_file(gated_http_server, pgduck_conn):
+    port, release, gets = gated_http_server
+    url_1, path_1, stage_path_1 = gated_cache_paths(port, "file_1.csv")
+
+    conn_1 = pgduck_connect()
+    conn_2 = pgduck_connect()
+
+    try:
+        # first, run the first pg_lake_cache_file
+        # and wait until the stage file shows up
+        t1 = thread_run_command(
+            f"""
+            CALL pg_lake_cache_file('{url_1}', true);
+        """,
+            conn_1,
         )
-    )
-    stage_path_1 = path_1 + ".pgl-stage"
 
-    # Generate a file a ~150KB files
-    run_command(
-        f"""
-        COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,1000) as g(s)) TO '{url_1}';
-        SELECT count(*) FROM '{url_1}';
-    """,
-        pgduck_conn,
-    )
+        assert check_file_exist(stage_path_1), "the first file not staged as expected"
 
-    # first, run the first pg_lake_cache_file
-    # and wait until the stage file shows up
-    t1 = thread_run_command(
-        f"""
-        CALL pg_lake_cache_file('{url_1}', true);
-    """,
-        pgduck_conn,
-    )
+        # now, run the second pg_lake_cache_file, which waits for the lock
+        # the first one holds until its download is released
+        t2 = thread_run_command(
+            f"""
+            CALL pg_lake_cache_file('{url_1}', true);
+        """,
+            conn_2,
+        )
 
-    assert check_file_exist(stage_path_1), "the first file not staged as expected"
+        # give the second call time to reach the lock
+        time.sleep(0.5)
+        assert gets.get("/file_1.csv") == 1, "the second call did not wait for the lock"
 
-    # now, run the second pg_lake_cache_file
-    # and assert both files are in the stage
-    run_command(
-        f"""
-        CALL pg_lake_cache_file('{url_1}', true);
-    """,
-        pgduck_conn,
-    )
+        release("/file_1.csv")
+        t1.join()
+        t2.join()
+    finally:
+        conn_1.close()
+        conn_2.close()
+
     assert check_file_exist(path_1), "the file is not cached concurrently"
+    assert gets.get("/file_1.csv") == 2, "both forced calls should have downloaded"
 
     results = run_query(
         f"SELECT file_size FROM pg_lake_list_cache() WHERE url = '{url_1}'", pgduck_conn
     )
     assert len(results) == 1
 
-    t1.join()
-
 
 # we cannot cache the same file concurrently
-def test_concurrent_cache_same_file_no_force(s3, pgduck_conn):
-    url_1 = f"s3://{TEST_BUCKET}/test_concurrent_cache_same_file_no_force/file_1.csv"
-    path_1 = str(
-        Path(
-            f"{server_params.PGDUCK_CACHE_DIR}/s3/{TEST_BUCKET}/test_concurrent_cache_same_file_no_force/{CACHE_FILE_PREFIX}file_1.csv"
+def test_concurrent_cache_same_file_no_force(gated_http_server, pgduck_conn):
+    port, release, gets = gated_http_server
+    url_1, path_1, stage_path_1 = gated_cache_paths(port, "file_1.csv")
+
+    conn_1 = pgduck_connect()
+    conn_2 = pgduck_connect()
+
+    try:
+        # first, run the first pg_lake_cache_file
+        # and wait until the stage file shows up
+        t1 = thread_run_command(
+            f"""
+            CALL pg_lake_cache_file('{url_1}', true);
+        """,
+            conn_1,
         )
-    )
-    stage_path_1 = path_1 + ".pgl-stage"
 
-    # Generate a file a ~150KB files and remove
-    # from auto-generated cache file
-    run_command(
-        f"""
-        COPY (SELECT s, 'hello-'||s as h FROM generate_series(1,1000) as g(s)) TO '{url_1}';
-        CALL pg_lake_uncache_file('{url_1}');
-    """,
-        pgduck_conn,
-    )
+        assert check_file_exist(stage_path_1), "the first file not staged as expected"
 
-    # first, run the first pg_lake_cache_file
-    # and wait until the stage file shows up
-    t1 = thread_run_command(
-        f"""
-        CALL pg_lake_cache_file('{url_1}', true);
-    """,
-        pgduck_conn,
-    )
+        # now, run the second pg_lake_cache_file without force, which waits
+        # for the lock the first one holds until its download is released
+        t2, result = thread_run_query_result(
+            f"""
+            CALL pg_lake_cache_file('{url_1}', false);
+        """,
+            conn_2,
+        )
 
-    assert check_file_exist(stage_path_1), "the first file not staged as expected"
+        # give the second call time to reach the lock
+        time.sleep(0.5)
+        assert "rows" not in result, "the second call did not wait for the lock"
 
-    # now, run the second pg_lake_cache_file
-    # and assert both files are in the stage
-    results = run_query(
-        f"""
-        CALL pg_lake_cache_file('{url_1}', false);
-    """,
-        pgduck_conn,
-    )
+        release("/file_1.csv")
+        t1.join()
+        t2.join()
+    finally:
+        conn_1.close()
+        conn_2.close()
 
     # ensure that this waited until the other pg_lake_cache_file
-    # finished, then returned 0 bytes
-    assert results[0][0] == 0
-
-    t1.join()
+    # finished, then returned 0 bytes without downloading again
+    assert result["rows"][0][0] == 0
+    assert gets.get("/file_1.csv") == 1
 
 
 def test_copy_cache_results(s3, pgduck_conn):

@@ -462,8 +462,9 @@ static const PGDuckShippableFunction ShippableBuiltinProcs[] =
 	{"md5", 'f', 1, {"text"}, NULL},
 	{"md5", 'f', 1, {"bytea"}, NULL},
 	{"position", 'f', 2, {"text", "text"}, NULL},
-	{"regexp_like", 'f', 2, {"text", "text"}, NULL},
-	{"regexp_like", 'f', 3, {"text", "text", "text"}, NULL},
+	/* DuckDB has no regexp_like: */
+	/* {"regexp_like", 'f', 2, {"text", "text"}, NULL}, */
+	/* {"regexp_like", 'f', 3, {"text", "text", "text"}, NULL}, */
 	{"repeat", 'f', 2, {"text", "int4"}, NULL},
 	{"replace", 'f', 3, {"text", "text", "text"}, NULL},
 	{"reverse", 'f', 1, {"text"}, NULL},

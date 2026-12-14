@@ -17,6 +17,9 @@
 
 
 #include "postgres.h"
+
+#include <ctype.h>
+
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -163,10 +166,12 @@ PG_MODULE_MAGIC;
  * over an array of composite type with a 'key' and 'val' attribute
  *
  * This function checks that the map type is valid and sends back some
- * information about the types of the keys and vals.
+ * information about the types of the keys and vals.  keytypmod and valtypmod
+ * may be NULL.
  */
 static bool
-typcache_is_map_type(TypeCacheEntry *typeCacheEntry, Oid *keytype, Oid *valtype)
+typcache_is_map_type(TypeCacheEntry *typeCacheEntry, Oid *keytype, Oid *valtype,
+					 int32 *keytypmod, int32 *valtypmod)
 {
 	Form_pg_attribute attr0,
 				attr1;
@@ -246,6 +251,10 @@ typcache_is_map_type(TypeCacheEntry *typeCacheEntry, Oid *keytype, Oid *valtype)
 		*keytype = keyElmType;
 	if (valtype)
 		*valtype = valElmType;
+	if (keytypmod)
+		*keytypmod = attr0->atttypmod;
+	if (valtypmod)
+		*valtypmod = attr1->atttypmod;
 
 	return true;
 }
@@ -331,9 +340,71 @@ concise_type_name(Oid typeId)
 }
 
 
+/*
+ * typmod_name_suffix returns the part of a map or pair type name that stands
+ * for a type modifier: what the type's typmodout function prints between
+ * parentheses, with characters other than letters and digits replaced by
+ * '_', such as 10_2 for numeric(10,2).  If typmodout prints something else,
+ * as for interval day to second(3), it is the typmod itself.
+ */
+static char *
+typmod_name_suffix(Oid typeId, int32 typmod)
+{
+	Oid			typmodout = InvalidOid;
+	HeapTuple	typeTuple = SearchSysCache1(TYPEOID, ObjectIdGetDatum(typeId));
+
+	if (HeapTupleIsValid(typeTuple))
+	{
+		typmodout = ((Form_pg_type) GETSTRUCT(typeTuple))->typmodout;
+		ReleaseSysCache(typeTuple);
+	}
+
+	if (OidIsValid(typmodout))
+	{
+		char	   *printed = DatumGetCString(OidFunctionCall1(typmodout,
+															   Int32GetDatum(typmod)));
+		char	   *close = strchr(printed, ')');
+
+		if (printed[0] == '(' && close != NULL && close > printed + 1)
+		{
+			char	   *suffix = pnstrdup(printed + 1, close - printed - 1);
+
+			for (char *theChar = suffix; *theChar; theChar++)
+				if (!isalnum((unsigned char) *theChar))
+					*theChar = '_';
+
+			return suffix;
+		}
+	}
+
+	return psprintf("%d", typmod);
+}
+
+
+/*
+ * check_typmod errors if typmod is not -1 and the type does not take a type
+ * modifier.
+ */
+static void
+check_typmod(Oid typeId, int32 typmod)
+{
+	if (typmod < -1)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid type modifier %d", typmod)));
+
+	if (typmod >= 0 && !OidIsValid(get_typmodin(typeId)))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("type %s does not take a type modifier",
+						format_type_be(typeId))));
+}
+
+
 /* helper for the following use-cases */
 static char *
-type_name_helper(Oid keyType, const char *keyPrefix, Oid valType, const char *valPrefix)
+type_name_helper(Oid keyType, int32 keyTypmod, const char *keyPrefix,
+				 Oid valType, int32 valTypmod, const char *valPrefix)
 {
 	char	   *typeName,
 			   *typeSchemaName;
@@ -373,6 +444,11 @@ type_name_helper(Oid keyType, const char *keyPrefix, Oid valType, const char *va
 	else
 		appendStringInfo(&si, "%u", keyType);
 
+	if (keyTypmod >= 0)
+		appendStringInfo(&si, "_%s",
+						 typmod_name_suffix(keyIsArray ? get_element_type(keyType) : keyType,
+											keyTypmod));
+
 	if (keyIsArray)
 		appendStringInfoString(&si, "_array");
 
@@ -398,6 +474,11 @@ type_name_helper(Oid keyType, const char *keyPrefix, Oid valType, const char *va
 	}
 	else
 		appendStringInfo(&si, "%u", valType);
+
+	if (valTypmod >= 0)
+		appendStringInfo(&si, "_%s",
+						 typmod_name_suffix(valIsArray ? get_element_type(valType) : valType,
+											valTypmod));
 
 	if (valIsArray)
 		appendStringInfoString(&si, "_array");
@@ -430,20 +511,21 @@ type_name_helper(Oid keyType, const char *keyPrefix, Oid valType, const char *va
  * Return a type name for a composite type for pairs of the given key/value
  * types */
 static char *
-pair_type_name(Oid keyType, Oid valType)
+pair_type_name(Oid keyType, int32 keyTypmod, Oid valType, int32 valTypmod)
 {
-	return type_name_helper(keyType, "pair_", valType, "");
+	return type_name_helper(keyType, keyTypmod, "pair_", valType, valTypmod, "");
 }
 
 /*
  * Create the custom map type that will support a
  * particular key/value type pair.
- * e.g. 'key_text_val_int4'
+ * e.g. 'key_text_val_int4', or 'key_text_val_numeric_10_2' for
+ * numeric(10,2) values
  */
 static char *
-map_type_name(Oid keyType, Oid valType)
+map_type_name(Oid keyType, int32 keyTypmod, Oid valType, int32 valTypmod)
 {
-	return type_name_helper(keyType, "key_", valType, "val_");
+	return type_name_helper(keyType, keyTypmod, "key_", valType, valTypmod, "val_");
 }
 
 
@@ -457,7 +539,8 @@ map_type_name(Oid keyType, Oid valType)
  * the function/operators will either.
  */
 static Oid
-find_existing_map_type(char *typeName, Oid keyElementType, Oid valElementType)
+find_existing_map_type(char *typeName, Oid keyElementType, int32 keyTypmod,
+					   Oid valElementType, int32 valTypmod)
 {
 	TypeName   *typenameStruct = makeTypeNameFromNameList(list_make2(makeString(pstrdup(EXTENSION_SCHEMA)),
 																	 makeString(typeName)));
@@ -465,6 +548,8 @@ find_existing_map_type(char *typeName, Oid keyElementType, Oid valElementType)
 	Oid			mapKeyType,
 				mapValType,
 				existingTypeId;
+	int32		mapKeyTypmod,
+				mapValTypmod;
 	bool		isMap;
 	TypeCacheEntry *typeCacheEntry;
 
@@ -489,7 +574,8 @@ find_existing_map_type(char *typeName, Oid keyElementType, Oid valElementType)
 	 * for keys/values arrays
 	 */
 
-	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType);
+	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType,
+								 &mapKeyTypmod, &mapValTypmod);
 
 	if (!isMap)
 	{
@@ -497,20 +583,20 @@ find_existing_map_type(char *typeName, Oid keyElementType, Oid valElementType)
 							   typeName)));
 	}
 
-	if (mapKeyType != keyElementType)
+	if (mapKeyType != keyElementType || mapKeyTypmod != keyTypmod)
 	{
 		ereport(ERROR, (errmsg("existing map type '%s' has mismatched key types; expected: %s, got: %s",
 							   typeName,
-							   format_type_be(keyElementType),
-							   format_type_be(mapKeyType))));
+							   format_type_with_typemod(keyElementType, keyTypmod),
+							   format_type_with_typemod(mapKeyType, mapKeyTypmod))));
 	}
 
-	if (mapValType != valElementType)
+	if (mapValType != valElementType || mapValTypmod != valTypmod)
 	{
 		ereport(ERROR, (errmsg("existing map type '%s' has mismatched value types; expected: %s, got: %s",
 							   typeName,
-							   format_type_be(valElementType),
-							   format_type_be(mapValType))));
+							   format_type_with_typemod(valElementType, valTypmod),
+							   format_type_with_typemod(mapValType, mapValTypmod))));
 	}
 
 	return existingTypeId;
@@ -522,14 +608,15 @@ find_existing_map_type(char *typeName, Oid keyElementType, Oid valElementType)
  * dependency to the extension.
  */
 static Oid
-map_create_type(char *typeName, Oid keyElementType, Oid valElementType)
+map_create_type(char *typeName, Oid keyElementType, int32 keyTypmod,
+				Oid valElementType, int32 valTypmod)
 {
 	/* first we create the composite pair type */
-	char	   *keyValPairTypeName = pair_type_name(keyElementType, valElementType);
+	char	   *keyValPairTypeName = pair_type_name(keyElementType, keyTypmod,
+													valElementType, valTypmod);
 
-	int			typeMod = -1;
-	ColumnDef  *keyCol = makeColumnDef("key", keyElementType, typeMod, InvalidOid);
-	ColumnDef  *valCol = makeColumnDef("val", valElementType, typeMod, InvalidOid);
+	ColumnDef  *keyCol = makeColumnDef("key", keyElementType, keyTypmod, InvalidOid);
+	ColumnDef  *valCol = makeColumnDef("val", valElementType, valTypmod, InvalidOid);
 
 	List	   *columnDefList = list_make2(keyCol, valCol);
 	char	   *nspStr = pstrdup(EXTENSION_SCHEMA);
@@ -793,16 +880,25 @@ map_create_operator(const char *operName,
  *            valsdatatype text,
  *            typename text DEFAULT NULL)
  *            RETURNS text
+ * map_create(keysdatatype text,
+ *            valsdatatype text,
+ *            typename text,
+ *            keytypmod int,
+ *            valtypmod int)
+ *            RETURNS text
  *
  * Create a new map data type, as a composite type which
  * has two attributes, a 'keys' array of the key type, and
  * a 'vals' array of the value type. The type strings used
  * as arguments must resolve to types via regtype,
- * eg: 'int4'::regtype::oid.
+ * eg: 'int4'::regtype::oid.  regtype drops type modifiers, so the second
+ * form takes them separately, as in pg_attribute.atttypmod, with -1 or NULL
+ * for none.
  *
  * The new type will have a type name of 'map_type.key_<type>_val_<type>'
  * if not otherwise provided, and will be registered as a
- * dependency of the map extension.
+ * dependency of the map extension.  A type modifier adds a suffix to <type>,
+ * so that maps that differ only in it get different types.
  *
  * In addition, versions of the map_type.extract, map_type.cardinality, etc
  * functions that use the new map type will be created, and registered
@@ -820,6 +916,8 @@ map_create(PG_FUNCTION_ARGS)
 	Oid			keyType,
 				valType,
 				mapTypeOid;
+	int32		keyTypmod = -1,
+				valTypmod = -1;
 	char	   *mapTypeStr = NULL;
 	Oid			extractFuncOid = InvalidOid;
 
@@ -833,9 +931,20 @@ map_create(PG_FUNCTION_ARGS)
 	keyType = PG_GETARG_OID(0);
 	valType = PG_GETARG_OID(1);
 
+	if (PG_NARGS() >= 5)
+	{
+		if (!PG_ARGISNULL(3))
+			keyTypmod = PG_GETARG_INT32(3);
+		if (!PG_ARGISNULL(4))
+			valTypmod = PG_GETARG_INT32(4);
+	}
+
 	/* Let's disallow using arrays as keys */
 	if (get_element_type(keyType) != InvalidOid)
 		elog(ERROR, "arrays cannot be used as the key type");
+
+	check_typmod(keyType, keyTypmod);
+	check_typmod(valType, valTypmod);
 
 	/*
 	 * Create the new custom type and the support functions
@@ -843,15 +952,17 @@ map_create(PG_FUNCTION_ARGS)
 
 	/* Get the new map type name */
 	if (!mapTypeStr)
-		mapTypeStr = map_type_name(keyType, valType);
+		mapTypeStr = map_type_name(keyType, keyTypmod, valType, valTypmod);
 
 	/* Check for existing map type with the given name */
-	mapTypeOid = find_existing_map_type(mapTypeStr, keyType, valType);
+	mapTypeOid = find_existing_map_type(mapTypeStr, keyType, keyTypmod,
+										valType, valTypmod);
 
 	if (!OidIsValid(mapTypeOid))
 	{
 		/* Register that type */
-		mapTypeOid = map_create_type(mapTypeStr, keyType, valType);
+		mapTypeOid = map_create_type(mapTypeStr, keyType, keyTypmod,
+									 valType, valTypmod);
 
 		/* Create functions that use the new map/key/vals argument types */
 		extractFuncOid = map_create_function("extract", "map_extract",
@@ -934,7 +1045,8 @@ map_extract(PG_FUNCTION_ARGS)
 									   argMapType,
 									   TYPECACHE_TUPDESC);
 
-	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType);
+	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType,
+								 NULL, NULL);
 	if (!isMap)
 		elog(ERROR, "map argument is the wrong structure");
 
@@ -1045,7 +1157,8 @@ map_cardinality(PG_FUNCTION_ARGS)
 									   TYPECACHE_TUPDESC);
 
 	/* Check that the map has expected structure */
-	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType);
+	isMap = typcache_is_map_type(typeCacheEntry, &mapKeyType, &mapValType,
+								 NULL, NULL);
 	if (!isMap)
 		elog(ERROR, "map argument is the wrong structure");
 
@@ -1119,7 +1232,7 @@ map_entries(PG_FUNCTION_ARGS)
 									   TYPECACHE_TUPDESC);
 
 	/* Check that the map has expected structure */
-	if (!typcache_is_map_type(typeCacheEntry, &keyTypeOid, &valTypeOid))
+	if (!typcache_is_map_type(typeCacheEntry, &keyTypeOid, &valTypeOid, NULL, NULL))
 		elog(ERROR, "map argument is the wrong structure");
 
 	elementsArray = DatumGetArrayTypeP(mapArgDatum);

@@ -24,6 +24,7 @@
 
 #include "pg_lake/partitioning/partition_by_parser.h"
 #include "pg_lake/partitioning/partition_spec_catalog.h"
+#include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/pgduck/numeric.h"
 #include "pg_lake/fdw/partition_transform.h"
 #include "pg_lake/fdw/schema_operations/field_id_mapping_catalog.h"
@@ -188,6 +189,19 @@ List *
 CurrentPartitionTransformList(Oid relationId)
 {
 	List	   *partitionTransforms = NIL;
+
+	/* the catalog holds the partitioning of an external table */
+	if (IsWritableExternalRestCatalogTable(relationId))
+	{
+		IcebergPartitionSpec *spec = GetExternalTableDefaultSpec(relationId);
+		List	   *partitionFields = NIL;
+
+		for (size_t fieldIndex = 0; fieldIndex < spec->fields_length; fieldIndex++)
+			partitionFields = lappend(partitionFields, &spec->fields[fieldIndex]);
+
+		return GetPartitionTransformsFromSpecFields(relationId, partitionFields);
+	}
+
 	int			specId = GetCurrentSpecId(relationId);
 
 	/* partitioned table, fill the partitionTransforms */

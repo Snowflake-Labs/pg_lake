@@ -249,14 +249,38 @@ pg_lake_catalog_export_worker(PG_FUNCTION_ARGS)
 
 	InitObjectStoreCatalog();
 
-	START_TRANSACTION();
-	{
-		RemoveLegacyAzureObjectStoreCatalog();
-	}
-	END_TRANSACTION_NO_THROW(WARNING);
+	/*
+	 * The cleanup can fail when pgduck_server is not up yet, and every export
+	 * fails until it succeeds, so retry it until it does. The prefix can
+	 * change on a config reload, so remember the prefix the cleanup last
+	 * completed for ("" when unset) and run it again when that changes. The
+	 * pointer is set inside PG_TRY, so it must be volatile to keep its value
+	 * after an error.
+	 */
+	char	   *volatile legacyCatalogCleanupPrefix = NULL;
 
 	while (true)
 	{
+		const char *currentPrefix =
+			ObjectStoreCatalogLocationPrefix ? ObjectStoreCatalogLocationPrefix : "";
+
+		if (legacyCatalogCleanupPrefix == NULL ||
+			strcmp(legacyCatalogCleanupPrefix, currentPrefix) != 0)
+		{
+			START_TRANSACTION();
+			{
+				RemoveLegacyAzureObjectStoreCatalog();
+
+				char	   *completedPrefix = MemoryContextStrdup(TopMemoryContext,
+																  currentPrefix);
+
+				if (legacyCatalogCleanupPrefix != NULL)
+					pfree(legacyCatalogCleanupPrefix);
+				legacyCatalogCleanupPrefix = completedPrefix;
+			}
+			END_TRANSACTION_NO_THROW(WARNING);
+		}
+
 		START_TRANSACTION();
 		{
 			ExportIcebergCatalogIfNeeded();
