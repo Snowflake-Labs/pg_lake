@@ -264,15 +264,11 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 		{
 			/*
 			 * The projected read does not emit the row locations that UPDATE
-			 * and DELETE need. They scan each inheritance child as its own
-			 * table, so they do not get here.
+			 * and DELETE need. Only pushed-down queries include child tables,
+			 * and UPDATE and DELETE are not pushed down.
 			 */
 			if (tableScan->isUpdateDelete)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("UPDATE and DELETE through a parent are not supported on table \"%s\" "
-								"because it has equality delete files",
-								get_rel_name(relationId))));
+				elog(ERROR, "cannot read row locations of a child table with equality deletes");
 
 			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
 												 compression, projection,
