@@ -62,6 +62,7 @@ extern bool is_builtin(Oid objectId);
 extern bool is_shippable(Oid objectId, Oid classId, Node *expr);
 extern bool is_non_shippable_udt_context(Node *node);
 extern Oid	GetIOCastNestedType(CoerceViaIO *coerceExpr);
+extern bool IsComputableIOCast(CoerceViaIO *coerceExpr);
 extern bool IsGDALGeometryVar(Var *var, List *rtable);
 extern PGDLLEXPORT const char *GetNotShippableDescription(NotShippableReason reason, Oid classId, Oid objectId);
 extern PGDLLEXPORT HTAB *CollectNotShippableObjects(Node *node);
