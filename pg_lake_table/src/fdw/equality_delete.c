@@ -811,6 +811,52 @@ PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata, List *dataFiles,
 }
 
 /*
+ * EqualityReadGroupsForFileScans returns the read groups with one more group,
+ * without equality deletes, for the file scans that are in no group, such as
+ * the files the transaction added after the groups were planned. A scan with
+ * equality deletes reads only the groups, so a file in no group would
+ * otherwise be skipped. The given list is not modified.
+ */
+List *
+EqualityReadGroupsForFileScans(List *groups, List *fileScans)
+{
+	HASHCTL		hashInfo = {0};
+
+	hashInfo.keysize = sizeof(PgLakeFileScan *);
+	hashInfo.entrysize = sizeof(PgLakeFileScan *);
+	hashInfo.hcxt = CurrentMemoryContext;
+
+	HTAB	   *groupedScans = hash_create("grouped file scans", 64, &hashInfo,
+										   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	foreach_ptr(PgLakeEqualityDeleteReadGroup, group, groups)
+	{
+		foreach_ptr(PgLakeFileScan, fileScan, group->fileScans)
+			hash_search(groupedScans, &fileScan, HASH_ENTER, NULL);
+	}
+
+	List	   *ungroupedScans = NIL;
+
+	foreach_ptr(PgLakeFileScan, fileScan, fileScans)
+	{
+		if (!hash_search(groupedScans, &fileScan, HASH_FIND, NULL))
+			ungroupedScans = lappend(ungroupedScans, fileScan);
+	}
+
+	hash_destroy(groupedScans);
+
+	if (ungroupedScans == NIL)
+		return groups;
+
+	PgLakeEqualityDeleteReadGroup *ungroupedGroup =
+		palloc0(sizeof(PgLakeEqualityDeleteReadGroup));
+
+	ungroupedGroup->fileScans = ungroupedScans;
+
+	return lappend(list_copy(groups), ungroupedGroup);
+}
+
+/*
  * EqualityDeleteReadQuery returns the read of a snapshot that has equality
  * deletes: one ReadDataSourceQuery per read group, with the group's equality
  * deletes and all position deletes, joined with UNION ALL. The other

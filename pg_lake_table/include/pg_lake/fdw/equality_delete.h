@@ -37,6 +37,7 @@ typedef struct PgLakeEqualityDeleteReadGroup
 extern List *PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata,
 										List *dataFiles, List *deleteFiles,
 										List *fileScans, List **equalityDeleteScans);
+extern List *EqualityReadGroupsForFileScans(List *groups, List *fileScans);
 extern PGDLLEXPORT char *EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
 												 CopyDataCompression compression,
 												 TupleDesc tupleDesc, List *options,

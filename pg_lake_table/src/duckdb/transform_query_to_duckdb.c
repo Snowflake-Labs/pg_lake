@@ -75,6 +75,7 @@ static char *BuildExternalEngineTableQuery(Oid relationId);
 static const char *GetExternalEngineColumnCastType(Oid typeId, int32 typeMod);
 static void EnsureServerType(Oid relationId);
 static char *ProjectEqualityDeleteRead(PgLakeTableScan * tableScan,
+									   List *readGroups,
 									   List *positionDeletePaths,
 									   CopyDataCompression compression,
 									   TupleDesc projection, List *options,
@@ -255,8 +256,26 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 			tableScan->equalityDeleteFilesValidated = true;
 		}
 
+		/*
+		 * The read groups do not skip files that a simple DELETE removes
+		 * without reading. Only tables pg_lake manages mark such files, and
+		 * they have no equality deletes.
+		 */
+		if (skipFullMatchFiles)
+		{
+			foreach_ptr(PgLakeFileScan, fileScan, tableScan->fileScans)
+			{
+				if (fileScan->allRowsMatch)
+					elog(ERROR, "cannot skip fully matching files of a table with equality deletes");
+			}
+		}
+
+		List	   *readGroups =
+			EqualityReadGroupsForFileScans(tableScan->equalityDeleteReadGroups,
+										   tableScan->fileScans);
+
 		if (projection == NULL)
-			readCall = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
+			readCall = EqualityDeleteReadQuery(readGroups,
 											   positionDeletePaths, compression,
 											   readTupleDesc, options, schema, NULL,
 											   readFlags);
@@ -270,7 +289,8 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 			if (tableScan->isUpdateDelete)
 				elog(ERROR, "cannot read row locations of a child table with equality deletes");
 
-			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
+			readCall = ProjectEqualityDeleteRead(tableScan, readGroups,
+												 positionDeletePaths,
 												 compression, projection,
 												 options, schema);
 		}
@@ -461,7 +481,8 @@ GetExternalEngineColumnCastType(Oid typeId, int32 typeMod)
  * name.
  */
 static char *
-ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *positionDeletePaths,
+ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *readGroups,
+						  List *positionDeletePaths,
 						  CopyDataCompression compression, TupleDesc projection,
 						  List *options, DataFileSchema * schema)
 {
@@ -470,7 +491,7 @@ ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *positionDeletePaths
 
 	RelationClose(dataRelation);
 
-	char	   *dataQuery = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
+	char	   *dataQuery = EqualityDeleteReadQuery(readGroups,
 													positionDeletePaths, compression,
 													dataDesc, options, schema, NULL, 0);
 	StringInfoData command;
