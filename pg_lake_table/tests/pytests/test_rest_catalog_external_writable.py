@@ -1258,10 +1258,10 @@ def test_format_version_3_writes_rejected(rest_catalog, set_polaris_gucs, instal
         rest_catalog.drop_table(f"{NAMESPACE}.format_v3")
 
 
-def commit_equality_delete(spark, table_name, keys):
+def commit_equality_delete(spark, table_name, keys, partition_row=None):
     """Commit an equality delete on id for the given keys, as another engine
-    would. The table's id is an int, because py4j passes Python ints to Java
-    as Integer."""
+    would, in the partition of partition_row if given. The table's id is an
+    int, because py4j passes Python ints to Java as Integer."""
     jvm = spark._jvm
     iceberg = jvm.org.apache.iceberg
     spark_table = iceberg.spark.Spark3Util.loadIcebergTable(
@@ -1284,7 +1284,14 @@ def commit_equality_delete(spark, table_name, keys):
         ),
         iceberg.encryption.EncryptionKeyMetadata.empty(),
     )
-    writer = factory.newEqualityDeleteWriter(output, spark_table.spec(), None)
+    partition = None
+    if partition_row is not None:
+        row = iceberg.data.GenericRecord.create(spark_table.schema())
+        for name, value in partition_row.items():
+            row.setField(name, value)
+        partition = iceberg.PartitionKey(spark_table.spec(), spark_table.schema())
+        partition.partition(row)
+    writer = factory.newEqualityDeleteWriter(output, spark_table.spec(), partition)
     try:
         for key in keys:
             record = iceberg.data.GenericRecord.create(key_schema)
@@ -1380,6 +1387,7 @@ def test_writes_with_equality_deletes(
 
         if transaction:
             run_command("COMMIT", conn)
+            transaction = False
         assert run_query(f"SELECT * FROM {pg_name} ORDER BY id", conn) == expected
 
         # the other engine reads the same rows, so its equality delete is kept
@@ -1391,6 +1399,100 @@ def test_writes_with_equality_deletes(
         assert [list(row) for row in rows] == expected
     finally:
         if transaction:
+            run_command("ROLLBACK", conn)
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        rest_catalog.drop_table(table_name)
+
+
+def test_writes_with_partition_scoped_equality_deletes(
+    rest_catalog, spark_rest_catalog, set_polaris_gucs, installcheck
+):
+    """A delete in one partition gives the scan several read groups: UPDATE
+    and DELETE find their rows across all of them, and an INSERT..SELECT in
+    the transaction reads the rows it inserted before."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server and Spark")
+
+    from pyiceberg.partitioning import PartitionField, PartitionSpec
+    from pyiceberg.transforms import IdentityTransform
+
+    table_name = f"{NAMESPACE}.equality_partitioned"
+    table = rest_catalog.create_table(
+        table_name,
+        schema=Schema(
+            NestedField(1, "id", IntegerType(), required=True),
+            NestedField(2, "val", StringType(), required=False),
+            NestedField(3, "part", StringType(), required=False),
+        ),
+        partition_spec=PartitionSpec(
+            PartitionField(3, 1000, IdentityTransform(), "part")
+        ),
+    )
+    table.append(
+        pyarrow.Table.from_pylist(
+            [
+                {"id": id, "val": f"{part}{id}", "part": part}
+                for part in ["x", "y"]
+                for id in [1, 2, 3]
+            ],
+            schema=pyarrow.schema(
+                [
+                    pyarrow.field("id", pyarrow.int32(), nullable=False),
+                    pyarrow.field("val", pyarrow.string()),
+                    pyarrow.field("part", pyarrow.string()),
+                ]
+            ),
+        )
+    )
+    # deletes id 1 in partition x only
+    commit_equality_delete(spark_rest_catalog, table_name, [1], {"part": "x"})
+
+    pg_name = f'"{NAMESPACE}".equality_partitioned'
+    conn = autocommit_conn()
+    in_transaction = False
+
+    try:
+        run_command(
+            f"CREATE TABLE {pg_name} () USING iceberg WITH (catalog='rest', managed='false')",
+            conn,
+        )
+        run_command("BEGIN", conn)
+        in_transaction = True
+
+        run_command(f"INSERT INTO {pg_name} VALUES (4, 'x4', 'x')", conn)
+        # id 1 is deleted in x, so only y's row is updated
+        assert affected(conn, f"UPDATE {pg_name} SET val = 'changed' WHERE id = 1") == 1
+        # rows of both snapshot groups and of the transaction's files
+        assert affected(conn, f"DELETE FROM {pg_name} WHERE id IN (2, 4)") == 3
+        # reads the rows the transaction wrote
+        run_command(
+            f"INSERT INTO {pg_name} SELECT id + 10, val, part FROM {pg_name}", conn
+        )
+
+        expected = [
+            [1, "changed", "y"],
+            [3, "x3", "x"],
+            [3, "y3", "y"],
+            [11, "changed", "y"],
+            [13, "x3", "x"],
+            [13, "y3", "y"],
+        ]
+        query = f"SELECT id, val, part FROM {pg_name} ORDER BY id, part"
+        assert run_query(query, conn) == expected
+
+        run_command("COMMIT", conn)
+        in_transaction = False
+        assert run_query(query, conn) == expected
+
+        spark_name = f"{server_params.SPARK_REST_CATALOG}.{table_name}"
+        spark_rest_catalog.sql(f"REFRESH TABLE {spark_name}")
+        rows = spark_rest_catalog.sql(
+            f"SELECT id, val, part FROM {spark_name} ORDER BY id, part"
+        ).collect()
+        assert [list(row) for row in rows] == expected
+    finally:
+        if in_transaction:
             run_command("ROLLBACK", conn)
         run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
         conn.close()
