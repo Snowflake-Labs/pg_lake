@@ -16,11 +16,11 @@ cases = [
     ("leading_digit", "1abc", "int", "bucket(4, {col})", [1, 3], "_1abc_bucket_4"),
     (
         "non_ascii",
-        "café",
+        "año",
         "date",
         "day({col})",
         ["2024-01-01", "2024-01-02"],
-        "caf_xC3_xA9_day",
+        "a_xC3_xB1o_day",
     ),
     ("brace", "}", "text", "{col}", ["x", "y"], "_x7D"),
     ("double_quote", 'a"b', "int", "{col}", [1, 2], "a_x22b"),
