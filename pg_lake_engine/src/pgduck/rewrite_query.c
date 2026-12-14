@@ -4066,7 +4066,11 @@ DowncastFloatConstInOpExpr(Node *node)
 		/* can only downcast if the value is within float4 range */
 		return node;
 
-	if ((float8) float4Value != float8Value)
+	/*
+	 * PostgreSQL compares a NaN as equal to itself, as float4 too, so it
+	 * downcasts like a value that a float4 holds exactly
+	 */
+	if (!isnan(float8Value) && (float8) float4Value != float8Value)
 	{
 		/*
 		 * No float4 equals the Const, so = and <> can't downcast it. An

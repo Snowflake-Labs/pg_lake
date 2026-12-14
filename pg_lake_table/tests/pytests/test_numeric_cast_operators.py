@@ -187,10 +187,21 @@ constant_type_cases = [
         "WHERE col_int2 * 100 > col_int4",
         '("col_int2" * 100::integer)',
     ),
+    # a negative int4 constant already has its type, so -32768 / -1 is int4
+    (
+        "int2_divided_by_negative_int4",
+        "WHERE col_int2 / -1 > col_int4",
+        '"divide"("col_int2", \'-1\'::integer)',
+    ),
     (
         "float4_times_float8",
         "WHERE col_float4 * 3 = 333.3332977294921875",
         '("col_float4" * (3)::double precision)',
+    ),
+    (
+        "float4_eq_nan",
+        "WHERE col_float4 = 'NaN'::float8 OR col_int2 = 500",
+        "(\"col_float4\" = 'NaN'::real)",
     ),
     (
         "float4_eq_inexact",
@@ -258,7 +269,7 @@ def test_arithmetic_with_constant_in_target_list(
     create_maxtest_datatypes_table, pg_conn
 ):
     query = """
-        SELECT col_int2 + 32767, col_int2 * 100, col_float4 * 3, col_real + 1
+        SELECT col_int2 + 32767, col_int2 * 100, col_int2 / -1, col_float4 * 3, col_real + 1
         FROM maxtest_datatypes.tbl ORDER BY col_int4
     """
     assert_query_results_on_tables(
@@ -335,6 +346,15 @@ def create_maxtest_datatypes_table(pg_conn, s3, extension):
                         500::float8,
                         9999999.999::numeric,
                         12345.6789::real
+                    UNION ALL
+                    SELECT
+                        (-32768)::int2,
+                        NULL::int4,
+                        NULL::int8,
+                        NULL::float4,
+                        NULL::float8,
+                        NULL::numeric,
+                        NULL::real
             ) TO '{url}' WITH (FORMAT 'parquet');
     """,
         pg_conn,
