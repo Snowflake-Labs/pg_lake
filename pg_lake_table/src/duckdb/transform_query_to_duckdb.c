@@ -76,6 +76,7 @@ static const char *GetExternalEngineColumnCastType(Oid typeId, int32 typeMod);
 static void EnsureServerType(Oid relationId);
 static char *ProjectEqualityDeleteRead(PgLakeTableScan * tableScan,
 									   List *positionDeletePaths,
+									   uint64 positionDeleteRowCount,
 									   CopyDataCompression compression,
 									   TupleDesc projection, List *options,
 									   DataFileSchema * schema);
@@ -268,11 +269,13 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 
 		if (projection == NULL)
 			readCall = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
-											   positionDeletePaths, compression,
+											   positionDeletePaths,
+											   stats.positionDeleteRowCount, compression,
 											   readTupleDesc, options, schema, NULL,
 											   readFlags);
 		else
 			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
+												 stats.positionDeleteRowCount,
 												 compression, projection,
 												 options, schema);
 	}
@@ -463,6 +466,7 @@ GetExternalEngineColumnCastType(Oid typeId, int32 typeMod)
  */
 static char *
 ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *positionDeletePaths,
+						  uint64 positionDeleteRowCount,
 						  CopyDataCompression compression, TupleDesc projection,
 						  List *options, DataFileSchema * schema)
 {
@@ -472,7 +476,8 @@ ProjectEqualityDeleteRead(PgLakeTableScan * tableScan, List *positionDeletePaths
 	RelationClose(dataRelation);
 
 	char	   *dataQuery = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
-													positionDeletePaths, compression,
+													positionDeletePaths,
+													positionDeleteRowCount, compression,
 													dataDesc, options, schema, NULL, 0);
 	StringInfoData command;
 	bool		first = true;

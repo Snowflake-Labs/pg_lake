@@ -252,40 +252,49 @@ ReadDataSourceQuery(List *sourcePaths,
 	}
 
 	if (sourcePaths != NIL && positionDeletePaths != NIL)
-	{
-		/*
-		 * Add an anti-join with the position delete files to filter out
-		 * deleted rows. The anti-join is reasonably efficient in DuckDB.
-		 *
-		 * Engines built on Hadoop name the data files in their position
-		 * deletes by s3a:// or s3n:// URLs, which reach this scan as s3://
-		 * (see S3URLFromHadoopScheme), so the names are compared that way.
-		 * The CASE repeats S3URLFromHadoopScheme in SQL, and [7:] relies on
-		 * both schemes being 6 characters: keep the two in sync.
-		 */
-
-		appendStringInfo(&command,
-						 " WHERE (" INTERNAL_FILENAME_COLUMN_NAME ", file_row_number)"
-						 " NOT IN (SELECT (CASE WHEN starts_with(file_path, 's3a://')"
-						 " OR starts_with(file_path, 's3n://')"
-						 " THEN 's3://' || file_path[7:] ELSE file_path END, pos)"
-						 " FROM read_parquet(%s",
-						 PathListToString(positionDeletePaths));
-
-		if (stats != NO_STATISTICS && stats->positionDeleteRowCount > 0)
-		{
-			/*
-			 * We also add explicit_cardinality to the read_parquet call to
-			 * ensure that the query planner has an accurate row count
-			 * estimate.
-			 */
-			appendStringInfo(&command, ", explicit_cardinality=" UINT64_FORMAT, stats->positionDeleteRowCount);
-		}
-
-		appendStringInfoString(&command, "))");
-	}
+		appendStringInfo(&command, " WHERE %s",
+						 PositionDeleteFilter(positionDeletePaths,
+											  stats != NO_STATISTICS ?
+											  stats->positionDeleteRowCount : 0));
 
 	return command.data;
+}
+
+/*
+ * PositionDeleteFilter returns a condition that drops the rows that the given
+ * position delete files delete, for a read that has INTERNAL_FILENAME_COLUMN_NAME
+ * and file_row_number. The anti-join is reasonably efficient in DuckDB.
+ *
+ * Engines built on Hadoop name the data files in their position deletes by
+ * s3a:// or s3n:// URLs, which reach this scan as s3:// (see
+ * S3URLFromHadoopScheme), so the names are compared that way. The CASE
+ * repeats S3URLFromHadoopScheme in SQL, and [7:] relies on both schemes being
+ * 6 characters: keep the two in sync.
+ *
+ * A nonzero positionDeleteRowCount is passed to read_parquet as
+ * explicit_cardinality, so that the planner has an accurate estimate.
+ */
+char *
+PositionDeleteFilter(List *positionDeletePaths, uint64 positionDeleteRowCount)
+{
+	StringInfoData filter;
+
+	initStringInfo(&filter);
+	appendStringInfo(&filter,
+					 "(" INTERNAL_FILENAME_COLUMN_NAME ", file_row_number)"
+					 " NOT IN (SELECT (CASE WHEN starts_with(file_path, 's3a://')"
+					 " OR starts_with(file_path, 's3n://')"
+					 " THEN 's3://' || file_path[7:] ELSE file_path END, pos)"
+					 " FROM read_parquet(%s",
+					 PathListToString(positionDeletePaths));
+
+	if (positionDeleteRowCount > 0)
+		appendStringInfo(&filter, ", explicit_cardinality=" UINT64_FORMAT,
+						 positionDeleteRowCount);
+
+	appendStringInfoString(&filter, "))");
+
+	return filter.data;
 }
 
 /*

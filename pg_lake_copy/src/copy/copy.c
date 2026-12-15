@@ -904,14 +904,16 @@ GenerateReadDataSourceQuery(char *sourcePath, CopyDataFormat sourceFormat,
 									  &equalityDeleteScans, &equalityDeleteReadGroups);
 		if (equalityDeleteReadGroups != NIL)
 		{
-			uint64		rowCount = 0;
+			uint64		positionDeleteRowCount = 0;
+			List	   *positionDeletePaths = GetFileScanPathList(positionDeleteScans,
+																  &positionDeleteRowCount,
+																  false);
 
 			if (EnableEqualityDeleteValidation)
 				ValidateEqualityDeleteFiles(equalityDeleteScans);
 
 			return EqualityDeleteReadQuery(equalityDeleteReadGroups,
-										   GetFileScanPathList(positionDeleteScans,
-															   &rowCount, false),
+										   positionDeletePaths, positionDeleteRowCount,
 										   sourceCompression, tupleDesc, options,
 										   schema, columnNameSchema, readFlags);
 		}
