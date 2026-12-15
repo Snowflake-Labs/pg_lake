@@ -594,9 +594,14 @@ process_parse_message(PGSession * pgSession, StringInfo inputMessage)
 
 		char		queryForLog[QUERY_LOG_BUF_SIZE];
 
+		char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+
 		PGDUCK_SERVER_WARN("query from client %d failed during parse: %.4096s; query: %.500s",
+
 						   pgSession->pgClient->clientSocket,
-						   errorMessage,
+
+						   MessageForLog(errorMessage, messageForLog, sizeof(messageForLog)),
 						   QueryStringForLog(queryStringCopy, queryForLog,
 											 sizeof(queryForLog)));
 
@@ -754,9 +759,14 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 
 			char		queryForLog[QUERY_LOG_BUF_SIZE];
 
+			char		messageForLog[MESSAGE_LOG_BUF_SIZE];
+
+
 			PGDUCK_SERVER_WARN("query from client %d failed during bind: %.4096s; query: %.500s",
+
 							   pgSession->pgClient->clientSocket,
-							   errorMessage,
+
+							   MessageForLog(errorMessage, messageForLog, sizeof(messageForLog)),
 							   QueryStringForLog(pgSession->pgSessionPreparedStmt.queryString,
 												 queryForLog, sizeof(queryForLog)));
 
