@@ -33,6 +33,7 @@
 #include "pg_lake/fdw/schema_operations/field_id_mapping_catalog.h"
 #include "pg_lake/iceberg/api/table_metadata.h"
 #include "pg_lake/iceberg/catalog.h"
+#include "pg_lake/iceberg/manifest_spec.h"
 #include "pg_lake/parsetree/options.h"
 #include "pg_lake/util/string_utils.h"
 
@@ -52,6 +53,7 @@ static const char *NormalizeTransformColumnName(const char *colName);
 static void EnsureTransformSourceColumnExists(IcebergPartitionTransform * transform, Oid relationId);
 static void EnsureTransformSourceColumnScalar(IcebergPartitionTransform * transform, DataFileSchemaField * sourceField);
 static void EnsureNoDuplicateTransforms(List *transforms);
+static void EnsureNoDuplicatePartitionFieldNames(List *transforms);
 static void EnsureValidTypeForTransform(IcebergPartitionTransformType transformType, Oid typeOid);
 static void EnsureValidTypeForIdentityTransform(Oid typeOid);
 static void EnsureValidTypeForYearTransform(Oid typeOid);
@@ -479,7 +481,8 @@ NormalizeTransformColumnName(const char *colName)
  * of given iceberg table, if any. Returns a list of IcebergPartitionTransform.
  *
  * It checks that each referenced column exists, is scalar, has an appropriate type for the transform,
- * and also checks for duplicate transforms on the same source id in the partition spec.
+ * and also checks for duplicate transforms on the same source id and for duplicate partition field
+ * names in the partition spec.
  */
 List *
 AnalyzeIcebergTablePartitionBy(Oid relationId, List *transforms)
@@ -548,6 +551,11 @@ AnalyzeIcebergTablePartitionBy(Oid relationId, List *transforms)
 	 * 4) Check for duplicate transoforms on the same source id.
 	 */
 	EnsureNoDuplicateTransforms(transforms);
+
+	/*
+	 * 5) Check for partition fields that have the same name in manifests.
+	 */
+	EnsureNoDuplicatePartitionFieldNames(transforms);
 
 	return transforms;
 }
@@ -841,6 +849,38 @@ EnsureNoDuplicateTransforms(List *transforms)
 						(errcode(ERRCODE_DUPLICATE_OBJECT),
 						 errmsg("\"%s\" transform on column \"%s\" appears multiple times in partition spec",
 								transform->transformName, transform->columnName)));
+		}
+	}
+}
+
+
+/*
+ * EnsureNoDuplicatePartitionFieldNames ensures that no two partition fields
+ * have the same name in manifests, since such manifests cannot be written.
+ * Names are escaped there, so different names can become the same one, e.g.
+ * "a-b" and "a_x2Db".
+ */
+static void
+EnsureNoDuplicatePartitionFieldNames(List *transforms)
+{
+	for (int i = 0; i < list_length(transforms); i++)
+	{
+		IcebergPartitionTransform *transform = list_nth(transforms, i);
+		char	   *manifestFieldName = MakeAvroCompatibleName(transform->partitionFieldName);
+
+		for (int j = i + 1; j < list_length(transforms); j++)
+		{
+			IcebergPartitionTransform *other = list_nth(transforms, j);
+
+			if (strcmp(manifestFieldName,
+					   MakeAvroCompatibleName(other->partitionFieldName)) == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DUPLICATE_OBJECT),
+						 errmsg("partition field name \"%s\" appears multiple times in partition spec",
+								manifestFieldName),
+						 errdetail("The transforms on columns \"%s\" and \"%s\" have the same "
+								   "partition field name in Iceberg manifests.",
+								   transform->columnName, other->columnName)));
 		}
 	}
 }

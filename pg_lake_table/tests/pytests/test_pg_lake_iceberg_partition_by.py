@@ -510,6 +510,98 @@ def test_create_iceberg_table_partition_by_duplicate_column_transforms(
         pg_conn.rollback()
 
 
+# (columns, partition_by, name of both partition fields in manifests)
+DUPLICATE_PARTITION_FIELD_NAMES = [
+    ("a int, a_trunc_10 int", "truncate(10, a), a_trunc_10", "a_trunc_10"),
+    ('"a-b" int, "a_x2Db" int', '"a-b", "a_x2Db"', "a_x2Db"),
+    ('"1abc" int, "_1abc" int', '"1abc", "_1abc"', "_1abc"),
+    (
+        '"a b" text, "a_x20b" text',
+        'bucket(4, "a_x20b"), bucket(4, "a b")',
+        "a_x20b_bucket_4",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "columns, partition_by, field_name", DUPLICATE_PARTITION_FIELD_NAMES
+)
+def test_iceberg_table_partition_by_duplicate_partition_field_names(
+    pg_conn, extension, s3, with_default_location, columns, partition_by, field_name
+):
+    expected_error = (
+        f'partition field name "{field_name}" appears multiple times in partition spec'
+    )
+
+    error = run_command(
+        f"""
+        CREATE TABLE test_create_iceberg_table_partition_by ({columns}) USING iceberg WITH (partition_by = '{partition_by}');
+    """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert expected_error in error
+
+    pg_conn.rollback()
+
+    run_command(
+        f"""
+        CREATE TABLE test_create_iceberg_table_partition_by ({columns}) USING iceberg;
+        INSERT INTO test_create_iceberg_table_partition_by VALUES (1, 2);
+    """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    error = run_command(
+        f"""
+        ALTER TABLE test_create_iceberg_table_partition_by OPTIONS (ADD partition_by '{partition_by}');
+    """,
+        pg_conn,
+        raise_error=False,
+    )
+    assert expected_error in error
+
+    pg_conn.rollback()
+
+    # the table is still writable
+    run_command(
+        "INSERT INTO test_create_iceberg_table_partition_by VALUES (3, 4)", pg_conn
+    )
+    pg_conn.commit()
+
+    result = run_query(
+        "SELECT count(*) FROM test_create_iceberg_table_partition_by", pg_conn
+    )
+    assert result == [[2]]
+
+    run_command("DROP TABLE test_create_iceberg_table_partition_by", pg_conn)
+    pg_conn.commit()
+
+
+def test_iceberg_table_partition_by_similar_partition_field_names(
+    pg_conn, extension, s3, with_default_location
+):
+    # the transform suffixes keep the escaped names apart
+    run_command(
+        f"""
+        CREATE TABLE test_create_iceberg_table_partition_by ("a-b" int, "a_x2Db" int) USING iceberg
+        WITH (partition_by = '"a-b", truncate(10, "a-b"), bucket(4, "a_x2Db")');
+        INSERT INTO test_create_iceberg_table_partition_by VALUES (15, 1), (25, 2), (NULL, NULL);
+    """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    result = run_query(
+        'SELECT * FROM test_create_iceberg_table_partition_by ORDER BY "a-b"', pg_conn
+    )
+    assert result == [[15, 1], [25, 2], [None, None]]
+
+    run_command("DROP TABLE test_create_iceberg_table_partition_by", pg_conn)
+    pg_conn.commit()
+
+
 def test_create_iceberg_table_partition_by(
     pg_conn, extension, s3, with_default_location
 ):

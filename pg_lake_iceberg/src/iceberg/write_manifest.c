@@ -19,6 +19,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "libpq-fe.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 
 #include "pg_lake/avro/avro_writer.h"
@@ -166,26 +167,38 @@ AdjustPartitionsInManifestJsonSchema(char *manifestSchema, Partition * partition
  * MakeAvroCompatibleName returns the given name as a valid Avro name. Avro
  * names may only contain ASCII letters, digits and underscores and cannot
  * start with a digit, so a leading digit is prefixed with an underscore and
- * any other byte that is not allowed is written as _x followed by its hex
- * value. Valid names are returned unchanged.
+ * any other character that is not allowed is written as _x followed by the
+ * hex value of its UTF-16 code unit, once per unit for a surrogate pair.
+ * Valid names are returned unchanged.
+ *
+ * The reference implementation escapes names the same way, except that it
+ * keeps letters outside ASCII, which the Avro library does not accept. A
+ * manifest merge writes entries from several manifests by partition field
+ * name, so the escaped names have to match those of other writers.
  */
 char *
 MakeAvroCompatibleName(const char *name)
 {
 	StringInfo	compatibleName = makeStringInfo();
+	const unsigned char *utf8Name =
+		(const unsigned char *) pg_server_to_any(name, strlen(name), PG_UTF8);
 
-	for (const char *c = name; *c != '\0'; c++)
+	for (const unsigned char *c = utf8Name; *c != '\0'; c += pg_utf_mblen(c))
 	{
-		unsigned char ch = (unsigned char) *c;
-		bool		isLetter = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || ch == '_';
-		bool		isDigit = ch >= '0' && ch <= '9';
+		pg_wchar	codePoint = utf8_to_unicode(c);
+		bool		isLetter = (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || *c == '_';
+		bool		isDigit = *c >= '0' && *c <= '9';
 
-		if (isLetter || (isDigit && c != name))
-			appendStringInfoChar(compatibleName, ch);
+		if (isLetter || (isDigit && c != utf8Name))
+			appendStringInfoChar(compatibleName, *c);
 		else if (isDigit)
-			appendStringInfo(compatibleName, "_%c", ch);
+			appendStringInfo(compatibleName, "_%c", *c);
+		else if (codePoint > 0xFFFF)
+			appendStringInfo(compatibleName, "_x%X_x%X",
+							 0xD800 + ((codePoint - 0x10000) >> 10),
+							 0xDC00 + ((codePoint - 0x10000) & 0x3FF));
 		else
-			appendStringInfo(compatibleName, "_x%X", ch);
+			appendStringInfo(compatibleName, "_x%X", codePoint);
 	}
 
 	return compatibleName->data;
