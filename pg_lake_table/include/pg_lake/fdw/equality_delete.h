@@ -38,6 +38,7 @@ extern List *PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata,
 										List *dataFiles, List *deleteFiles,
 										List *fileScans, List **equalityDeleteScans);
 extern PGDLLEXPORT char *EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
+												 uint64 positionDeleteRowCount,
 												 CopyDataCompression compression,
 												 TupleDesc tupleDesc, List *options,
 												 DataFileSchema * schema,
