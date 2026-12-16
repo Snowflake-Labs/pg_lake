@@ -744,14 +744,8 @@ def test_position_deletes_read_once_across_groups(s3, pg_conn, extension, tmp_pa
             spec=1,
             partition={1000: i},
         )
-    positions = [
-        table.add(
-            [(str(data[0]), 1)], content=1, sequence=2, spec=1, partition={1000: 0}
-        ),
-        table.add(
-            [(str(data[2]), 2)], content=1, sequence=2, spec=1, partition={1000: 2}
-        ),
-    ]
+    table.add([(str(data[0]), 1)], content=1, sequence=2, spec=1, partition={1000: 0})
+    table.add([(str(data[2]), 2)], content=1, sequence=2, spec=1, partition={1000: 2})
     metadata = attach(pg_conn, table)
     expected = [
         (2, "x", "keep", 0),
@@ -766,17 +760,22 @@ def test_position_deletes_read_once_across_groups(s3, pg_conn, extension, tmp_pa
         run_command(
             f"SET LOCAL pg_lake_table.enable_full_query_pushdown = {enabled}", pg_conn
         )
-        run_command("SET LOCAL client_min_messages TO DEBUG2", pg_conn)
-        pg_conn.notices.clear()
-        run_query("SELECT * FROM equality_test", pg_conn)
-        run_command("SET LOCAL client_min_messages TO NOTICE", pg_conn)
-        sql = "".join(
-            n for n in pg_conn.notices if "PGDuck:" in n and "read_parquet" in n
+        plan = run_query(
+            "EXPLAIN (VERBOSE, FORMAT JSON) SELECT * FROM equality_test", pg_conn
         )
-        assert sql.count("UNION ALL") >= 2
-        for position in positions:
-            assert sql.count(position.name) == 1
+        # one anti-join with the position deletes, not one per read group
+        assert count_mark_joins(plan[0][0]) == 1
     pg_conn.rollback()
+
+
+def count_mark_joins(node):
+    if isinstance(node, dict):
+        return (node.get("Join Type") == "MARK") + sum(
+            count_mark_joins(v) for v in node.values()
+        )
+    if isinstance(node, list):
+        return sum(count_mark_joins(v) for v in node)
+    return 0
 
 
 def test_copy_partition_scoped_equality_delete(s3, pg_conn, extension, tmp_path):
@@ -1979,8 +1978,16 @@ def test_unsupported_key_schema(s3, pg_conn, extension, delete_table, kind, vali
 def test_inherited_projection(
     s3, pg_conn, extension, delete_table, with_default_location
 ):
-    delete_table.add([(1, "x", "keep", 1), (1, "x", "keep", 1), (2, "x", "gone", 2)])
+    path = delete_table.add(
+        [
+            (1, "x", "keep", 1),
+            (1, "x", "keep", 1),
+            (2, "x", "gone", 2),
+            (3, "x", "gone", 3),
+        ]
+    )
     delete_table.add([(2,)], content=2, sequence=2, equality_ids=[1])
+    delete_table.add([(str(path), 3)], content=1, sequence=2)
     attach(pg_conn, delete_table)
     run_command(
         "CREATE TABLE equality_parent(payload text) USING iceberg; INSERT INTO equality_parent VALUES ('parent'); ALTER TABLE equality_test INHERIT equality_parent",
