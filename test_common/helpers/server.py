@@ -438,7 +438,7 @@ def kill_pgduck_server():
             continue
         try:
             process.wait(timeout=10)
-        except (subprocess.TimeoutExpired, Exception):
+        except subprocess.TimeoutExpired:
             pass
 
     if pid is not None:
