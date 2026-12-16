@@ -40,6 +40,14 @@
  * The rest of the query (target list, GROUP BY, HAVING, ...) stays where it
  * was and reads the columns it needs from the UNION ALL.
  *
+ * For an OR in the ON clause of a LEFT JOIN, the branches above become inner
+ * joins, and one more branch adds the rows of the left side that match none
+ * of the arms, with one anti-join per arm that DuckDB can also hash:
+ *
+ *   SELECT a.x, NULL, ... FROM a LEFT JOIN b ON false
+ *   WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.x = b.k)
+ *   AND NOT EXISTS (SELECT 1 FROM b WHERE a.y = b.k)
+ *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"
@@ -50,6 +58,8 @@
 #include "nodes/nodeFuncs.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/optimizer.h"
+#include "optimizer/prep.h"
+#include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/lsyscache.h"
 
@@ -79,6 +89,9 @@ typedef struct OrJoinCondition
 
 	/* the OR clause itself */
 	BoolExpr   *orClause;
+
+	/* whether the OR is in the ON clause of a LEFT JOIN */
+	bool		isLeftJoin;
 }			OrJoinCondition;
 
 /*
@@ -100,6 +113,19 @@ typedef struct OuterVarsContext
 	bool		failed;
 }			OuterVarsContext;
 
+/*
+ * ReferenceLeftSideContext is used to make the Vars of the left side of a
+ * LEFT JOIN in a NOT EXISTS subquery refer to the query one level up.
+ */
+typedef struct ReferenceLeftSideContext
+{
+	/* query level of the subquery, relative to the current node */
+	int			sublevelsUp;
+
+	/* range table indexes of the left side of the join */
+	Relids		leftRelids;
+}			ReferenceLeftSideContext;
+
 static void RewriteOrJoinConditionsWithBudget(Query *query, int maxBranches);
 static bool FindOrJoinCondition(Query *query, OrJoinCondition * condition);
 static bool FindOrJoinConditionInJoinTree(Node *jtnode, List *joinedRelids,
@@ -116,9 +142,15 @@ static bool ContainsJoinEquality(Node *clause);
 static bool IsJoinEquality(Node *clause);
 static bool FromClauseHasVolatileFunctions(Query *query);
 static Node *ReplaceOuterVarsMutator(Node *node, OuterVarsContext * context);
+static bool IsSafeToMoveIntoSubquery(Query *query, Node *jtnode);
+static void AddNotMatchedConditions(Query *branchQuery, JoinExpr *join,
+									OrJoinCondition * condition);
+static List *MakeRightSideRangeTable(List *rtable, Relids rightRelids);
+static bool ReferenceLeftSideWalker(Node *node, void *context);
 static Query *BuildBranchQuery(Query *query, OrJoinCondition * condition,
 							   int branch, List *fromVars, List *colnames);
 static Node **FindQualsOfCondition(Query *query, OrJoinCondition * condition);
+static JoinExpr *FindJoinExprInQuery(Query *query, int joinRtIndex);
 static JoinExpr *FindJoinExpr(Node *jtnode, int joinRtIndex);
 static Query *BuildUnionAllQuery(List *branchQueries, List *fromVars,
 								 List *colnames);
@@ -159,6 +191,10 @@ RewriteOrJoinConditionsWithBudget(Query *query, int maxBranches)
 
 	int			branchCount = list_length(condition.orClause->args);
 
+	/* a LEFT JOIN gets one more branch for the rows that match no arm */
+	if (condition.isLeftJoin)
+		branchCount++;
+
 	if (branchCount > maxBranches)
 		return;
 
@@ -169,6 +205,14 @@ RewriteOrJoinConditionsWithBudget(Query *query, int maxBranches)
 	/* every branch gets its own copy of the CTEs, which would run again */
 	if (HasMaterializedCte(query))
 		return;
+
+	if (condition.isLeftJoin)
+	{
+		JoinExpr   *join = FindJoinExprInQuery(query, condition.joinRtIndex);
+
+		if (!IsSafeToMoveIntoSubquery(query, join->rarg))
+			return;
+	}
 
 	OuterVarsContext context = {
 		.sublevelsUp = 0
@@ -397,7 +441,9 @@ IsAlreadyJoined(Node *clause, List *joinedRelids)
  * Splitting a join into one join per arm gives the same rows as long as the
  * rows of that join are not NULL-extended further up, since an outer join
  * would otherwise NULL-extend a row once in every branch. So we look into
- * inner joins and into the outer side of left and right joins only.
+ * inner joins and into the outer side of left and right joins only. The ON
+ * clause of a LEFT JOIN itself also works, since we then add the rows of the
+ * left side that match no arm in a separate branch.
  */
 static bool
 FindOrJoinConditionInJoinTree(Node *jtnode, List *joinedRelids,
@@ -419,6 +465,13 @@ FindOrJoinConditionInJoinTree(Node *jtnode, List *joinedRelids,
 											  condition);
 
 		case JOIN_LEFT:
+			if (FindOrClause(join->quals, join->rtindex, joinedRelids,
+							 condition))
+			{
+				condition->isLeftJoin = true;
+				return true;
+			}
+
 			return FindOrJoinConditionInJoinTree(join->larg, joinedRelids,
 												 condition);
 
@@ -453,6 +506,7 @@ FindOrClause(Node *quals, int joinRtIndex, List *joinedRelids,
 			condition->joinRtIndex = joinRtIndex;
 			condition->qualIndex = foreach_current_index(lc);
 			condition->orClause = (BoolExpr *) qual;
+			condition->isLeftJoin = false;
 			return true;
 		}
 	}
@@ -726,6 +780,26 @@ BuildBranchQuery(Query *query, OrJoinCondition * condition, int branch,
 #endif
 
 	List	   *arms = condition->orClause->args;
+
+	if (condition->isLeftJoin)
+	{
+		JoinExpr   *join = FindJoinExprInQuery(branchQuery,
+											   condition->joinRtIndex);
+
+		/* the last branch has the rows of the left side that match no arm */
+		if (branch > list_length(arms))
+		{
+			AddNotMatchedConditions(branchQuery, join, condition);
+			return branchQuery;
+		}
+
+		/* the other branches only have the rows that match their arm */
+		join->jointype = JOIN_INNER;
+		branchQuery = (Query *)
+			remove_nulling_relids((Node *) branchQuery,
+								  bms_make_singleton(join->rtindex), NULL);
+	}
+
 	List	   *branchQuals = list_make1(copyObject(list_nth(arms, branch - 1)));
 
 	if (branch > 1)
@@ -758,6 +832,181 @@ BuildBranchQuery(Query *query, OrJoinCondition * condition, int branch,
 
 
 /*
+ * IsSafeToMoveIntoSubquery returns whether the given part of the join tree
+ * can move into a NOT EXISTS subquery, which is not the case when it refers
+ * to the other relations of the query through LATERAL.
+ */
+static bool
+IsSafeToMoveIntoSubquery(Query *query, Node *jtnode)
+{
+	Relids		relids = get_relids_in_jointree(jtnode, true, true);
+	int			rtindex = -1;
+
+	while ((rtindex = bms_next_member(relids, rtindex)) >= 0)
+	{
+		if (rt_fetch(rtindex, query->rtable)->lateral)
+			return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * AddNotMatchedConditions turns the given LEFT JOIN of the branch into one
+ * that NULL-extends every row of the left side, and keeps only the rows that
+ * match none of the arms of the OR, with a NOT EXISTS for each arm.
+ */
+static void
+AddNotMatchedConditions(Query *branchQuery, JoinExpr *join,
+						OrJoinCondition * condition)
+{
+	List	   *andedQuals = make_ands_implicit((Expr *) join->quals);
+	List	   *whereQuals = make_ands_implicit((Expr *) branchQuery->jointree->quals);
+	Relids		leftRelids = get_relids_in_jointree(join->larg, true, true);
+	Relids		rightRelids = get_relids_in_jointree(join->rarg, true, true);
+	ListCell   *lc;
+
+	foreach(lc, condition->orClause->args)
+	{
+		/* the ON clause of the join, with the arm in place of the OR */
+		List	   *armQuals = list_copy_head(andedQuals, condition->qualIndex);
+
+		armQuals = lappend(armQuals, lfirst(lc));
+		armQuals = list_concat(armQuals,
+							   list_copy_tail(andedQuals, condition->qualIndex + 1));
+
+		Query	   *existsQuery = makeNode(Query);
+
+		existsQuery->commandType = CMD_SELECT;
+		existsQuery->querySource = QSRC_ORIGINAL;
+		existsQuery->canSetTag = true;
+
+		/*
+		 * We keep the range table indexes by copying the range table with
+		 * placeholders for everything but the right side, and copy the CTEs
+		 * for the same reason as in BuildBranchQuery.
+		 */
+		existsQuery->rtable = MakeRightSideRangeTable(branchQuery->rtable,
+													  rightRelids);
+		existsQuery->rteperminfos = copyObject(branchQuery->rteperminfos);
+		existsQuery->cteList = copyObject(branchQuery->cteList);
+		existsQuery->hasRecursive = branchQuery->hasRecursive;
+		existsQuery->hasSubLinks = branchQuery->hasSubLinks;
+		existsQuery->jointree =
+			makeFromExpr(list_make1(copyObject(join->rarg)),
+						 (Node *) make_ands_explicit(copyObject(armQuals)));
+		existsQuery->targetList =
+			MakeTargetList(list_make1(makeConst(INT4OID, -1, InvalidOid,
+												sizeof(int32), Int32GetDatum(1),
+												false, true)),
+						   list_make1(makeString("c1")));
+
+		/* the subquery is one level below the branch */
+		IncrementVarSublevelsUp((Node *) existsQuery, 1, 1);
+
+		/*
+		 * Only the join tree of the subquery refers to the left side, since
+		 * the right side cannot refer to it without LATERAL.
+		 */
+		ReferenceLeftSideContext context = {
+			.sublevelsUp = 0,
+			.leftRelids = leftRelids
+		};
+
+		ReferenceLeftSideWalker((Node *) existsQuery->jointree, &context);
+
+		SubLink    *existsSubLink = makeNode(SubLink);
+
+		existsSubLink->subLinkType = EXISTS_SUBLINK;
+		existsSubLink->subselect = (Node *) existsQuery;
+		existsSubLink->location = -1;
+
+		whereQuals = lappend(whereQuals, make_notclause((Expr *) existsSubLink));
+	}
+
+	/*
+	 * The join is not NULL-extended further up, so we can filter its rows in
+	 * the WHERE clause.
+	 */
+	join->quals = makeBoolConst(false, false);
+	branchQuery->jointree->quals = (Node *) make_ands_explicit(whereQuals);
+	branchQuery->hasSubLinks = true;
+}
+
+
+/*
+ * MakeRightSideRangeTable returns a copy of the given range table in which
+ * the entries outside of rightRelids are placeholders, since deparsing a
+ * join that is not in the join tree fails.
+ */
+static List *
+MakeRightSideRangeTable(List *rtable, Relids rightRelids)
+{
+	List	   *newRtable = NIL;
+	ListCell   *lc;
+
+	foreach(lc, rtable)
+	{
+		RangeTblEntry *rte = (RangeTblEntry *) lfirst(lc);
+
+		if (!bms_is_member(foreach_current_index(lc) + 1, rightRelids))
+		{
+			rte = makeNode(RangeTblEntry);
+			rte->rtekind = RTE_RESULT;
+			rte->eref = makeAlias("unused", NIL);
+		}
+		else
+			rte = copyObject(rte);
+
+		newRtable = lappend(newRtable, rte);
+	}
+
+	return newRtable;
+}
+
+
+/*
+ * ReferenceLeftSideWalker makes the Vars of the left side of the join in the
+ * NOT EXISTS subquery refer to the branch, one level up.
+ */
+static bool
+ReferenceLeftSideWalker(Node *node, void *context)
+{
+	ReferenceLeftSideContext *leftContext = (ReferenceLeftSideContext *) context;
+
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Query))
+	{
+		leftContext->sublevelsUp++;
+
+		bool		result = query_tree_walker((Query *) node,
+											   ReferenceLeftSideWalker,
+											   context, QTW_IGNORE_JOINALIASES);
+
+		leftContext->sublevelsUp--;
+
+		return result;
+	}
+
+	if (IsA(node, Var))
+	{
+		Var		   *var = (Var *) node;
+
+		if (var->varlevelsup == leftContext->sublevelsUp &&
+			bms_is_member(var->varno, leftContext->leftRelids))
+			var->varlevelsup++;
+
+		return false;
+	}
+
+	return expression_tree_walker(node, ReferenceLeftSideWalker, context);
+}
+
+
+/*
  * FindQualsOfCondition returns a pointer to the WHERE or ON clause in the
  * given copy of the query that holds the OR clause.
  */
@@ -767,17 +1016,28 @@ FindQualsOfCondition(Query *query, OrJoinCondition * condition)
 	if (condition->joinRtIndex == 0)
 		return &query->jointree->quals;
 
+	return &FindJoinExprInQuery(query, condition->joinRtIndex)->quals;
+}
+
+
+/*
+ * FindJoinExprInQuery returns the JoinExpr with the given range table index in
+ * the join tree of the given query.
+ */
+static JoinExpr *
+FindJoinExprInQuery(Query *query, int joinRtIndex)
+{
 	ListCell   *lc;
 
 	foreach(lc, query->jointree->fromlist)
 	{
-		JoinExpr   *join = FindJoinExpr(lfirst(lc), condition->joinRtIndex);
+		JoinExpr   *join = FindJoinExpr(lfirst(lc), joinRtIndex);
 
 		if (join != NULL)
-			return &join->quals;
+			return join;
 	}
 
-	elog(ERROR, "could not find join %d in join tree", condition->joinRtIndex);
+	elog(ERROR, "could not find join %d in join tree", joinRtIndex);
 }
 
 

@@ -108,19 +108,121 @@ test_cases = [
            JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id""",
         True,
     ),
-    # An outer join would NULL-extend a row once per branch, so the controls
-    # below are left alone.
+    # The ON clause of a LEFT JOIN gets one more branch for the rows of the
+    # left side that match no arm.
     (
         "left_join_condition",
-        """SELECT a.id, l.name FROM or_join.fa a
+        """SELECT a.id, l.id, l.name FROM or_join.fa a
            LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id""",
-        False,
+        True,
     ),
+    (
+        "left_join_three_arms",
+        """SELECT b.id, l.name FROM or_join.fb b
+           LEFT JOIN or_join.fl l ON l.id = b.location_id OR l.id = b.a_id OR l.alt_id = b.id""",
+        True,
+    ),
+    (
+        "left_join_arms_with_filters",
+        """SELECT a.id, l.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON (l.id = a.location_id AND a.kind = 'x')
+                                  OR (l.alt_id = a.id AND a.kind = 'y')""",
+        True,
+    ),
+    (
+        "left_join_other_conditions",
+        """SELECT a.id, l.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON (l.id = a.location_id OR l.id = a.alt_location_id)
+                                  AND a.kind = 'x' AND l.alt_id > 3
+           WHERE a.id > 10""",
+        True,
+    ),
+    (
+        "left_join_where_on_right_side",
+        """SELECT a.id, l.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id
+           WHERE l.name IS NULL OR l.alt_id < 5""",
+        True,
+    ),
+    (
+        "left_join_aggregate",
+        """SELECT a.kind, count(*), count(l.name), max(l.name) FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id
+           GROUP BY a.kind""",
+        True,
+    ),
+    (
+        "left_join_left_side_is_join",
+        """SELECT a.id, b.id, l.name FROM or_join.fa a
+           JOIN or_join.fb b ON a.id = b.a_id
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = b.location_id""",
+        True,
+    ),
+    (
+        "left_join_right_side_is_join",
+        """SELECT a.id, b.id, l.name FROM or_join.fa a
+           LEFT JOIN (or_join.fb b JOIN or_join.fl l ON l.alt_id = b.id % 25)
+           ON b.location_id = a.location_id OR b.a_id = a.id""",
+        True,
+    ),
+    (
+        "two_left_joins",
+        """SELECT a.id, l.name, l2.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id
+           LEFT JOIN or_join.fl l2 ON l2.alt_id = a.id OR l2.id = a.location_id""",
+        True,
+    ),
+    (
+        "left_join_with_left_side_condition",
+        """SELECT a.id, l.name, l2.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON a.kind = 'x'
+                                  AND (l.id = a.location_id OR l.id = a.alt_location_id)
+           LEFT JOIN or_join.fl l2 ON a.kind = 'y' AND a.location_id = l2.id""",
+        True,
+    ),
+    (
+        "left_join_cte",
+        """WITH c AS (SELECT * FROM or_join.fl WHERE alt_id > 0)
+           SELECT a.id, c.name FROM or_join.fa a
+           LEFT JOIN c ON c.id = a.location_id OR c.id = a.alt_location_id""",
+        True,
+    ),
+    (
+        "left_join_subquery",
+        """SELECT a.id, s.n FROM or_join.fa a
+           LEFT JOIN (SELECT id, count(*) n FROM or_join.fl GROUP BY id) s
+           ON s.id = a.location_id OR s.id = a.alt_location_id""",
+        True,
+    ),
+    (
+        "left_join_correlated_subquery",
+        """SELECT a.id, l.name, (SELECT count(*) FROM or_join.fb b WHERE b.location_id = l.id)
+           FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id""",
+        True,
+    ),
+    (
+        "left_join_outer_side_of_left_join",
+        """SELECT a.id, l.name, b.id FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id
+           LEFT JOIN or_join.fb b ON b.a_id = a.id""",
+        True,
+    ),
+    # An outer join would NULL-extend a row once per branch, so the controls
+    # below are left alone.
     (
         "inner_side_of_left_join",
         """SELECT b.id, a.id, l.name FROM or_join.fb b
            LEFT JOIN (or_join.fa a
                       JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id)
+           ON b.a_id = a.id""",
+        False,
+    ),
+    (
+        "inner_side_of_left_join_condition",
+        """SELECT b.id, a.id, l.name FROM or_join.fb b
+           LEFT JOIN (or_join.fa a
+                      LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id)
            ON b.a_id = a.id""",
         False,
     ),
@@ -131,6 +233,13 @@ test_cases = [
         """SELECT a.id, l.name FROM or_join.fa a
            JOIN or_join.fl l ON l.id = a.location_id
                              AND (l.alt_id = a.id OR l.alt_id = a.alt_location_id)""",
+        False,
+    ),
+    (
+        "left_join_already_joined",
+        """SELECT a.id, l.name FROM or_join.fa a
+           LEFT JOIN or_join.fl l ON l.id = a.location_id
+                                  AND (l.alt_id = a.id OR l.alt_id = a.alt_location_id)""",
         False,
     ),
     (
@@ -210,6 +319,27 @@ def test_or_join_rewrite_join_pushdown(create_or_join_tables, pg_conn):
         pg_conn,
         ["or_join.fa", "or_join.fb", "or_join.fl"],
         ["or_join.ha", "or_join.hb", "or_join.hl"],
+    )
+
+
+def test_or_join_rewrite_left_join_pushdown(create_or_join_tables, pg_conn):
+    """The FDW join pushdown path also rewrites the ON clause of a LEFT JOIN."""
+
+    run_command(
+        "SET LOCAL pg_lake_table.enable_full_query_pushdown TO false",
+        pg_conn,
+    )
+
+    query = """SELECT a.id, l.id, l.name FROM or_join.fa a
+               LEFT JOIN or_join.fl l ON l.id = a.location_id OR l.id = a.alt_location_id"""
+
+    assert_remote_query_contains_expression(query, "UNION ALL", pg_conn)
+
+    assert_query_results_on_tables(
+        query,
+        pg_conn,
+        ["or_join.fa", "or_join.fl"],
+        ["or_join.ha", "or_join.hl"],
     )
 
 
