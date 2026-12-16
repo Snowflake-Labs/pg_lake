@@ -421,12 +421,18 @@ def restart_pgduck_server():
     appended during the current test, so the new instance is moved into the
     session slot (index 0) and the extra append is dropped. Session teardown
     then stops it.
+
+    installcheck never puts the Makefile-started server on that list, so
+    before is 0. Drop the list entry without stopping the process, or the
+    autouse fixture SIGTERMs it at test end and later tests find no socket.
     """
     before = len(_pgduck_servers)
     server = setup_pgduck_server()
     if before > 0:
         _pgduck_servers[0] = server
         del _pgduck_servers[before:]
+    elif server in _pgduck_servers:
+        _pgduck_servers.remove(server)
     return server
 
 

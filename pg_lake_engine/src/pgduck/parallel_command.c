@@ -85,7 +85,7 @@ typedef struct MultiCommandExecutionState
 }			MultiCommandExecutionState;
 
 
-static MultiCommandExecutionState *MakeMultiCommandExecutionState(List *commandList);
+static MultiCommandExecutionState * MakeMultiCommandExecutionState(List *commandList);
 static void RunCommandExecutionsUntilIdle(MultiCommandExecutionState * multiState,
 										  int32 maxActiveExecutions);
 static void RunNonBlockingCommandExecutions(MultiCommandExecutionState * multiState,
@@ -362,8 +362,8 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 
 			/*
 			 * Handle socket events based on current state and event type. Per
-			 * libpq async documentation, during FLUSHING we must consume input
-			 * when the socket becomes read-ready.
+			 * libpq async documentation, during FLUSHING we must consume
+			 * input when the socket becomes read-ready.
 			 */
 			if (state->state == COMMAND_EXECUTION_STATE_FLUSHING)
 			{
@@ -390,7 +390,10 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 			{
 				if (events[eventIndex].events & WL_SOCKET_READABLE)
 				{
-					/* advance this state machine now that the socket is readable */
+					/*
+					 * advance this state machine now that the socket is
+					 * readable
+					 */
 					RunCommandExecutionStateMachine(multiState, state);
 				}
 			}
@@ -578,8 +581,8 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 				if (multiState->keepResults)
 				{
 					/*
-					 * Leave the connection for the abort callback. Raise after
-					 * the wait loop so PG16 can free the WaitEventSet.
+					 * Leave the connection for the abort callback. Raise
+					 * after the wait loop so PG16 can free the WaitEventSet.
 					 */
 					state->state = COMMAND_EXECUTION_STATE_FAILED;
 					return true;

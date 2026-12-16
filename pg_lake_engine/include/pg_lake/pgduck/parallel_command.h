@@ -33,5 +33,5 @@ extern PGDLLEXPORT void ExecuteCommandsInParallelInPGDuck(List *commandList, int
  * BuildCopyToCommand, so it carries return_stats. The function sees only
  * command strings and cannot check this itself.
  */
-extern PGDLLEXPORT StatsCollector **ExecuteCopyToCommandsInParallelInPGDuck(List *copyCommands,
-																			int32 maxActive);
+extern PGDLLEXPORT StatsCollector * *ExecuteCopyToCommandsInParallelInPGDuck(List *copyCommands,
+																			 int32 maxActive);
