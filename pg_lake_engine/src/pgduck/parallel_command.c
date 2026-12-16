@@ -187,7 +187,7 @@ RaiseKeptFailure(MultiCommandExecutionState * multiState)
 		if (state->result != NULL)
 			ThrowIfPGDuckResultHasError(state->pgDuckConnection, state->result);
 
-		ThrowPGDuckLostConnection();
+		ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
 	}
 }
 

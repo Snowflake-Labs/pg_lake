@@ -96,6 +96,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
     superuser_conn.commit()
 
     query_exception = []
+    killed = False
     restarted = False
 
     def run_scan():
@@ -126,6 +127,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
         # Kill pgduck_server while the backend is paused.  This breaks the
         # socket; the next PQconsumeInput() call will return false.
         kill_pgduck_server()
+        killed = True
 
         # Detach the injection point *before* waking the backend.
         #
@@ -189,9 +191,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
         except Exception:
             superuser_conn.rollback()
 
-        # If pgduck_server was killed but not yet restarted, restart it so
-        # the rest of the test session is not affected.
-        if not restarted:
+        if killed and not restarted:
             try:
                 restart_pgduck_server()
             except Exception:
@@ -227,9 +227,11 @@ def test_cache_worker_survives_pgduck_down(
     if worker_pid is None:
         pytest.skip("requires the pg_lake cache worker")
 
+    killed = False
     restarted = False
     try:
         kill_pgduck_server()
+        killed = True
 
         # SIGHUP wakes the worker, so it tries to connect right away
         run_command("SELECT pg_reload_conf()", superuser_conn)
@@ -266,7 +268,7 @@ def test_cache_worker_survives_pgduck_down(
         assert cached_path.exists(), "cache worker did not cache after reconnect"
         assert _cache_worker_pid(superuser_conn) == worker_pid
     finally:
-        if not restarted:
+        if killed and not restarted:
             try:
                 restart_pgduck_server()
             except Exception:

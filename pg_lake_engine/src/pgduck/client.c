@@ -1150,7 +1150,7 @@ SendQueryToPGDuck(PGDuckConnection * pgDuckConnection, char *query)
 											  format);
 
 	if (sentQuery == 0)
-		ThrowPGDuckLostConnection();
+		ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
 }
 
 
@@ -1308,7 +1308,7 @@ ExecuteQueryOnPGDuckConnection(PGDuckConnection * pgDuckConnection,
 #endif
 
 	if (PQsendQuery(conn, query) == 0)
-		ThrowPGDuckLostConnection();
+		ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
 
 	return WaitForLastResult(pgDuckConnection);
 }
@@ -1359,7 +1359,7 @@ WaitForResult(PGDuckConnection * pgDuckConnection)
 				 * Releasing here would risk a double-free or PQfinish() of a
 				 * connection the caller still holds a pointer to.
 				 */
-				ThrowPGDuckLostConnection();
+				ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
 			}
 		}
 	}
@@ -1475,10 +1475,11 @@ LogPGDuckErrorClass(const char *errorClass)
 
 
 void
-ThrowPGDuckLostConnection(void)
+ThrowPGDuckLostConnection(int sqlerrcode)
 {
 	LogPGDuckErrorClass("lost_connection");
-	ereport(ERROR, (errmsg("lost connection to query engine")));
+	ereport(ERROR, (errcode(sqlerrcode),
+					errmsg("lost connection to query engine")));
 }
 
 
@@ -1971,7 +1972,7 @@ SendQueryWithParams(PGDuckConnection * pgduckConn, char *queryString,
 	 */
 	if (!PQsendQueryParams(conn, queryString, numParams,
 						   NULL, parameterValues, NULL, NULL, 0))
-		ThrowPGDuckLostConnection();
+		ThrowPGDuckLostConnection(ERRCODE_IO_ERROR);
 
 	/* postgres lets to set single row mode after sending the query */
 	int			singleRowMode = PQsetSingleRowMode(conn);
