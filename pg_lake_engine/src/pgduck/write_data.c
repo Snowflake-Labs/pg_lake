@@ -119,11 +119,6 @@ ConvertCSVFileTo(char *csvFilePath, TupleDesc csvTupleDesc, int maxLineSize,
 }
 
 
-/*
- * BuildCopyToCommand builds the COPY TO command that WriteQueryResultTo
- * then runs. queryTupleDesc is read while building, so a caller passing a
- * relation's descriptor must build before table_close.
- */
 char *
 BuildCopyToCommand(char *query,
 				   char *destinationPath,
@@ -133,14 +128,11 @@ BuildCopyToCommand(char *query,
 				   bool queryHasRowId,
 				   DataFileSchema * schema,
 				   TupleDesc queryTupleDesc,
-				   List *leafFields,
 				   IcebergOutOfRangePolicy outOfRangePolicy,
 				   IcebergCompatibilityMode compatibilityMode,
 				   bool wrapNativeTypes,
 				   List *partitionByExprs)
 {
-	(void) leafFields;
-
 	ErrorOnNestedCaseCollision(schema);
 
 	if (outOfRangePolicy != ICEBERG_OOR_NONE)
@@ -500,7 +492,6 @@ WriteQueryResultTo(char *query,
 																	 queryHasRowId,
 																	 schema,
 																	 queryTupleDesc,
-																	 leafFields,
 																	 outOfRangePolicy,
 																	 compatibilityMode,
 																	 wrapNativeTypes,

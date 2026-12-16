@@ -393,6 +393,43 @@ class PgDuckServer:
 _pgduck_servers = []
 
 
+def kill_pgduck_server():
+    """SIGKILL pgduck_server via its PID file and remove stale sockets.
+
+    SIGKILL so the client socket hits EOF. SIGTERM lets DuckDB interrupt
+    queries and return INTERRUPT on a connection that still looks healthy.
+    """
+    pid_path = Path(server_params.PGDUCK_PID_FILE)
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text().strip())
+            os.kill(pid, signal.SIGKILL)
+        except (ValueError, OSError, ProcessLookupError):
+            pass
+        pid_path.unlink(missing_ok=True)
+    for suffix in ("", ".lock"):
+        Path(
+            f"{server_params.PGDUCK_UNIX_DOMAIN_PATH}"
+            f"/.s.PGSQL.{server_params.PGDUCK_PORT}{suffix}"
+        ).unlink(missing_ok=True)
+
+
+def restart_pgduck_server():
+    """Start pgduck_server and leave it owned by the session.
+
+    setup_pgduck_server() appends. cleanup_test_servers would kill anything
+    appended during the current test, so the new instance is moved into the
+    session slot (index 0) and the extra append is dropped. Session teardown
+    then stops it.
+    """
+    before = len(_pgduck_servers)
+    server = setup_pgduck_server()
+    if before > 0:
+        _pgduck_servers[0] = server
+        del _pgduck_servers[before:]
+    return server
+
+
 def cleanup_stale_pidfiles():
     """Remove leftover PID files from a crashed previous test session.
 

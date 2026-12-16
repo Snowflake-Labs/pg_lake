@@ -25,7 +25,7 @@ import time
 from pathlib import Path
 
 import pytest
-from helpers.server import _pgduck_servers
+from helpers.server import kill_pgduck_server, restart_pgduck_server
 from utils_pytest import *
 
 INJECTION_POINT = "pgduck-wait-for-result"
@@ -49,35 +49,6 @@ def _wait_for_backend_at_injection_point(superuser_conn, timeout_seconds=30):
             return True
         time.sleep(0.05)
     return False
-
-
-def _kill_pgduck_server():
-    """Kill pgduck_server via its PID file and remove stale socket files."""
-    stop_process_via_pidfile(server_params.PGDUCK_PID_FILE, timeout=10)
-    for suffix in ("", ".lock"):
-        p = Path(
-            f"{server_params.PGDUCK_UNIX_DOMAIN_PATH}"
-            f"/.s.PGSQL.{server_params.PGDUCK_PORT}{suffix}"
-        )
-        p.unlink(missing_ok=True)
-
-
-def _restart_pgduck_server():
-    """Restart pgduck_server without handing ownership to the per-test cleanup.
-
-    setup_pgduck_server() appends the new PgDuckServer instance to
-    _pgduck_servers.  The function-scoped cleanup_test_servers autouse fixture
-    kills every instance added during the current test — which would leave the
-    server dead for all subsequent tests in the session.  Removing the instance
-    from the list after creation transfers ownership back to the session, so the
-    server stays alive until the session ends.
-    """
-    server = setup_pgduck_server()
-    try:
-        _pgduck_servers.remove(server)
-    except ValueError:
-        pass
-    return server
 
 
 def test_pgduck_crash_mid_query_no_sigsegv(
@@ -154,7 +125,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
 
         # Kill pgduck_server while the backend is paused.  This breaks the
         # socket; the next PQconsumeInput() call will return false.
-        _kill_pgduck_server()
+        kill_pgduck_server()
 
         # Detach the injection point *before* waking the backend.
         #
@@ -199,7 +170,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
         assert result[0]["ok"] == 1, "PostgreSQL cluster crashed after pgduck kill"
 
         # Restart pgduck_server so the rest of the test suite can continue.
-        _restart_pgduck_server()
+        restart_pgduck_server()
         restarted = True
 
         # Verify the FDW works again now that pgduck_server is back.
@@ -222,7 +193,7 @@ def test_pgduck_crash_mid_query_no_sigsegv(
         # the rest of the test session is not affected.
         if not restarted:
             try:
-                _restart_pgduck_server()
+                restart_pgduck_server()
             except Exception:
                 pass
 
@@ -258,7 +229,7 @@ def test_cache_worker_survives_pgduck_down(
 
     restarted = False
     try:
-        _kill_pgduck_server()
+        kill_pgduck_server()
 
         # SIGHUP wakes the worker, so it tries to connect right away
         run_command("SELECT pg_reload_conf()", superuser_conn)
@@ -270,7 +241,7 @@ def test_cache_worker_survives_pgduck_down(
             assert _cache_worker_pid(superuser_conn) == worker_pid
             time.sleep(0.5)
 
-        _restart_pgduck_server()
+        restart_pgduck_server()
         restarted = True
 
         # the same worker should reconnect and cache a newly accessed file
@@ -297,7 +268,7 @@ def test_cache_worker_survives_pgduck_down(
     finally:
         if not restarted:
             try:
-                _restart_pgduck_server()
+                restart_pgduck_server()
             except Exception:
                 pass
 
