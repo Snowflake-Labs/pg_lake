@@ -498,6 +498,31 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 
 					if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK)
 					{
+						char	   *primaryMsg = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
+						bool		lostConnection =
+							PQstatus(conn) != CONNECTION_OK ||
+							(primaryMsg != NULL &&
+							 pg_strncasecmp(primaryMsg, "INTERRUPT", 9) == 0);
+
+						/*
+						 * DuckDB reports a killed pgduck_server as INTERRUPT
+						 * while the socket still looks healthy.  Map that to
+						 * the same lost-connection error the rest of pg_lake
+						 * uses, so callers do not see a FeatureNotSupported.
+						 */
+						if (lostConnection)
+						{
+							PQclear(result);
+							if (multiState->keepResults)
+							{
+								LogPGDuckErrorClass("lost_connection");
+								ereport(ERROR, (errmsg("lost connection to query engine")));
+							}
+							state->errorMessage = "lost connection to query engine";
+							state->state = COMMAND_EXECUTION_STATE_FAILING;
+							return true;
+						}
+
 						if (multiState->keepResults)
 						{
 							if (state->result != NULL)
@@ -505,8 +530,6 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 							state->result = result;
 							ThrowIfPGDuckResultHasError(state->pgDuckConnection, result);
 						}
-
-						char	   *primaryMsg = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
 
 						state->errorMessage = primaryMsg ? pstrdup(primaryMsg) : pstrdup("unknown error");
 						PQclear(result);
