@@ -224,6 +224,26 @@ def test_defaults_prefix_used_when_overrides_empty(
         httpd.shutdown()
 
 
+def test_empty_overrides_prefix_falls_back_to_defaults(
+    create_config_helper, superuser_conn, pg_conn, extension
+):
+    """An empty overrides.prefix does not hide a non-empty defaults.prefix."""
+    config_body = json.dumps(
+        {"overrides": {"prefix": ""}, "defaults": {"prefix": "from-defaults"}}
+    )
+    httpd, port = _start_mock_server({"/v1/config": (200, config_body)})
+    endpoint = f"http://127.0.0.1:{port}"
+    server_name = "cfg_disc_test_empty_overrides"
+
+    try:
+        _create_server(superuser_conn, server_name, endpoint)
+        result = _call_fetch(pg_conn, server_name)
+        assert result == "from-defaults", f"Expected 'from-defaults', got {result!r}"
+    finally:
+        _drop_server(superuser_conn, server_name)
+        httpd.shutdown()
+
+
 def test_no_prefix_returns_null(
     create_config_helper, superuser_conn, pg_conn, extension
 ):
@@ -298,8 +318,22 @@ def test_snowflake_catalog_ambiguous_with_legacy_server(
 
 @pytest.mark.parametrize(
     "config_body",
-    ["", "<html>catalog</html>", '{"defaults": {"prefix": null}}', "[1, 2]"],
-    ids=["empty", "not_json", "null_prefix", "not_object"],
+    [
+        "",
+        "<html>catalog</html>",
+        '{"defaults": {"prefix": null}}',
+        "[1, 2]",
+        '{"defaults": {"prefix": ""}}',
+        '{"overrides": {"prefix": ""}, "defaults": {"prefix": ""}}',
+    ],
+    ids=[
+        "empty",
+        "not_json",
+        "null_prefix",
+        "not_object",
+        "empty_prefix",
+        "both_empty",
+    ],
 )
 def test_unusable_body_returns_null(
     create_config_helper, superuser_conn, pg_conn, extension, config_body
