@@ -19,6 +19,7 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "libpq-fe.h"
+#include "mb/pg_wchar.h"
 #include "miscadmin.h"
 
 #include "pg_lake/avro/avro_writer.h"
@@ -118,7 +119,7 @@ AdjustPartitionsInManifestJsonSchema(char *manifestSchema, Partition * partition
 	{
 		PartitionField *partitionField = &partition->fields[i];
 
-		const char *fieldName = partitionField->field_name;
+		const char *fieldName = MakeAvroCompatibleName(partitionField->field_name);
 
 		const char *fieldType = IcebergAvroTypeSchemaString(partitionField->value_type);
 
@@ -159,6 +160,48 @@ AdjustPartitionsInManifestJsonSchema(char *manifestSchema, Partition * partition
           }";
 
 	return PgLakeReplaceText(manifestSchema, templatePartitionSchema, newPartitionSchema);
+}
+
+
+/*
+ * MakeAvroCompatibleName returns the given name as a valid Avro name. Avro
+ * names may only contain ASCII letters, digits and underscores and cannot
+ * start with a digit, so a leading digit is prefixed with an underscore and
+ * any other character that is not allowed is written as _x followed by the
+ * hex value of its UTF-16 code unit, once per unit for a surrogate pair.
+ * Valid names are returned unchanged.
+ *
+ * The reference implementation escapes names the same way, except that it
+ * keeps letters outside ASCII, which the Avro library does not accept. A
+ * manifest merge writes entries from several manifests by partition field
+ * name, so the escaped names have to match those of other writers.
+ */
+char *
+MakeAvroCompatibleName(const char *name)
+{
+	StringInfo	compatibleName = makeStringInfo();
+	const unsigned char *utf8Name =
+		(const unsigned char *) pg_server_to_any(name, strlen(name), PG_UTF8);
+
+	for (const unsigned char *c = utf8Name; *c != '\0'; c += pg_utf_mblen(c))
+	{
+		pg_wchar	codePoint = utf8_to_unicode(c);
+		bool		isLetter = (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z') || *c == '_';
+		bool		isDigit = *c >= '0' && *c <= '9';
+
+		if (isLetter || (isDigit && c != utf8Name))
+			appendStringInfoChar(compatibleName, *c);
+		else if (isDigit)
+			appendStringInfo(compatibleName, "_%c", *c);
+		else if (codePoint > 0xFFFF)
+			appendStringInfo(compatibleName, "_x%X_x%X",
+							 0xD800 + ((codePoint - 0x10000) >> 10),
+							 0xDC00 + ((codePoint - 0x10000) & 0x3FF));
+		else
+			appendStringInfo(compatibleName, "_x%X", codePoint);
+	}
+
+	return compatibleName->data;
 }
 
 
@@ -282,7 +325,7 @@ WritePartitionToAvro(Partition * partition, avro_value_t * record)
 
 		bool		isSet = field->value != NULL;
 
-		char	   *fieldName = field->field_name;
+		char	   *fieldName = MakeAvroCompatibleName(field->field_name);
 
 		if (field->value_type.physical_type == ICEBERG_AVRO_PHYSICAL_TYPE_INT32)
 		{
