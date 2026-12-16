@@ -78,7 +78,6 @@ static void CloseIdleQueryEngineConnections(QueryEngineConnectionCacheEntry * ca
 static void CloseInvalidatedQueryEngineConnections(void);
 static bool IdleConnectionHasInput(PGconn *connection);
 
-static void LogPGDuckErrorClass(const char *errorClass);
 static void SetPGDuckTimeZone(PGDuckConnection * pgDuckConnection, Oid serverId);
 static void EnsurePGDuckDefaultTimeZone(PGDuckConnection * pgDuckConnection);
 static bool PGDuckTimeZoneMatchesDefault(const char *timeZoneName);
@@ -1472,7 +1471,7 @@ ClassifyPGDuckErrorSqlState(int sqlState)
 /*
  * LogPGDuckErrorClass emits a LOG line with only the canned class.
  */
-static void
+void
 LogPGDuckErrorClass(const char *errorClass)
 {
 	if (!LogPGDuckEngineErrors)

@@ -120,14 +120,12 @@ ConvertCSVFileTo(char *csvFilePath, TupleDesc csvTupleDesc, int maxLineSize,
 
 
 /*
- * WriteQueryResultTo takes the result of a query and writes to
- * destinationPath. There may be multiple files if file_size_bytes
- * is specified in formatOptions.
- *
- * Pass useSessionTimeZone=true when the query evaluates user expressions.
+ * BuildCopyToCommand builds the COPY TO command that WriteQueryResultTo
+ * then runs. queryTupleDesc is read while building, so a caller passing a
+ * relation's descriptor must build before table_close.
  */
-StatsCollector *
-WriteQueryResultTo(char *query,
+char *
+BuildCopyToCommand(char *query,
 				   char *destinationPath,
 				   CopyDataFormat destinationFormat,
 				   CopyDataCompression destinationCompression,
@@ -139,9 +137,10 @@ WriteQueryResultTo(char *query,
 				   IcebergOutOfRangePolicy outOfRangePolicy,
 				   IcebergCompatibilityMode compatibilityMode,
 				   bool wrapNativeTypes,
-				   List *partitionByExprs,
-				   bool useSessionTimeZone)
+				   List *partitionByExprs)
 {
+	(void) leafFields;
+
 	ErrorOnNestedCaseCollision(schema);
 
 	if (outOfRangePolicy != ICEBERG_OOR_NONE)
@@ -466,7 +465,46 @@ WriteQueryResultTo(char *query,
 	/* end WITH options */
 	appendStringInfoString(&command, ")");
 
-	return ExecuteCopyToCommandOnPGDuckConnection(command.data,
+	return command.data;
+}
+
+
+/*
+ * WriteQueryResultTo takes the result of a query and writes to
+ * destinationPath. There may be multiple files if file_size_bytes
+ * is specified in formatOptions.
+ *
+ * Pass useSessionTimeZone=true when the query evaluates user expressions.
+ */
+StatsCollector *
+WriteQueryResultTo(char *query,
+				   char *destinationPath,
+				   CopyDataFormat destinationFormat,
+				   CopyDataCompression destinationCompression,
+				   List *formatOptions,
+				   bool queryHasRowId,
+				   DataFileSchema * schema,
+				   TupleDesc queryTupleDesc,
+				   List *leafFields,
+				   IcebergOutOfRangePolicy outOfRangePolicy,
+				   IcebergCompatibilityMode compatibilityMode,
+				   bool wrapNativeTypes,
+				   List *partitionByExprs,
+				   bool useSessionTimeZone)
+{
+	return ExecuteCopyToCommandOnPGDuckConnection(BuildCopyToCommand(query,
+																	 destinationPath,
+																	 destinationFormat,
+																	 destinationCompression,
+																	 formatOptions,
+																	 queryHasRowId,
+																	 schema,
+																	 queryTupleDesc,
+																	 leafFields,
+																	 outOfRangePolicy,
+																	 compatibilityMode,
+																	 wrapNativeTypes,
+																	 partitionByExprs),
 												  leafFields,
 												  schema,
 												  destinationPath,

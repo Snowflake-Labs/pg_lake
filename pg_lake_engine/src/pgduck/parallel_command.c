@@ -24,6 +24,7 @@
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
+#include "pg_lake/data_file/data_file_stats.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/parallel_command.h"
 #include "pg_lake/util/rel_utils.h"
@@ -64,6 +65,7 @@ typedef struct CommandExecutionState
 	PGDuckConnection *pgDuckConnection;
 	CommandExecutionStateMachineState state;
 	char	   *errorMessage;
+	PGresult   *result;
 }			CommandExecutionState;
 
 /*
@@ -74,9 +76,13 @@ typedef struct MultiCommandExecutionState
 	CommandExecutionState *states;
 	int32		executionCount;
 	int32		busyConnectionsCount;
+	bool		keepResults;
 }			MultiCommandExecutionState;
 
 
+static MultiCommandExecutionState *MakeMultiCommandExecutionState(List *commandList);
+static void RunCommandExecutionsUntilIdle(MultiCommandExecutionState * multiState,
+										  int32 maxActiveExecutions);
 static void RunNonBlockingCommandExecutions(MultiCommandExecutionState * multiState,
 											int32 maxRunningExecutions);
 static void WaitForSocketEvents(MultiCommandExecutionState * multiState);
@@ -86,23 +92,16 @@ static bool AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * mul
 												CommandExecutionState * state);
 static int	CountActiveExecutions(MultiCommandExecutionState * multiState);
 static int	CountWaitingExecutions(MultiCommandExecutionState * multiState);
+static void ClearKeptResults(MultiCommandExecutionState * multiState);
 
 
 
-/*
- * ExecuteCommandsInParallelInPGDuck runs a set of commands on pgduck_server in parallel
- * using state machines to manage each individual execution over a non-blocking
- * connection.
- */
-void
-ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
+static MultiCommandExecutionState *
+MakeMultiCommandExecutionState(List *commandList)
 {
-	/* initialize execution state */
 	MultiCommandExecutionState *multiState = palloc0(sizeof(MultiCommandExecutionState));
-
 	int			executionCount = list_length(commandList);
 	CommandExecutionState *execStates = palloc0(executionCount * sizeof(CommandExecutionState));
-
 	int32		commandIndex = 0;
 	ListCell   *commandCell = NULL;
 
@@ -118,10 +117,18 @@ ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
 
 	multiState->executionCount = executionCount;
 	multiState->states = execStates;
+	multiState->keepResults = false;
 
-	maxActiveExecutions = Min(maxActiveExecutions, executionCount);
+	return multiState;
+}
 
-	/* run all the state machines (ends on error) */
+
+static void
+RunCommandExecutionsUntilIdle(MultiCommandExecutionState * multiState,
+							  int32 maxActiveExecutions)
+{
+	maxActiveExecutions = Min(maxActiveExecutions, multiState->executionCount);
+
 	while (CountActiveExecutions(multiState) > 0)
 	{
 		CHECK_FOR_INTERRUPTS();
@@ -135,14 +142,77 @@ ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
 		/* if we have waiting connections, wait for socket events */
 		WaitForSocketEvents(multiState);
 	}
+}
+
+
+static void
+ClearKeptResults(MultiCommandExecutionState * multiState)
+{
+	for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
+	{
+		if (multiState->states[executionIndex].result != NULL)
+		{
+			PQclear(multiState->states[executionIndex].result);
+			multiState->states[executionIndex].result = NULL;
+		}
+	}
+}
+
+
+/*
+ * ExecuteCommandsInParallelInPGDuck runs a set of commands on pgduck_server in parallel
+ * using state machines to manage each individual execution over a non-blocking
+ * connection.
+ */
+void
+ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
+{
+	MultiCommandExecutionState *multiState = MakeMultiCommandExecutionState(commandList);
+
+	RunCommandExecutionsUntilIdle(multiState, maxActiveExecutions);
 
 	/* check for errors */
 	for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
 	{
-		if (execStates[executionIndex].state == COMMAND_EXECUTION_STATE_FAILED)
+		if (multiState->states[executionIndex].state == COMMAND_EXECUTION_STATE_FAILED)
 			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE),
-							errmsg("%s", execStates[executionIndex].errorMessage)));
+							errmsg("%s", multiState->states[executionIndex].errorMessage)));
 	}
+}
+
+
+StatsCollector **
+ExecuteCopyToCommandsInParallelInPGDuck(List *copyCommands, int32 maxActive)
+{
+	MultiCommandExecutionState *multiState = MakeMultiCommandExecutionState(copyCommands);
+	StatsCollector **volatile collectors = NULL;
+
+	multiState->keepResults = true;
+
+	PG_TRY();
+	{
+		RunCommandExecutionsUntilIdle(multiState, maxActive);
+
+		collectors = palloc(multiState->executionCount * sizeof(StatsCollector *));
+
+		for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
+		{
+			CommandExecutionState *state = &multiState->states[executionIndex];
+
+			if (state->result == NULL)
+				elog(ERROR, "parallel COPY produced no result");
+
+			collectors[executionIndex] =
+				GetDataFileStatsListFromPGResult(state->result, NIL, NULL);
+		}
+	}
+	PG_FINALLY();
+	{
+		ClearKeptResults(multiState);
+	}
+	PG_END_TRY();
+
+	return collectors;
 }
 
 
@@ -428,6 +498,13 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 
 					if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK)
 					{
+						if (multiState->keepResults)
+						{
+							if (state->result != NULL)
+								PQclear(state->result);
+							state->result = result;
+							ThrowIfPGDuckResultHasError(state->pgDuckConnection, result);
+						}
 
 						char	   *primaryMsg = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
 
@@ -438,7 +515,14 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 						return true;
 					}
 
-					PQclear(result);
+					if (multiState->keepResults && status == PGRES_TUPLES_OK)
+					{
+						if (state->result != NULL)
+							PQclear(state->result);
+						state->result = result;
+					}
+					else
+						PQclear(result);
 				}
 
 				/* wait for more bytes */
@@ -447,6 +531,12 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 
 		case COMMAND_EXECUTION_STATE_FAILING:
 			{
+				if (multiState->keepResults)
+				{
+					LogPGDuckErrorClass("lost_connection");
+					ereport(ERROR, (errmsg("lost connection to query engine")));
+				}
+
 				if (state->errorMessage == NULL)
 					state->errorMessage = "lost connection to query engine";
 

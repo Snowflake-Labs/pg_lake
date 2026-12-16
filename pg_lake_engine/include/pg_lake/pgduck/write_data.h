@@ -54,6 +54,21 @@ extern PGDLLEXPORT StatsCollector * ConvertCSVFileTo(char *csvFilePath,
 													 List *formatOptions,
 													 DataFileSchema * schema,
 													 List *leafFields);
+/*
+ * Builds the COPY TO command that WriteQueryResultTo then runs. queryTupleDesc
+ * is read while building, so a caller passing a relation's descriptor must
+ * build before table_close.
+ */
+extern PGDLLEXPORT char *BuildCopyToCommand(char *query, char *destinationPath,
+											CopyDataFormat destinationFormat,
+											CopyDataCompression destinationCompression,
+											List *formatOptions, bool queryHasRowId,
+											DataFileSchema * schema,
+											TupleDesc queryTupleDesc, List *leafFields,
+											IcebergOutOfRangePolicy outOfRangePolicy,
+											IcebergCompatibilityMode compatibilityMode,
+											bool wrapNativeTypes,
+											List *partitionByExprs);
 extern PGDLLEXPORT StatsCollector * WriteQueryResultTo(char *query,
 													   char *destinationPath,
 													   CopyDataFormat destinationFormat,
