@@ -393,6 +393,94 @@ class PgDuckServer:
 _pgduck_servers = []
 
 
+def _pid_is_gone_or_zombie(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return True
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return False
+    return stat[rparen + 2 : rparen + 3] == "Z"
+
+
+def _wait_for_pid_exit(pid, timeout=10):
+    """Wait until pid is gone or a zombie. SIGKILL leaves a pytest child as Z
+    until its Popen is reaped."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if _pid_is_gone_or_zombie(pid):
+            return
+        time.sleep(0.05)
+
+
+def kill_pgduck_server():
+    """SIGKILL pgduck_server via its PID file and remove stale sockets.
+
+    SIGKILL so the client socket hits EOF. SIGTERM lets DuckDB interrupt
+    queries and return INTERRUPT on a connection that still looks healthy.
+    Wait until the process has exited (or is a zombie) before returning, so
+    a restart does not hit the old DuckDB file lock or port.
+    """
+    pid_path = Path(server_params.PGDUCK_PID_FILE)
+    pid = None
+    if pid_path.exists():
+        try:
+            pid = int(pid_path.read_text().strip())
+            os.kill(pid, signal.SIGKILL)
+        except (ValueError, OSError, ProcessLookupError):
+            pid = None
+        pid_path.unlink(missing_ok=True)
+
+    if pid is not None:
+        for server in _pgduck_servers:
+            process = getattr(server, "process", None)
+            if process is None or process.pid != pid:
+                continue
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            break
+        _wait_for_pid_exit(pid)
+
+    for suffix in ("", ".lock"):
+        Path(
+            f"{server_params.PGDUCK_UNIX_DOMAIN_PATH}"
+            f"/.s.PGSQL.{server_params.PGDUCK_PORT}{suffix}"
+        ).unlink(missing_ok=True)
+
+
+def restart_pgduck_server():
+    """Start pgduck_server and leave it owned by the session.
+
+    setup_pgduck_server() appends. cleanup_test_servers would kill anything
+    appended during the current test, so the new instance is moved into the
+    session slot (index 0) and the extra append is dropped.
+    stop_session_pgduck_server() stops whatever is in that slot.
+
+    installcheck never puts the Makefile-started server on that list, so
+    before is 0. Drop the list entry without stopping the process, or the
+    autouse fixture SIGTERMs it at test end and later tests find no socket.
+    """
+    before = len(_pgduck_servers)
+    server = setup_pgduck_server()
+    if before > 0:
+        _pgduck_servers[0] = server
+        del _pgduck_servers[before:]
+    elif server in _pgduck_servers:
+        _pgduck_servers.remove(server)
+    return server
+
+
+def stop_session_pgduck_server():
+    """Stop the session pgduck_server, including one started by a restart."""
+    if not _pgduck_servers:
+        return
+    _pgduck_servers[0].cleanup()
+    del _pgduck_servers[:]
+
+
 def cleanup_stale_pidfiles():
     """Remove leftover PID files from a crashed previous test session.
 

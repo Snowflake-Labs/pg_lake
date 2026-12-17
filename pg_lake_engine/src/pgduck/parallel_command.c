@@ -24,6 +24,7 @@
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
+#include "pg_lake/data_file/data_file_stats.h"
 #include "pg_lake/pgduck/client.h"
 #include "pg_lake/pgduck/parallel_command.h"
 #include "pg_lake/util/rel_utils.h"
@@ -64,19 +65,29 @@ typedef struct CommandExecutionState
 	PGDuckConnection *pgDuckConnection;
 	CommandExecutionStateMachineState state;
 	char	   *errorMessage;
+	PGresult   *result;
 }			CommandExecutionState;
 
 /*
  * MultiCommandExecutionState tracks the state of a set of uploads.
+ *
+ * keepResults is true for ExecuteCopyToCommandsInParallelInPGDuck: keep each
+ * command's last PGresult, and raise from the first failure after the wait
+ * loop so PG16 can free the WaitEventSet. The existing upload helper leaves
+ * this false and collects errorMessage instead of raising inside the machine.
  */
 typedef struct MultiCommandExecutionState
 {
 	CommandExecutionState *states;
 	int32		executionCount;
 	int32		busyConnectionsCount;
+	bool		keepResults;
 }			MultiCommandExecutionState;
 
 
+static MultiCommandExecutionState * MakeMultiCommandExecutionState(List *commandList);
+static void RunCommandExecutionsUntilIdle(MultiCommandExecutionState * multiState,
+										  int32 maxActiveExecutions);
 static void RunNonBlockingCommandExecutions(MultiCommandExecutionState * multiState,
 											int32 maxRunningExecutions);
 static void WaitForSocketEvents(MultiCommandExecutionState * multiState);
@@ -86,23 +97,18 @@ static bool AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * mul
 												CommandExecutionState * state);
 static int	CountActiveExecutions(MultiCommandExecutionState * multiState);
 static int	CountWaitingExecutions(MultiCommandExecutionState * multiState);
+static void ClearKeptResults(MultiCommandExecutionState * multiState);
+static void KeepResult(CommandExecutionState * state, PGresult *result);
+static void RaiseKeptFailure(MultiCommandExecutionState * multiState);
 
 
 
-/*
- * ExecuteCommandsInParallelInPGDuck runs a set of commands on pgduck_server in parallel
- * using state machines to manage each individual execution over a non-blocking
- * connection.
- */
-void
-ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
+static MultiCommandExecutionState *
+MakeMultiCommandExecutionState(List *commandList)
 {
-	/* initialize execution state */
 	MultiCommandExecutionState *multiState = palloc0(sizeof(MultiCommandExecutionState));
-
 	int			executionCount = list_length(commandList);
 	CommandExecutionState *execStates = palloc0(executionCount * sizeof(CommandExecutionState));
-
 	int32		commandIndex = 0;
 	ListCell   *commandCell = NULL;
 
@@ -119,9 +125,16 @@ ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
 	multiState->executionCount = executionCount;
 	multiState->states = execStates;
 
-	maxActiveExecutions = Min(maxActiveExecutions, executionCount);
+	return multiState;
+}
 
-	/* run all the state machines (ends on error) */
+
+static void
+RunCommandExecutionsUntilIdle(MultiCommandExecutionState * multiState,
+							  int32 maxActiveExecutions)
+{
+	maxActiveExecutions = Min(maxActiveExecutions, multiState->executionCount);
+
 	while (CountActiveExecutions(multiState) > 0)
 	{
 		CHECK_FOR_INTERRUPTS();
@@ -135,14 +148,105 @@ ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
 		/* if we have waiting connections, wait for socket events */
 		WaitForSocketEvents(multiState);
 	}
+}
+
+
+static void
+ClearKeptResults(MultiCommandExecutionState * multiState)
+{
+	for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
+	{
+		if (multiState->states[executionIndex].result != NULL)
+		{
+			PQclear(multiState->states[executionIndex].result);
+			multiState->states[executionIndex].result = NULL;
+		}
+	}
+}
+
+
+static void
+KeepResult(CommandExecutionState * state, PGresult *result)
+{
+	if (state->result != NULL)
+		PQclear(state->result);
+	state->result = result;
+}
+
+
+static void
+RaiseKeptFailure(MultiCommandExecutionState * multiState)
+{
+	for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
+	{
+		CommandExecutionState *state = &multiState->states[executionIndex];
+
+		if (state->state != COMMAND_EXECUTION_STATE_FAILED)
+			continue;
+
+		if (state->result != NULL)
+			ThrowIfPGDuckResultHasError(state->pgDuckConnection, state->result);
+
+		ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
+	}
+}
+
+
+/*
+ * ExecuteCommandsInParallelInPGDuck runs a set of commands on pgduck_server in parallel
+ * using state machines to manage each individual execution over a non-blocking
+ * connection.
+ */
+void
+ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions)
+{
+	MultiCommandExecutionState *multiState = MakeMultiCommandExecutionState(commandList);
+
+	RunCommandExecutionsUntilIdle(multiState, maxActiveExecutions);
 
 	/* check for errors */
 	for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
 	{
-		if (execStates[executionIndex].state == COMMAND_EXECUTION_STATE_FAILED)
+		if (multiState->states[executionIndex].state == COMMAND_EXECUTION_STATE_FAILED)
 			ereport(ERROR, (errcode(ERRCODE_CONNECTION_FAILURE),
-							errmsg("%s", execStates[executionIndex].errorMessage)));
+							errmsg("%s", multiState->states[executionIndex].errorMessage)));
 	}
+}
+
+
+StatsCollector **
+ExecuteCopyToCommandsInParallelInPGDuck(List *copyCommands, int32 maxActive)
+{
+	MultiCommandExecutionState *multiState = MakeMultiCommandExecutionState(copyCommands);
+	StatsCollector **volatile collectors = NULL;
+
+	multiState->keepResults = true;
+
+	PG_TRY();
+	{
+		RunCommandExecutionsUntilIdle(multiState, maxActive);
+		RaiseKeptFailure(multiState);
+
+		collectors = palloc(multiState->executionCount * sizeof(StatsCollector *));
+
+		for (int32 executionIndex = 0; executionIndex < multiState->executionCount; executionIndex++)
+		{
+			CommandExecutionState *state = &multiState->states[executionIndex];
+
+			if (state->result == NULL)
+				elog(ERROR, "parallel COPY produced no result");
+
+			collectors[executionIndex] =
+				GetDataFileStatsListFromPGResult(state->result, NIL, NULL);
+		}
+	}
+	PG_FINALLY();
+	{
+		ClearKeptResults(multiState);
+	}
+	PG_END_TRY();
+
+	return collectors;
 }
 
 
@@ -197,99 +301,111 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 	if (waitingExecutionsCount == 0)
 		return;
 
-	WaitEventSet *waitSet = CreateWaitEventSet(WaitEventSetTracker, waitingExecutionsCount + 1);
+	WaitEventSet *volatile waitSet =
+		CreateWaitEventSet(WaitEventSetTracker, waitingExecutionsCount + 1);
+	WaitEvent  *volatile events = NULL;
 
-	AddWaitEventToSet(waitSet, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
-
-	/* add socket events for uploads in FLUSHING or WAITING state */
-	for (int32 i = 0; i < multiState->executionCount; i++)
+	PG_TRY();
 	{
-		CommandExecutionState *state = &multiState->states[i];
+		AddWaitEventToSet(waitSet, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
 
-		if (state->state != COMMAND_EXECUTION_STATE_FLUSHING &&
-			state->state != COMMAND_EXECUTION_STATE_WAITING)
-			continue;
-
-		pgsocket	sock = PQsocket(state->pgDuckConnection->conn);
-
-		if (sock == PGINVALID_SOCKET)
+		/* add socket events for uploads in FLUSHING or WAITING state */
+		for (int32 i = 0; i < multiState->executionCount; i++)
 		{
-			state->state = COMMAND_EXECUTION_STATE_FAILING;
-			continue;
-		}
+			CommandExecutionState *state = &multiState->states[i];
 
-		/*
-		 * For FLUSHING state, we need to wait for both write-ready and
-		 * read-ready events. Per libpq docs, the server might send data
-		 * (NOTICE messages) that we must consume before it can read our
-		 * query.
-		 */
-		if (state->state == COMMAND_EXECUTION_STATE_FLUSHING)
-		{
-			AddWaitEventToSet(waitSet, WL_SOCKET_READABLE | WL_SOCKET_WRITEABLE,
-							  sock, NULL, state);
-		}
-		else
-		{
-			/* WAITING state only needs read-ready */
-			AddWaitEventToSet(waitSet, WL_SOCKET_READABLE, sock, NULL, state);
-		}
-	}
+			if (state->state != COMMAND_EXECUTION_STATE_FLUSHING &&
+				state->state != COMMAND_EXECUTION_STATE_WAITING)
+				continue;
 
-	WaitEvent  *events = palloc(sizeof(WaitEvent) * (waitingExecutionsCount + 1));
+			pgsocket	sock = PQsocket(state->pgDuckConnection->conn);
 
-	int32		nevents = WaitEventSetWait(waitSet, -1,
-										   events, waitingExecutionsCount + 1,
-										   PG_WAIT_EXTENSION);
-
-	for (int32 eventIndex = 0; eventIndex < nevents; eventIndex++)
-	{
-		if (events[eventIndex].events & WL_LATCH_SET)
-		{
-			ResetLatch(MyLatch);
-			continue;
-		}
-
-		CommandExecutionState *state = (CommandExecutionState *) events[eventIndex].user_data;
-
-		/*
-		 * Handle socket events based on current state and event type. Per
-		 * libpq async documentation, during FLUSHING we must consume input
-		 * when the socket becomes read-ready.
-		 */
-		if (state->state == COMMAND_EXECUTION_STATE_FLUSHING)
-		{
-			if (events[eventIndex].events & WL_SOCKET_READABLE)
+			if (sock == PGINVALID_SOCKET)
 			{
-				/*
-				 * Socket is read-ready during flush. Consume any incoming
-				 * data (e.g., NOTICE messages) before retrying flush.
-				 */
-				if (!PQconsumeInput(state->pgDuckConnection->conn))
-				{
-					state->state = COMMAND_EXECUTION_STATE_FAILING;
-					continue;
-				}
+				state->state = COMMAND_EXECUTION_STATE_FAILING;
+				continue;
 			}
 
 			/*
-			 * Advance state machine to retry PQflush(). This handles both
-			 * write-ready and read-ready cases.
+			 * For FLUSHING state, we need to wait for both write-ready and
+			 * read-ready events. Per libpq docs, the server might send data
+			 * (NOTICE messages) that we must consume before it can read our
+			 * query.
 			 */
-			RunCommandExecutionStateMachine(multiState, state);
-		}
-		else if (state->state == COMMAND_EXECUTION_STATE_WAITING)
-		{
-			if (events[eventIndex].events & WL_SOCKET_READABLE)
+			if (state->state == COMMAND_EXECUTION_STATE_FLUSHING)
 			{
-				/* advance this state machine now that the socket is readable */
+				AddWaitEventToSet(waitSet, WL_SOCKET_READABLE | WL_SOCKET_WRITEABLE,
+								  sock, NULL, state);
+			}
+			else
+			{
+				/* WAITING state only needs read-ready */
+				AddWaitEventToSet(waitSet, WL_SOCKET_READABLE, sock, NULL, state);
+			}
+		}
+
+		events = palloc(sizeof(WaitEvent) * (waitingExecutionsCount + 1));
+
+		int32		nevents = WaitEventSetWait(waitSet, -1,
+											   events, waitingExecutionsCount + 1,
+											   PG_WAIT_EXTENSION);
+
+		for (int32 eventIndex = 0; eventIndex < nevents; eventIndex++)
+		{
+			if (events[eventIndex].events & WL_LATCH_SET)
+			{
+				ResetLatch(MyLatch);
+				continue;
+			}
+
+			CommandExecutionState *state = (CommandExecutionState *) events[eventIndex].user_data;
+
+			/*
+			 * Handle socket events based on current state and event type. Per
+			 * libpq async documentation, during FLUSHING we must consume
+			 * input when the socket becomes read-ready.
+			 */
+			if (state->state == COMMAND_EXECUTION_STATE_FLUSHING)
+			{
+				if (events[eventIndex].events & WL_SOCKET_READABLE)
+				{
+					/*
+					 * Socket is read-ready during flush. Consume any incoming
+					 * data (e.g., NOTICE messages) before retrying flush.
+					 */
+					if (!PQconsumeInput(state->pgDuckConnection->conn))
+					{
+						state->state = COMMAND_EXECUTION_STATE_FAILING;
+						continue;
+					}
+				}
+
+				/*
+				 * Advance state machine to retry PQflush(). This handles both
+				 * write-ready and read-ready cases.
+				 */
 				RunCommandExecutionStateMachine(multiState, state);
+			}
+			else if (state->state == COMMAND_EXECUTION_STATE_WAITING)
+			{
+				if (events[eventIndex].events & WL_SOCKET_READABLE)
+				{
+					/*
+					 * advance this state machine now that the socket is
+					 * readable
+					 */
+					RunCommandExecutionStateMachine(multiState, state);
+				}
 			}
 		}
 	}
-
-	pfree(events);
-	FreeWaitEventSet(waitSet);
+	PG_FINALLY();
+	{
+		if (events != NULL)
+			pfree(events);
+		FreeWaitEventSet(waitSet);
+	}
+	PG_END_TRY();
 }
 
 
@@ -428,17 +544,32 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 
 					if (status != PGRES_TUPLES_OK && status != PGRES_COMMAND_OK)
 					{
+						if (PQstatus(conn) != CONNECTION_OK)
+						{
+							PQclear(result);
+							state->errorMessage = "lost connection to query engine";
+							state->state = COMMAND_EXECUTION_STATE_FAILING;
+							return true;
+						}
 
-						char	   *primaryMsg = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
+						if (multiState->keepResults)
+							KeepResult(state, result);
+						else
+						{
+							char	   *primaryMsg = PQresultErrorField(result, PG_DIAG_MESSAGE_PRIMARY);
 
-						state->errorMessage = primaryMsg ? pstrdup(primaryMsg) : pstrdup("unknown error");
-						PQclear(result);
+							state->errorMessage = primaryMsg ? pstrdup(primaryMsg) : pstrdup("unknown error");
+							PQclear(result);
+						}
 
 						state->state = COMMAND_EXECUTION_STATE_FAILING;
 						return true;
 					}
 
-					PQclear(result);
+					if (multiState->keepResults && status == PGRES_TUPLES_OK)
+						KeepResult(state, result);
+					else
+						PQclear(result);
 				}
 
 				/* wait for more bytes */
@@ -447,6 +578,16 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 
 		case COMMAND_EXECUTION_STATE_FAILING:
 			{
+				if (multiState->keepResults)
+				{
+					/*
+					 * Leave the connection for the abort callback. Raise
+					 * after the wait loop so PG16 can free the WaitEventSet.
+					 */
+					state->state = COMMAND_EXECUTION_STATE_FAILED;
+					return true;
+				}
+
 				if (state->errorMessage == NULL)
 					state->errorMessage = "lost connection to query engine";
 

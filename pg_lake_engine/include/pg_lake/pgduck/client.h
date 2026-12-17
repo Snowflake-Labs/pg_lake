@@ -103,6 +103,7 @@ extern PGDLLEXPORT void SendQueryToPGDuck(PGDuckConnection * conn, char *query);
 extern PGDLLEXPORT bool PGDuckResultHasError(PGresult *result);
 extern PGDLLEXPORT void CheckPGDuckResult(PGDuckConnection * conn, PGresult *result);
 extern PGDLLEXPORT void ThrowIfPGDuckResultHasError(PGDuckConnection * conn, PGresult *result);
+extern PGDLLEXPORT void ThrowPGDuckLostConnection(int sqlerrcode);
 extern PGDLLEXPORT char *GetSingleValueFromPGDuck(char *query);
 extern PGDLLEXPORT void SendQueryWithParams(PGDuckConnection * pgduckConn, char *queryString,
 											int numParams, const char **parameterValues);

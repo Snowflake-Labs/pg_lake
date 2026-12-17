@@ -17,4 +17,21 @@
 
 #pragma once
 
+#include "nodes/pg_list.h"
+#include "pg_lake/data_file/data_file_stats.h"
+
 extern PGDLLEXPORT void ExecuteCommandsInParallelInPGDuck(List *commandList, int32 maxActiveExecutions);
+
+/*
+ * Runs each COPY ... TO ... WITH (return_stats) command on its own pgduck
+ * connection, at most maxActive at once, and returns one StatsCollector per
+ * command, in list order, with file-level stats only (no column stats).
+ * Raises on the first failure; the transaction or subtransaction abort
+ * cancels and closes the other connections.
+ *
+ * Precondition: every command is a Parquet or Iceberg COPY ... TO built by
+ * BuildCopyToCommand, so it carries return_stats. The function sees only
+ * command strings and cannot check this itself.
+ */
+extern PGDLLEXPORT StatsCollector * *ExecuteCopyToCommandsInParallelInPGDuck(List *copyCommands,
+																			 int32 maxActive);
