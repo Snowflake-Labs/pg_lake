@@ -432,16 +432,16 @@ def kill_pgduck_server():
             pid = None
         pid_path.unlink(missing_ok=True)
 
-    for server in _pgduck_servers:
-        process = getattr(server, "process", None)
-        if process is None:
-            continue
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            pass
-
     if pid is not None:
+        for server in _pgduck_servers:
+            process = getattr(server, "process", None)
+            if process is None or process.pid != pid:
+                continue
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                pass
+            break
         _wait_for_pid_exit(pid)
 
     for suffix in ("", ".lock"):
