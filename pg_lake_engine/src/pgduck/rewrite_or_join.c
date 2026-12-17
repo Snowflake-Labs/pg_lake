@@ -48,6 +48,10 @@
  *   WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.x = b.k)
  *   AND NOT EXISTS (SELECT 1 FROM b WHERE a.y = b.k)
  *
+ * With N arms, the left side is then read N + 1 times and the right side
+ * 2N times, which is worth knowing when either side is an expensive
+ * subquery.
+ *
  *-------------------------------------------------------------------------
  */
 #include "postgres.h"

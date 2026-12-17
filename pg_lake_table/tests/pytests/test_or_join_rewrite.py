@@ -165,6 +165,29 @@ test_cases = [
            ON b.location_id = a.location_id OR b.a_id = a.id""",
         True,
     ),
+    # A merged USING column is a join alias Var, which the NOT EXISTS
+    # subqueries refer to on either side of the join.
+    (
+        "left_join_left_side_using",
+        """SELECT location_id, a.id, b.id, l.name FROM or_join.fa a
+           JOIN or_join.fb b USING (location_id)
+           LEFT JOIN or_join.fl l ON l.id = location_id OR l.alt_id = b.id""",
+        True,
+    ),
+    (
+        "left_join_left_side_full_join_using",
+        """SELECT location_id, a.id, b.id, l.name FROM or_join.fa a
+           FULL JOIN or_join.fb b USING (location_id)
+           LEFT JOIN or_join.fl l ON l.id = location_id OR l.alt_id = a.id""",
+        True,
+    ),
+    (
+        "left_join_right_side_full_join_using",
+        """SELECT a.id, a_id, b.id, b2.id FROM or_join.fa a
+           LEFT JOIN (or_join.fb b FULL JOIN or_join.fb b2 USING (a_id))
+           ON a_id = a.id OR b2.location_id = a.location_id""",
+        True,
+    ),
     (
         "two_left_joins",
         """SELECT a.id, l.name, l2.name FROM or_join.fa a
