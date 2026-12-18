@@ -17,6 +17,7 @@
 
 #include "postgres.h"
 #include "catalog/pg_type_d.h"
+#include "mb/pg_wchar.h"
 
 #include "executor/executor.h"
 #include "pg_lake/data_file/data_files.h"
@@ -761,12 +762,16 @@ ApplyColumnStatsModeForType(ColumnStatsConfig columnStatsConfig,
 static char *
 TruncateStatsMinForText(char *lowerBound, size_t truncateLen)
 {
-	if (strlen(lowerBound) <= truncateLen)
+	size_t		byteLen = strlen(lowerBound);
+	int			clipLen;
+
+	if (byteLen <= truncateLen)
 	{
 		return lowerBound;
 	}
 
-	lowerBound[truncateLen] = '\0';
+	clipLen = pg_mbcharcliplen(lowerBound, (int) byteLen, (int) truncateLen);
+	lowerBound[clipLen] = '\0';
 
 	return lowerBound;
 }
@@ -778,24 +783,77 @@ TruncateStatsMinForText(char *lowerBound, size_t truncateLen)
 static char *
 TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 {
-	if (strlen(upperBound) <= truncateLen)
+	size_t		byteLen = strlen(upperBound);
+	int			clipLen;
+
+	if (byteLen <= truncateLen)
 	{
 		return upperBound;
 	}
 
-	upperBound[truncateLen] = '\0';
+	clipLen = pg_mbcharcliplen(upperBound, (int) byteLen, (int) truncateLen);
 
 	/*
-	 * increment the last byte of the upper bound, which does not overflow. If
-	 * not found, return null.
+	 * Text has a single, database-wide encoding (collations do not change
+	 * it). UTF-8 gets a code point increment so that non-ASCII prefixes still
+	 * produce a tight bound.
 	 */
-	for (int i = truncateLen - 1; i >= 0; i--)
+	if (GetDatabaseEncoding() == PG_UTF8)
 	{
-		/* check if overflows max ascii char */
-		/* todo: how to handle utf8 or different encoding? */
-		if (upperBound[i] != INT8_MAX)
+		int			lastIncPos = -1;
+		pg_wchar	lastIncCodePoint = 0;
+		pg_wchar	nextCodePoint;
+		int			pos = 0;
+		char	   *result;
+
+		while (pos < clipLen)
+		{
+			pg_wchar	codePoint = utf8_to_unicode((const unsigned char *) (upperBound + pos));
+
+			if (codePoint < 0x10FFFF)
+			{
+				lastIncPos = pos;
+				lastIncCodePoint = codePoint;
+			}
+
+			pos += pg_mblen(upperBound + pos);
+		}
+
+		if (lastIncPos < 0)
+		{
+			return NULL;
+		}
+
+		/* skip UTF-16 surrogates, which are not valid in UTF-8 */
+		nextCodePoint = lastIncCodePoint + 1;
+		if (nextCodePoint >= 0xD800 && nextCodePoint <= 0xDFFF)
+		{
+			nextCodePoint = 0xE000;
+		}
+
+		result = palloc(lastIncPos + MAX_MULTIBYTE_CHAR_LEN + 1);
+		memcpy(result, upperBound, lastIncPos);
+		unicode_to_utf8(nextCodePoint, (unsigned char *) (result + lastIncPos));
+		result[lastIncPos + pg_mblen(result + lastIncPos)] = '\0';
+
+		return result;
+	}
+
+	upperBound[clipLen] = '\0';
+
+	/*
+	 * Other encodings: increment the last ASCII byte below 0x7F and drop
+	 * everything after it. In server encodings every byte of a multi-byte
+	 * character has the high bit set, so such a byte is always a whole
+	 * character and the result stays valid. If there is none (e.g. only
+	 * multi-byte characters), return NULL to omit the upper bound.
+	 */
+	for (int i = clipLen - 1; i >= 0; i--)
+	{
+		if ((unsigned char) upperBound[i] < 0x7F)
 		{
 			upperBound[i]++;
+			upperBound[i + 1] = '\0';
 			return upperBound;
 		}
 	}
