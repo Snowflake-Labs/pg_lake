@@ -1435,14 +1435,33 @@ def test_unsupported_write_schema_rejected(
         rest_catalog.drop_table(f"{NAMESPACE}.unsupported_write")
 
 
-class _CommitThen503Proxy(BaseHTTPRequestHandler):
-    """Forwards to Polaris, but answers 503 to a commit it forwarded."""
+class _RecordingProxy(BaseHTTPRequestHandler):
+    """Forwards to Polaris and records the path of each commit it forwards.
+    It first runs the callables in before_commit, and answers a forwarded
+    commit with commit_status instead of the catalog's answer if set."""
 
-    commits = 0
+    commits = []
+    before_commit = []
+    commit_status = None
+
+    def _is_commit(self):
+        if self.command != "POST":
+            return False
+        if self.path.endswith("/transactions/commit"):
+            return True
+        # a commit to one table, rather than a table creation
+        parts = self.path.split("?")[0].rstrip("/").split("/")
+        return len(parts) >= 4 and parts[-2] == "tables" and parts[-4] == "namespaces"
 
     def _forward(self):
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else None
+        is_commit = self._is_commit()
+
+        if is_commit:
+            while type(self).before_commit:
+                type(self).before_commit.pop(0)()
+
         upstream = (
             f"http://{server_params.POLARIS_HOSTNAME}:{server_params.POLARIS_PORT}"
             + self.path
@@ -1457,9 +1476,10 @@ class _CommitThen503Proxy(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as error:
             status, payload = error.code, error.read()
 
-        if self.command == "POST" and self.path.endswith("/transactions/commit"):
-            type(self).commits += 1
-            status, payload = 503, b""
+        if is_commit:
+            type(self).commits.append(self.path)
+            if type(self).commit_status is not None:
+                status, payload = type(self).commit_status, b""
 
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -1471,6 +1491,36 @@ class _CommitThen503Proxy(BaseHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+
+def start_recording_proxy():
+    """Starts a _RecordingProxy of its own, and returns it and its handler
+    class, which holds the commits it forwarded."""
+    handler = type(
+        "Proxy",
+        (_RecordingProxy,),
+        {"commits": [], "before_commit": [], "commit_status": None},
+    )
+    proxy = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    return proxy, handler
+
+
+def create_proxy_server(superuser_conn, server, proxy, options=""):
+    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
+    run_command(
+        f"""
+        CREATE SERVER {server} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint 'http://127.0.0.1:{proxy.server_port}/api/catalog'
+                     {options});
+        CREATE USER MAPPING FOR PUBLIC SERVER {server}
+            OPTIONS (client_id '{creds["credentials"]["clientId"]}',
+                     client_secret '{creds["credentials"]["clientSecret"]}');
+        GRANT USAGE ON FOREIGN SERVER {server} TO PUBLIC;
+        """,
+        superuser_conn,
+    )
+    superuser_conn.commit()
 
 
 def test_commit_answered_503_is_not_retried(
@@ -1485,26 +1535,13 @@ def test_commit_answered_503_is_not_retried(
     table = rest_catalog.create_table(f"{NAMESPACE}.commit_503", schema=schema)
     pg_name = f'"{NAMESPACE}".commit_503'
     server = "external_commit_503"
-    creds = json.loads(Path(server_params.POLARIS_PRINCIPAL_CREDS_FILE).read_text())
 
-    _CommitThen503Proxy.commits = 0
-    proxy = ThreadingHTTPServer(("127.0.0.1", 0), _CommitThen503Proxy)
-    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    proxy, handler = start_recording_proxy()
+    handler.commit_status = 503
     conn = autocommit_conn()
 
     try:
-        run_command(
-            f"""
-            CREATE SERVER {server} TYPE 'rest' FOREIGN DATA WRAPPER iceberg_catalog
-                OPTIONS (rest_endpoint 'http://127.0.0.1:{proxy.server_port}/api/catalog');
-            CREATE USER MAPPING FOR PUBLIC SERVER {server}
-                OPTIONS (client_id '{creds["credentials"]["clientId"]}',
-                         client_secret '{creds["credentials"]["clientSecret"]}');
-            GRANT USAGE ON FOREIGN SERVER {server} TO PUBLIC;
-            """,
-            superuser_conn,
-        )
-        superuser_conn.commit()
+        create_proxy_server(superuser_conn, server, proxy)
 
         run_command(
             f"""CREATE TABLE {pg_name} () USING iceberg
@@ -1518,8 +1555,9 @@ def test_commit_answered_503_is_not_retried(
         except psycopg2.Error as error:
             assert error.pgcode == "08007", error.pgerror
 
-        # sent once, and applied
-        assert _CommitThen503Proxy.commits == 1
+        # sent once, as a multi-table commit by default, and applied
+        assert len(handler.commits) == 1
+        assert handler.commits[0].endswith("/transactions/commit")
         table.refresh()
         assert table.scan().to_arrow().to_pylist() == [{"id": 1}]
     finally:
@@ -1530,6 +1568,178 @@ def test_commit_answered_503_is_not_retried(
         superuser_conn.commit()
         proxy.shutdown()
         rest_catalog.drop_table(f"{NAMESPACE}.commit_503")
+
+
+@pytest.fixture
+def single_commit_tables(superuser_conn, rest_catalog, set_polaris_gucs, installcheck):
+    """Two unmanaged tables on a catalog server with multi_table_commit
+    'false', behind a proxy that records the commits."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    server = "single_table_commit"
+    names = ["single_commit_a", "single_commit_b"]
+    schema = Schema(
+        NestedField(1, "id", LongType(), required=True),
+        NestedField(2, "val", StringType(), required=False),
+    )
+    tables = [
+        rest_catalog.create_table(f"{NAMESPACE}.{name}", schema=schema)
+        for name in names
+    ]
+    for table in tables:
+        external_append(table, [(1, "spark-1")])
+
+    proxy, handler = start_recording_proxy()
+    conn = autocommit_conn()
+
+    try:
+        create_proxy_server(
+            superuser_conn, server, proxy, ", multi_table_commit 'false'"
+        )
+        for name in names:
+            run_command(
+                f"""CREATE TABLE "{NAMESPACE}".{name} () USING iceberg
+                    WITH (catalog='{server}', managed='false',
+                          catalog_namespace='{NAMESPACE}', catalog_table_name='{name}')""",
+                conn,
+            )
+        handler.commits.clear()
+
+        yield handler, tables, [f'"{NAMESPACE}".{name}' for name in names]
+    finally:
+        for name in names:
+            run_command(f'DROP TABLE IF EXISTS "{NAMESPACE}".{name}', conn)
+        conn.close()
+        superuser_conn.rollback()
+        run_command(f"DROP SERVER IF EXISTS {server} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        proxy.shutdown()
+        for name in names:
+            rest_catalog.drop_table(f"{NAMESPACE}.{name}")
+
+
+def test_single_table_commit(single_commit_tables):
+    """Without multi-table commits, a transaction commits its changes to
+    the table's own endpoint."""
+    handler, (table, _), (pg_name, other_name) = single_commit_tables
+    base_snapshot = table.current_snapshot().snapshot_id
+    conn = autocommit_conn()
+
+    try:
+        run_command("BEGIN", conn)
+        run_command(f"INSERT INTO {pg_name} VALUES (10, 'pg-10'), (11, 'pg-11')", conn)
+        run_command(f"UPDATE {pg_name} SET val = 'pg-upd' WHERE id = 11", conn)
+        run_command(f"DELETE FROM {pg_name} WHERE id = 10", conn)
+        # reading another table of the catalog is fine
+        run_query(f"SELECT count(*) FROM {other_name}", conn)
+        run_command("COMMIT", conn)
+    finally:
+        conn.close()
+
+    assert len(handler.commits) == 1
+    assert handler.commits[0].endswith(
+        f"/namespaces/{NAMESPACE}/tables/single_commit_a"
+    )
+
+    table.refresh()
+    assert table.current_snapshot().parent_snapshot_id == base_snapshot
+    assert catalog_rows(table) == [(1, "spark-1"), (11, "pg-upd")]
+
+
+def test_single_table_commit_conflict(single_commit_tables):
+    """The table endpoint rejects a commit on a snapshot that is no longer
+    current with 409, like the multi-table one."""
+    handler, (table, _), (pg_name, _) = single_commit_tables
+
+    # the other engine commits while our commit is in flight
+    handler.before_commit.append(lambda: external_append(table, [(41, "spark-41")]))
+
+    conn = autocommit_conn()
+    try:
+        with pytest.raises(
+            psycopg2.errors.SerializationFailure, match="due to a concurrent change"
+        ):
+            run_command(f"INSERT INTO {pg_name} VALUES (40, 'pg-40')", conn)
+
+        assert catalog_rows(table) == [(1, "spark-1"), (41, "spark-41")]
+
+        # a retry reads the new snapshot and commits on top of it
+        run_command(f"INSERT INTO {pg_name} VALUES (40, 'pg-40')", conn)
+    finally:
+        conn.close()
+
+    assert len(handler.commits) == 2
+    assert catalog_rows(table) == [(1, "spark-1"), (40, "pg-40"), (41, "spark-41")]
+
+
+def test_single_table_commit_answered_503(single_commit_tables):
+    handler, (table, _), (pg_name, _) = single_commit_tables
+    handler.commit_status = 503
+
+    conn = autocommit_conn()
+    try:
+        with pytest.raises(psycopg2.Error) as error:
+            run_command(f"INSERT INTO {pg_name} VALUES (50, 'pg-50')", conn)
+        assert error.value.pgcode == "08007", error.value.pgerror
+    finally:
+        conn.close()
+
+    # sent once, and applied
+    assert len(handler.commits) == 1
+    assert catalog_rows(table) == [(1, "spark-1"), (50, "pg-50")]
+
+
+def test_single_table_commit_second_table_rejected(single_commit_tables):
+    """A transaction cannot modify a second table, whichever way it writes
+    it, before that table writes any file."""
+    handler, tables, (pg_name, other_name) = single_commit_tables
+    conn = autocommit_conn()
+    expected = "in one transaction"
+
+    try:
+        for statements in [
+            [
+                f"INSERT INTO {pg_name} VALUES (10, 'pg-10')",
+                f"INSERT INTO {other_name} VALUES (10, 'pg-10')",
+            ],
+            [
+                f"DELETE FROM {pg_name} WHERE id = 1",
+                f"UPDATE {other_name} SET val = 'pg-upd'",
+            ],
+            [
+                f"INSERT INTO {pg_name} VALUES (10, 'pg-10')",
+                f"INSERT INTO {other_name} SELECT * FROM {pg_name}",
+            ],
+            [f"TRUNCATE {pg_name}, {other_name}"],
+            [
+                f"""WITH moved AS (DELETE FROM {pg_name} RETURNING *)
+                    INSERT INTO {other_name} SELECT * FROM moved"""
+            ],
+            # rolling back to a savepoint does not forget the first table
+            [
+                "SAVEPOINT s",
+                f"INSERT INTO {pg_name} VALUES (10, 'pg-10')",
+                "ROLLBACK TO SAVEPOINT s",
+                f"INSERT INTO {other_name} VALUES (10, 'pg-10')",
+            ],
+        ]:
+            run_command("BEGIN", conn)
+            *first, last = statements
+            for statement in first:
+                run_command(statement, conn)
+            with pytest.raises(
+                psycopg2.errors.FeatureNotSupported, match=expected
+            ) as error:
+                run_command(last, conn)
+            assert "commits one table per transaction" in str(error.value), statements
+            run_command("ROLLBACK", conn)
+    finally:
+        conn.close()
+
+    assert handler.commits == []
+    for table in tables:
+        assert catalog_rows(table) == [(1, "spark-1")]
 
 
 def test_create_table_in_catalog_rejected(

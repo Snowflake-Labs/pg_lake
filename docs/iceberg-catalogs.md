@@ -377,7 +377,8 @@ The catalog commits the changes before PostgreSQL does, so:
 - A transaction that modifies unmanaged tables cannot also write tables that commit through
   PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
   attaching an unmanaged table. Temporary tables and their DDL are allowed. All unmanaged tables
-  a transaction modifies must be in the same catalog, and commit together. Writes that go
+  a transaction modifies must be in the same catalog, and commit together. If the catalog
+  server has `multi_table_commit 'false'`, a transaction can modify only one of them. Writes that go
   around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
   and are lost if PostgreSQL fails to commit after the catalog did.
 - An unmanaged table cannot be dropped in a transaction that modified it.
