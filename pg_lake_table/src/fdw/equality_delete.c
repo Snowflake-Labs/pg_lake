@@ -98,7 +98,7 @@ static bool IntegerBoundsDisjoint(DataFile * dataFile, EqualityDeleteFile * dele
 static void ValidateEqualityDeleteFile(PGresult *result, PgLakeEqualityDeleteScan * scan, int startRow, int endRow);
 static bool EqualityDeleteKeyTypeMatches(const char *icebergType, const char *parquetType);
 static void AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
-									 List *positionDeletePaths, CopyDataCompression compression,
+									 CopyDataCompression compression,
 									 TupleDesc tupleDesc, List *options, DataFileSchema * schema,
 									 DataFileSchema * columnNameSchema, int readFlags);
 
@@ -813,23 +813,43 @@ PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata, List *dataFiles,
 /*
  * EqualityDeleteReadQuery returns the read of a snapshot that has equality
  * deletes: one ReadDataSourceQuery per read group, with the group's equality
- * deletes and all position deletes, joined with UNION ALL. The other
- * arguments go to each ReadDataSourceQuery, except that TRANSMIT is added
- * once, around the whole union.
+ * deletes, joined with UNION ALL. The position deletes apply to every group,
+ * so they are applied once, around the union, instead of in each group.
+ * The other arguments go to each ReadDataSourceQuery, except that TRANSMIT
+ * is added once, around the whole read.
  */
 char *
 EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
+						uint64 positionDeleteRowCount,
 						CopyDataCompression compression, TupleDesc tupleDesc,
 						List *options, DataFileSchema * schema,
 						DataFileSchema * columnNameSchema, int readFlags)
 {
 	StringInfoData query;
+	int			groupFlags = readFlags & ~READ_DATA_TRANSMIT;
+	bool		emitRowLocation = (readFlags & READ_DATA_EMIT_ROW_LOCATION) != 0;
 
 	initStringInfo(&query);
+
+	if (positionDeletePaths != NIL)
+	{
+		/* the groups emit the row locations that the filter needs */
+		groupFlags |= READ_DATA_EMIT_ROW_LOCATION;
+		appendStringInfoString(&query, "SELECT * ");
+		if (!emitRowLocation)
+			appendStringInfoString(&query,
+								   "EXCLUDE(" INTERNAL_FILENAME_COLUMN_NAME ", file_row_number) ");
+		appendStringInfoString(&query, "FROM (");
+	}
+
 	AppendEqualityReadGroups(&query, groups, 0, list_length(groups),
-							 positionDeletePaths, compression, tupleDesc,
-							 options, schema, columnNameSchema,
-							 readFlags & ~READ_DATA_TRANSMIT);
+							 compression, tupleDesc, options, schema,
+							 columnNameSchema, groupFlags);
+
+	if (positionDeletePaths != NIL)
+		appendStringInfo(&query, ") WHERE %s",
+						 PositionDeleteFilter(positionDeletePaths,
+											  positionDeleteRowCount));
 
 	if ((readFlags & READ_DATA_TRANSMIT) != 0)
 		return psprintf("TRANSMIT SELECT * FROM (%s)", query.data);
@@ -844,7 +864,7 @@ EqualityDeleteReadQuery(List *groups, List *positionDeletePaths,
  */
 static void
 AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
-						 List *positionDeletePaths, CopyDataCompression compression,
+						 CopyDataCompression compression,
 						 TupleDesc tupleDesc, List *options, DataFileSchema * schema,
 						 DataFileSchema * columnNameSchema, int readFlags)
 {
@@ -855,11 +875,11 @@ AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
 
 		appendStringInfoChar(command, '(');
 		AppendEqualityReadGroups(command, groups, start, leftCount,
-								 positionDeletePaths, compression, tupleDesc,
+								 compression, tupleDesc,
 								 options, schema, columnNameSchema, readFlags);
 		appendStringInfoString(command, ") UNION ALL (");
 		AppendEqualityReadGroups(command, groups, start + leftCount, count - leftCount,
-								 positionDeletePaths, compression, tupleDesc,
+								 compression, tupleDesc,
 								 options, schema, columnNameSchema, readFlags);
 		appendStringInfoChar(command, ')');
 		return;
@@ -870,8 +890,7 @@ AppendEqualityReadGroups(StringInfo command, List *groups, int start, int count,
 	List	   *paths = GetFileScanPathList(group->fileScans, &stats.sourceRowCount, false);
 
 	appendStringInfoString(command,
-						   ReadDataSourceQuery(paths, positionDeletePaths,
-											   group->deleteScans,
+						   ReadDataSourceQuery(paths, NIL, group->deleteScans,
 											   DATA_FORMAT_ICEBERG, compression,
 											   tupleDesc, options, schema,
 											   columnNameSchema,
