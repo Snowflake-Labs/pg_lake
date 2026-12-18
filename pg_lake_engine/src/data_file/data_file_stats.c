@@ -17,6 +17,7 @@
 
 #include "postgres.h"
 #include "catalog/pg_type_d.h"
+#include "mb/pg_wchar.h"
 
 #include "executor/executor.h"
 #include "pg_lake/data_file/data_files.h"
@@ -761,12 +762,16 @@ ApplyColumnStatsModeForType(ColumnStatsConfig columnStatsConfig,
 static char *
 TruncateStatsMinForText(char *lowerBound, size_t truncateLen)
 {
-	if (strlen(lowerBound) <= truncateLen)
+	size_t		byteLen = strlen(lowerBound);
+
+	if (byteLen <= truncateLen)
 	{
 		return lowerBound;
 	}
 
-	lowerBound[truncateLen] = '\0';
+	int			clipLen = pg_mbcharcliplen(lowerBound, (int) byteLen, (int) truncateLen);
+
+	lowerBound[clipLen] = '\0';
 
 	return lowerBound;
 }
@@ -778,24 +783,69 @@ TruncateStatsMinForText(char *lowerBound, size_t truncateLen)
 static char *
 TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 {
-	if (strlen(upperBound) <= truncateLen)
+	size_t		byteLen = strlen(upperBound);
+
+	if (byteLen <= truncateLen)
 	{
 		return upperBound;
 	}
 
-	upperBound[truncateLen] = '\0';
+	int			clipLen = pg_mbcharcliplen(upperBound, (int) byteLen, (int) truncateLen);
+
+	if (GetDatabaseEncoding() == PG_UTF8)
+	{
+		int			lastIncPos = -1;
+		pg_wchar	lastIncCp = 0;
+		int			pos = 0;
+
+		while (pos < clipLen)
+		{
+			int			charLen = pg_mblen(upperBound + pos);
+			pg_wchar	cp = utf8_to_unicode((const unsigned char *) (upperBound + pos));
+
+			if (cp < 0x10FFFF)
+			{
+				lastIncPos = pos;
+				lastIncCp = cp;
+			}
+
+			pos += charLen;
+		}
+
+		if (lastIncPos < 0)
+		{
+			return NULL;
+		}
+
+		pg_wchar	nextCp = lastIncCp + 1;
+
+		if (nextCp >= 0xD800 && nextCp <= 0xDFFF)
+		{
+			nextCp = 0xE000;
+		}
+
+		char	   *result = palloc(lastIncPos + 4 + 1);
+
+		memcpy(result, upperBound, lastIncPos);
+		unicode_to_utf8(nextCp, (unsigned char *) (result + lastIncPos));
+		result[lastIncPos + pg_mblen(result + lastIncPos)] = '\0';
+
+		return result;
+	}
+
+	upperBound[clipLen] = '\0';
 
 	/*
 	 * increment the last byte of the upper bound, which does not overflow. If
 	 * not found, return null.
 	 */
-	for (int i = truncateLen - 1; i >= 0; i--)
+	for (int i = clipLen - 1; i >= 0; i--)
 	{
 		/* check if overflows max ascii char */
-		/* todo: how to handle utf8 or different encoding? */
-		if (upperBound[i] != INT8_MAX)
+		if ((unsigned char) upperBound[i] < 0x7F)
 		{
 			upperBound[i]++;
+			upperBound[i + 1] = '\0';
 			return upperBound;
 		}
 	}

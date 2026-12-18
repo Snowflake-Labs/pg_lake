@@ -369,7 +369,7 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         pg_conn,
     )
 
-    text_val = chr(127) * 17
+    text_val = chr(0x10FFFF) * 17
     binary_val = "\\x" + ("FF" * 17)
 
     # insert data
@@ -386,7 +386,7 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         pg_conn,
     )
     assert result == [
-        [1, "\x7f\x7f\x7f", None],
+        [1, chr(0x10FFFF) * 3, None],
         # [2, "\\xffffff", None]
     ]
 
@@ -400,8 +400,8 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         "TRUNCATE test_create_iceberg_table_truncated_stats_with_overflow;", pg_conn
     )
 
-    # last byte overflows but previous does not
-    text_val = chr(126) * 2 + chr(127) * 15
+    # last character overflows but previous does not
+    text_val = chr(126) * 2 + chr(0x10FFFF) * 15
     binary_val = "\\x" + ("FE" * 2) + "FF" * 15
 
     run_command(
@@ -416,13 +416,13 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         pg_conn,
     )
     assert result == [
-        [1, "~~\x7f", "~\x7f\x7f"],
+        [1, "~~" + chr(0x10FFFF), "~\x7f"],
         # [2, "\\xfefeff", "\\xfeffff"],
     ]
 
     assert (
         len(result[0][1]) == 3
-        and len(result[0][2]) == 3
+        and len(result[0][2]) == 2
         # and len(bytes.fromhex(result[1][1].strip("\\x"))) == 3
         # and len(bytes.fromhex(result[1][2].strip("\\x"))) == 3
     )
@@ -842,4 +842,32 @@ def stats_catalog_permission(app_user, superuser_conn, extension, s3):
         f"REVOKE SELECT ON lake_table.data_file_column_stats FROM {app_user};",
         superuser_conn,
     )
-    superuser_conn.commit()
+
+
+def test_create_iceberg_table_truncated_stats_utf8(
+    pg_conn, extension, app_user, s3, with_default_location, stats_catalog_permission
+):
+    run_command(
+        """
+        CREATE TABLE test_create_iceberg_table_truncated_stats_utf8 (a text)
+        USING iceberg WITH (column_stats_mode = 'truncate(4)');
+        """,
+        pg_conn,
+    )
+
+    # 2-byte UTF-8 characters (U+00FF = ÿ, 0xc3 0xbf); incrementing U+00FF yields U+0100 (Ā)
+    text_val = "\u00ff" * 10
+    run_command(
+        f"INSERT INTO test_create_iceberg_table_truncated_stats_utf8 VALUES ('{text_val}');",
+        pg_conn,
+    )
+
+    result = run_query(
+        "SELECT lower_bound, upper_bound FROM lake_table.data_file_column_stats WHERE table_name = 'test_create_iceberg_table_truncated_stats_utf8'::regclass",
+        pg_conn,
+    )
+    assert result == [["\u00ff" * 4, "\u00ff" * 3 + "\u0100"]]
+
+    # Verify ANALYZE succeeds on the stored stats without invalid UTF-8
+    run_command("ANALYZE lake_table.data_file_column_stats;", pg_conn)
+    pg_conn.rollback()
