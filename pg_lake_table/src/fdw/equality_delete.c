@@ -811,16 +811,18 @@ PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata, List *dataFiles,
 }
 
 /*
- * EqualityReadGroupsForFileScans returns the read groups with one more group,
- * without equality deletes, for the file scans that are in no group, such as
- * the files the transaction added after the groups were planned. A scan with
- * equality deletes reads only the groups, so a file in no group would
- * otherwise be skipped. The given list is not modified.
+ * EqualityReadGroupsCoverFileScans returns whether each of the file scans is
+ * in exactly one of the read groups. A scan with equality deletes reads only
+ * the groups, so a file scan in no group would be skipped, and putting it in
+ * a group without deletes could bring back rows its equality deletes
+ * removed. Callers that add file scans after planning must add a group for
+ * them too.
  */
-List *
-EqualityReadGroupsForFileScans(List *groups, List *fileScans)
+bool
+EqualityReadGroupsCoverFileScans(List *groups, List *fileScans)
 {
 	HASHCTL		hashInfo = {0};
+	int			groupedCount = 0;
 
 	hashInfo.keysize = sizeof(PgLakeFileScan *);
 	hashInfo.entrysize = sizeof(PgLakeFileScan *);
@@ -832,28 +834,23 @@ EqualityReadGroupsForFileScans(List *groups, List *fileScans)
 	foreach_ptr(PgLakeEqualityDeleteReadGroup, group, groups)
 	{
 		foreach_ptr(PgLakeFileScan, fileScan, group->fileScans)
+		{
 			hash_search(groupedScans, &fileScan, HASH_ENTER, NULL);
+			groupedCount++;
+		}
 	}
 
-	List	   *ungroupedScans = NIL;
+	bool		covered = groupedCount == list_length(fileScans);
 
 	foreach_ptr(PgLakeFileScan, fileScan, fileScans)
 	{
 		if (!hash_search(groupedScans, &fileScan, HASH_FIND, NULL))
-			ungroupedScans = lappend(ungroupedScans, fileScan);
+			covered = false;
 	}
 
 	hash_destroy(groupedScans);
 
-	if (ungroupedScans == NIL)
-		return groups;
-
-	PgLakeEqualityDeleteReadGroup *ungroupedGroup =
-		palloc0(sizeof(PgLakeEqualityDeleteReadGroup));
-
-	ungroupedGroup->fileScans = ungroupedScans;
-
-	return lappend(list_copy(groups), ungroupedGroup);
+	return covered;
 }
 
 /*
