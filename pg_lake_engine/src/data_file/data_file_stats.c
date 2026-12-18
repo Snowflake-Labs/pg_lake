@@ -763,14 +763,14 @@ static char *
 TruncateStatsMinForText(char *lowerBound, size_t truncateLen)
 {
 	size_t		byteLen = strlen(lowerBound);
+	int			clipLen;
 
 	if (byteLen <= truncateLen)
 	{
 		return lowerBound;
 	}
 
-	int			clipLen = pg_mbcharcliplen(lowerBound, (int) byteLen, (int) truncateLen);
-
+	clipLen = pg_mbcharcliplen(lowerBound, (int) byteLen, (int) truncateLen);
 	lowerBound[clipLen] = '\0';
 
 	return lowerBound;
@@ -784,13 +784,14 @@ static char *
 TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 {
 	size_t		byteLen = strlen(upperBound);
+	int			clipLen;
 
 	if (byteLen <= truncateLen)
 	{
 		return upperBound;
 	}
 
-	int			clipLen = pg_mbcharcliplen(upperBound, (int) byteLen, (int) truncateLen);
+	clipLen = pg_mbcharcliplen(upperBound, (int) byteLen, (int) truncateLen);
 
 	/*
 	 * Text has a single, database-wide encoding (collations do not change
@@ -800,21 +801,22 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 	if (GetDatabaseEncoding() == PG_UTF8)
 	{
 		int			lastIncPos = -1;
-		pg_wchar	lastIncCp = 0;
+		pg_wchar	lastIncCodePoint = 0;
+		pg_wchar	nextCodePoint;
 		int			pos = 0;
+		char	   *result;
 
 		while (pos < clipLen)
 		{
-			int			charLen = pg_mblen(upperBound + pos);
-			pg_wchar	cp = utf8_to_unicode((const unsigned char *) (upperBound + pos));
+			pg_wchar	codePoint = utf8_to_unicode((const unsigned char *) (upperBound + pos));
 
-			if (cp < 0x10FFFF)
+			if (codePoint < 0x10FFFF)
 			{
 				lastIncPos = pos;
-				lastIncCp = cp;
+				lastIncCodePoint = codePoint;
 			}
 
-			pos += charLen;
+			pos += pg_mblen(upperBound + pos);
 		}
 
 		if (lastIncPos < 0)
@@ -822,18 +824,17 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 			return NULL;
 		}
 
-		pg_wchar	nextCp = lastIncCp + 1;
-
-		if (nextCp >= 0xD800 && nextCp <= 0xDFFF)
+		/* skip UTF-16 surrogates, which are not valid in UTF-8 */
+		nextCodePoint = lastIncCodePoint + 1;
+		if (nextCodePoint >= 0xD800 && nextCodePoint <= 0xDFFF)
 		{
-			nextCp = 0xE000;
+			nextCodePoint = 0xE000;
 		}
 
-		char	   *result = palloc(lastIncPos + 4 + 1);
-
+		result = palloc(lastIncPos + MAX_MULTIBYTE_CHAR_LEN + 1);
 		memcpy(result, upperBound, lastIncPos);
-		unicode_to_utf8(nextCp, (unsigned char *) (result + lastIncPos));
-		result[lastIncPos + pg_mblen(result + lastIncPos)] = '\0';
+		unicode_to_utf8(nextCodePoint, (unsigned char *) (result + lastIncPos));
+		result[lastIncPos + unicode_utf8len(nextCodePoint)] = '\0';
 
 		return result;
 	}
@@ -849,7 +850,6 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 	 */
 	for (int i = clipLen - 1; i >= 0; i--)
 	{
-		/* check if overflows max ascii char */
 		if ((unsigned char) upperBound[i] < 0x7F)
 		{
 			upperBound[i]++;

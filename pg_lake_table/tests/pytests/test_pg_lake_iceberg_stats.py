@@ -415,6 +415,8 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         "SELECT field_id, lower_bound, upper_bound FROM lake_table.data_file_column_stats where table_name = 'test_create_iceberg_table_truncated_stats_with_overflow'::regclass order by field_id",
         pg_conn,
     )
+    # "~~" + U+10FFFF cannot be incremented at its last char, so the
+    # second "~" is bumped to "\x7f" (DEL) and the rest dropped
     assert result == [
         [1, "~~" + chr(0x10FFFF), "~\x7f"],
         # [2, "\\xfefeff", "\\xfeffff"],
@@ -842,32 +844,71 @@ def stats_catalog_permission(app_user, superuser_conn, extension, s3):
         f"REVOKE SELECT ON lake_table.data_file_column_stats FROM {app_user};",
         superuser_conn,
     )
+    superuser_conn.commit()
 
 
+@pytest.mark.parametrize("column_type", ["text", "varchar", "bpchar"])
+@pytest.mark.parametrize(
+    "truncate_len,value,expected_lower,expected_upper",
+    [
+        # 2-byte chars: U+00FF -> U+0100
+        (4, "\u00ff" * 10, "\u00ff" * 4, "\u00ff" * 3 + "\u0100"),
+        # 3-byte chars: U+20AC -> U+20AD
+        (2, "\u20ac" * 3, "\u20ac" * 2, "\u20ac\u20ad"),
+        # 4-byte chars: U+1F600 -> U+1F601
+        (2, "\U0001f600" * 3, "\U0001f600" * 2, "\U0001f600\U0001f601"),
+        # incrementing U+D7FF skips the surrogate range
+        (2, "a" + "\ud7ff" * 3, "a\ud7ff", "a\ue000"),
+        # U+10FFFF cannot be incremented, so the previous char is
+        (2, "a" + "\U0010ffff" * 3, "a\U0010ffff", "b"),
+        # nothing can be incremented: no upper bound
+        (2, "\U0010ffff" * 3, "\U0010ffff" * 2, None),
+    ],
+)
 def test_create_iceberg_table_truncated_stats_utf8(
-    pg_conn, extension, app_user, s3, with_default_location, stats_catalog_permission
+    pg_conn,
+    extension,
+    app_user,
+    s3,
+    with_default_location,
+    stats_catalog_permission,
+    column_type,
+    truncate_len,
+    value,
+    expected_lower,
+    expected_upper,
 ):
     run_command(
-        """
-        CREATE TABLE test_create_iceberg_table_truncated_stats_utf8 (a text)
-        USING iceberg WITH (column_stats_mode = 'truncate(4)');
+        f"""
+        CREATE TABLE test_truncated_stats_utf8 (a {column_type})
+        USING iceberg WITH (column_stats_mode = 'truncate({truncate_len})');
         """,
         pg_conn,
     )
+    run_command(f"INSERT INTO test_truncated_stats_utf8 VALUES ('{value}');", pg_conn)
 
-    # 2-byte UTF-8 characters (U+00FF = ÿ, 0xc3 0xbf); incrementing U+00FF yields U+0100 (Ā)
-    text_val = "\u00ff" * 10
-    run_command(
-        f"INSERT INTO test_create_iceberg_table_truncated_stats_utf8 VALUES ('{text_val}');",
-        pg_conn,
-    )
-
+    # compare raw bytes, since invalid UTF-8 would not round-trip through text
     result = run_query(
-        "SELECT lower_bound, upper_bound FROM lake_table.data_file_column_stats WHERE table_name = 'test_create_iceberg_table_truncated_stats_utf8'::regclass",
+        """
+        SELECT lower_bound::bytea, upper_bound::bytea
+        FROM lake_table.data_file_column_stats
+        WHERE table_name = 'test_truncated_stats_utf8'::regclass
+        """,
         pg_conn,
     )
-    assert result == [["\u00ff" * 4, "\u00ff" * 3 + "\u0100"]]
+    assert len(result) == 1
+    lower, upper = result[0]
+    assert bytes(lower) == expected_lower.encode("utf-8")
+    if expected_upper is None:
+        assert upper is None
+    else:
+        assert bytes(upper) == expected_upper.encode("utf-8")
 
-    # Verify ANALYZE succeeds on the stored stats without invalid UTF-8
-    run_command("ANALYZE lake_table.data_file_column_stats;", pg_conn)
+    # the bounds must still prune correctly
+    result = run_query(
+        f"SELECT count(*) FROM test_truncated_stats_utf8 WHERE a = '{value}'::{column_type}",
+        pg_conn,
+    )
+    assert result == [[1]]
+
     pg_conn.rollback()
