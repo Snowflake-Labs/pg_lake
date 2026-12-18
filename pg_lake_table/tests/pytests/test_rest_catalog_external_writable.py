@@ -1742,6 +1742,81 @@ def test_single_table_commit_second_table_rejected(single_commit_tables):
         assert catalog_rows(table) == [(1, "spark-1")]
 
 
+def test_single_table_commit_managed_tables(
+    superuser_conn, rest_catalog, set_polaris_gucs, installcheck
+):
+    """Managed tables of a catalog without multi-table commits are published
+    to the table's own endpoint, one table per transaction."""
+    if installcheck:
+        pytest.skip("needs the test Polaris server")
+
+    server = "single_commit_managed"
+    names = ["single_managed_a", "single_managed_b"]
+    pg_a, pg_b = [f'"{NAMESPACE}".{name}' for name in names]
+
+    proxy, handler = start_recording_proxy()
+    conn = autocommit_conn()
+
+    def published_ids(name):
+        table = rest_catalog.load_table(f"{NAMESPACE}.{name}")
+        return sorted(row["id"] for row in table.scan().to_arrow().to_pylist())
+
+    try:
+        create_proxy_server(
+            superuser_conn,
+            server,
+            proxy,
+            f""", managed 'true', multi_table_commit 'false',
+                  location_prefix 's3://{TEST_BUCKET}'""",
+        )
+        for pg_name in [pg_a, pg_b]:
+            run_command(
+                f"CREATE TABLE {pg_name} (id bigint) USING iceberg WITH (catalog='{server}')",
+                conn,
+            )
+        handler.commits.clear()
+
+        run_command(f"INSERT INTO {pg_a} VALUES (1)", conn)
+        assert len(handler.commits) == 1
+        assert handler.commits[0].endswith(f"/namespaces/{NAMESPACE}/tables/{names[0]}")
+        assert published_ids(names[0]) == [1]
+
+        # a second table is refused before it writes any file
+        run_command("BEGIN", conn)
+        run_command(f"INSERT INTO {pg_a} VALUES (2)", conn)
+        with pytest.raises(
+            psycopg2.errors.FeatureNotSupported, match="in one transaction"
+        ) as error:
+            run_command(f"INSERT INTO {pg_b} VALUES (2)", conn)
+        assert "commits one table per transaction" in str(error.value)
+        run_command("ROLLBACK", conn)
+
+        # rolling back to a savepoint forgets the first table
+        run_command("BEGIN", conn)
+        run_command("SAVEPOINT s", conn)
+        run_command(f"INSERT INTO {pg_a} VALUES (3)", conn)
+        run_command("ROLLBACK TO SAVEPOINT s", conn)
+        run_command(f"INSERT INTO {pg_b} VALUES (3)", conn)
+        run_command("COMMIT", conn)
+
+        assert len(handler.commits) == 2
+        assert handler.commits[1].endswith(f"/namespaces/{NAMESPACE}/tables/{names[1]}")
+        assert published_ids(names[0]) == [1]
+        assert published_ids(names[1]) == [3]
+        assert run_query(f"SELECT id FROM {pg_a}", conn) == [[1]]
+    finally:
+        for pg_name in [pg_a, pg_b]:
+            run_command(f"DROP TABLE IF EXISTS {pg_name}", conn)
+        conn.close()
+        superuser_conn.rollback()
+        run_command(f"DROP SERVER IF EXISTS {server} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        proxy.shutdown()
+        for name in names:
+            if rest_catalog.table_exists(f"{NAMESPACE}.{name}"):
+                rest_catalog.drop_table(f"{NAMESPACE}.{name}")
+
+
 def test_create_table_in_catalog_rejected(
     pg_conn, rest_catalog, set_polaris_gucs, installcheck
 ):
