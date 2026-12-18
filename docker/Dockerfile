@@ -156,8 +156,14 @@ RUN if [ "$BASE_IMAGE_OS" = "debian" ]; then \
         python3.11 -m pip install pre-commit="=4.3.0" --break-system-packages; \
     fi
 
-# Install azurite
-RUN npm install -g azurite
+# Install azurite. sax 2.x (pulled in through xml2js) uses the global
+# WritableStream, which needs Node.js 18, but AlmaLinux 9 ships Node.js 16.
+# npm ignores overrides for global installs, so install azurite as a
+# project under /opt/azurite and link its binary onto the PATH.
+RUN mkdir -p /opt/azurite && cd /opt/azurite && \
+    echo '{"private": true, "overrides": {"sax": "^1"}}' > package.json && \
+    npm install azurite && \
+    ln -s /opt/azurite/node_modules/.bin/azurite /usr/local/bin/azurite
 
 # Create the postgres user with UID 1001 (needed for permission to checkout in GitHub Actions)
 RUN useradd -u 1001 -m -s /bin/bash postgres
