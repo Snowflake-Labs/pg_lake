@@ -792,6 +792,11 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 
 	int			clipLen = pg_mbcharcliplen(upperBound, (int) byteLen, (int) truncateLen);
 
+	/*
+	 * Text has a single, database-wide encoding (collations do not change
+	 * it). UTF-8 gets a code point increment so that non-ASCII prefixes still
+	 * produce a tight bound.
+	 */
 	if (GetDatabaseEncoding() == PG_UTF8)
 	{
 		int			lastIncPos = -1;
@@ -836,8 +841,11 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 	upperBound[clipLen] = '\0';
 
 	/*
-	 * increment the last byte of the upper bound, which does not overflow. If
-	 * not found, return null.
+	 * Other encodings: increment the last ASCII byte below 0x7F and drop
+	 * everything after it. In server encodings every byte of a multi-byte
+	 * character has the high bit set, so such a byte is always a whole
+	 * character and the result stays valid. If there is none (e.g. only
+	 * multi-byte characters), return NULL to omit the upper bound.
 	 */
 	for (int i = clipLen - 1; i >= 0; i--)
 	{
