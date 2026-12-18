@@ -834,7 +834,7 @@ TruncateStatsMaxForText(char *upperBound, size_t truncateLen)
 		result = palloc(lastIncPos + MAX_MULTIBYTE_CHAR_LEN + 1);
 		memcpy(result, upperBound, lastIncPos);
 		unicode_to_utf8(nextCodePoint, (unsigned char *) (result + lastIncPos));
-		result[lastIncPos + unicode_utf8len(nextCodePoint)] = '\0';
+		result[lastIncPos + pg_mblen(result + lastIncPos)] = '\0';
 
 		return result;
 	}
