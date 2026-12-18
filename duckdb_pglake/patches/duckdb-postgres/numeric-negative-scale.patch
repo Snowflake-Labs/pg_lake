@@ -1,8 +1,8 @@
 diff --git a/src/postgres_utils.cpp b/src/postgres_utils.cpp
-index 9edeff3..f9c832d 100644
+index dd1f98e..f627ddc 100644
 --- a/src/postgres_utils.cpp
 +++ b/src/postgres_utils.cpp
-@@ -240,9 +240,19 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
+@@ -315,9 +315,19 @@ LogicalType PostgresUtils::TypeToLogicalType(optional_ptr<PostgresTransaction> t
  	} else if (pgtypename == "float8") {
  		return LogicalType::DOUBLE;
  	} else if (pgtypename == "numeric") {
@@ -22,6 +22,6 @@ index 9edeff3..f9c832d 100644
 +			scale = 0;
 +		}
 +		if (type_info.type_modifier == -1 || width > 38) {
- 			// fallback to double
- 			postgres_type.info = PostgresTypeAnnotation::NUMERIC_AS_DOUBLE;
- 			return LogicalType::DOUBLE;
+ 			if (type_config.numeric_as_varchar) {
+ 				postgres_type.info = PostgresTypeAnnotation::CAST_TO_VARCHAR;
+ 				return LogicalType::VARCHAR;

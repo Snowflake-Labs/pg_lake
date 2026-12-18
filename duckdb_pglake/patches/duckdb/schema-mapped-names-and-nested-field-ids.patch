@@ -1,0 +1,385 @@
+diff --git a/src/common/multi_file/multi_file_column_mapper.cpp b/src/common/multi_file/multi_file_column_mapper.cpp
+index f1f422440a8..1c986e18d84 100644
+--- a/src/common/multi_file/multi_file_column_mapper.cpp
++++ b/src/common/multi_file/multi_file_column_mapper.cpp
+@@ -577,6 +577,54 @@ static ColumnMapResult MapColumnStruct(ClientContext &context, const MultiFileCo
+ 	return result;
+ }
+ 
++//! How a file's column nests its fields, matched by field id, compared with the schema's column. Iceberg cannot change
++//! how a field nests, but pg_lake writes a clamped multidimensional array as a list of lists into a list column, whose
++//! values are all NULL; such a list is cast as a whole, as a column without nested field ids is.
++enum class NestingComparison : uint8_t { MATCHES, LIST_FOR_SCALAR, DIFFERS };
++
++static NestingComparison CompareNesting(const MultiFileColumnDefinition &global_column,
++                                        const MultiFileColumnDefinition &local_column) {
++	if (global_column.children.empty()) {
++		if (global_column.type.IsNested() || !local_column.type.IsNested()) {
++			return NestingComparison::MATCHES;
++		}
++		return local_column.type.id() == LogicalTypeId::LIST ? NestingComparison::LIST_FOR_SCALAR
++		                                                     : NestingComparison::DIFFERS;
++	}
++	if (local_column.type.id() != global_column.type.id()) {
++		return NestingComparison::DIFFERS;
++	}
++	auto result = NestingComparison::MATCHES;
++	auto compare_child = [&result](const MultiFileColumnDefinition &global_child,
++	                               const vector<MultiFileColumnDefinition> &local_children) {
++		for (auto &local_child : local_children) {
++			if (!local_child.identifier.IsNull() && !global_child.identifier.IsNull() &&
++			    local_child.identifier == global_child.identifier) {
++				result = MaxValue(result, CompareNesting(global_child, local_child));
++				return;
++			}
++		}
++	};
++	switch (global_column.type.id()) {
++	case LogicalTypeId::STRUCT:
++	case LogicalTypeId::LIST:
++		for (auto &global_child : global_column.children) {
++			compare_child(global_child, local_column.children);
++		}
++		return result;
++	case LogicalTypeId::MAP:
++		if (local_column.children.size() != 1) {
++			return NestingComparison::DIFFERS;
++		}
++		for (auto &global_child : global_column.children) {
++			compare_child(global_child, local_column.children[0].children);
++		}
++		return result;
++	default:
++		return result;
++	}
++}
++
+ static ColumnMapResult MapColumn(ClientContext &context, const MultiFileColumnDefinition &global_column,
+                                  const ColumnIndex &global_index,
+                                  const vector<MultiFileColumnDefinition> &local_columns, const ColumnMapper &mapper,
+@@ -602,7 +650,8 @@ static ColumnMapResult MapColumn(ClientContext &context, const MultiFileColumnDe
+ 	}
+ 	auto mapping_idx = is_root ? top_level_index : local_idx;
+ 	auto mapping = make_uniq<MultiFileIndexMapping>(mapping_idx);
+-	if (global_column.children.empty() || !local_column.type.IsNested()) {
++	if (global_column.children.empty() || !local_column.type.IsNested() ||
++	    CompareNesting(global_column, local_column) != NestingComparison::MATCHES) {
+ 		// Map directly when no child remapping is needed or the source requires a scalar cast.
+ 		result.column_map = Value(local_column.name);
+ 		result.column_index = make_uniq<ColumnIndex>(global_index.RemapRootIndex(local_idx.GetIndex()));
+@@ -926,6 +975,15 @@ ResultColumnMapping MultiFileColumnMapper::CreateColumnMappingByMapper(const Col
+ 		}
+ 
+ 		const auto &global_column = *global_column_p;
++		if (!global_column.children.empty()) {
++			auto entry = mapper.Find(global_column);
++			if (entry.IsValid() &&
++			    CompareNesting(global_column, local_columns[entry.GetIndex()]) == NestingComparison::DIFFERS) {
++				throw InvalidInputException("Failed to read file \"%s\": it nests the fields of column \"%s\" differently "
++				                            "from the table's schema",
++				                            reader.GetFileName(), global_column.name.GetIdentifierName());
++			}
++		}
+ 		if (reader.UseCastMap()) {
+ 			// reader is responsible for converting types - perform a top-level match only
+ 			auto entry = mapper.Find(global_column);
+diff --git a/src/common/multi_file/multi_file_reader.cpp b/src/common/multi_file/multi_file_reader.cpp
+index df583011194..a8fcf04f788 100644
+--- a/src/common/multi_file/multi_file_reader.cpp
++++ b/src/common/multi_file/multi_file_reader.cpp
+@@ -258,6 +258,72 @@ shared_ptr<MultiFileList> MultiFileReader::CreateFileList(ClientContext &context
+ 	return CreateFileList(context, ParseFileList(input), glob_input);
+ }
+ 
++//! The type of the "nested" field of a schema column: the fields nested in the column, each under the field id of its
++//! parent - a struct field by its name, a list element as "element", and a map key and value as "key" and "value"
++static LogicalType SchemaNestedFieldsType() {
++	return LogicalType::LIST(LogicalType::STRUCT({{"parent_id", LogicalType::INTEGER},
++	                                              {"field_id", LogicalType::INTEGER},
++	                                              {"name", LogicalType::VARCHAR},
++	                                              {"names", LogicalType::LIST(LogicalType::VARCHAR)}}));
++}
++
++struct SchemaNestedField {
++	int32_t parent_id;
++	int32_t field_id;
++	string name;
++	vector<string> names;
++};
++
++static vector<string> SchemaMappedNames(const Value &names) {
++	vector<string> result;
++	if (names.IsNull()) {
++		return result;
++	}
++	for (auto &name : ListValue::GetChildren(names)) {
++		if (!name.IsNull()) {
++			result.push_back(StringValue::Get(name));
++		}
++	}
++	return result;
++}
++
++//! Gives a column of the schema option the nested fields of its type, with their field ids, so that the fields of
++//! each file are matched by field id at every level rather than cast by name
++static void AddNestedFieldIds(MultiFileColumnDefinition &column, const vector<SchemaNestedField> &nested) {
++	auto parent_id = column.GetIdentifierFieldId();
++	auto add_child = [&](const string &name, const LogicalType &type, const string &position) {
++		for (auto &field : nested) {
++			if (field.parent_id == parent_id && field.name == position) {
++				MultiFileColumnDefinition child(name, type);
++				child.identifier = Value::INTEGER(field.field_id);
++				child.default_expression = ConstantExpression::FromValue(Value(type));
++				AddNestedFieldIds(child, nested);
++				column.children.push_back(std::move(child));
++				return;
++			}
++		}
++		throw InvalidInputException("'schema' has no field id for \"%s\" in the field with id %d", position,
++		                            parent_id);
++	};
++	switch (column.type.id()) {
++	case LogicalTypeId::STRUCT:
++		for (auto &child : StructType::GetChildTypes(column.type)) {
++			auto child_name = child.first.GetIdentifierName();
++			add_child(child_name, child.second, child_name);
++		}
++		break;
++	case LogicalTypeId::LIST:
++		add_child("element", ListType::GetChildType(column.type), "element");
++		break;
++	case LogicalTypeId::MAP:
++		add_child("key", MapType::KeyType(column.type), "key");
++		add_child("value", MapType::ValueType(column.type), "value");
++		break;
++	default:
++		break;
++	}
++}
++
+ static void VerifySchemaDefinitionType(const LogicalType &definition_type, bool is_root) {
+ 	if (definition_type.id() != LogicalTypeId::STRUCT) {
+ 		if (is_root) {
+@@ -267,7 +333,7 @@ static void VerifySchemaDefinitionType(const LogicalType &definition_type, bool
+ 		                      definition_type.ToString());
+ 	}
+ 	auto &fields = StructType::GetChildTypes(definition_type);
+-	if (fields.size() != 3 && fields.size() != 4) {
++	if (fields.size() < 3) {
+ 		throw InvalidInputException(
+ 		    "'schema' expects the STRUCT to have 3 or 4 fields, 'name', 'type', 'default_value' and optionally "
+ 		    "'children', not %d",
+@@ -290,8 +356,22 @@ static void VerifySchemaDefinitionType(const LogicalType &definition_type, bool
+ 	if (fields[2].first != "default_value") {
+ 		throw InvalidInputException("'schema' expects the third field of the struct to be called 'default_value'");
+ 	}
+-	if (fields.size() == 4 && fields[3].first != "children") {
+-		throw InvalidInputException("'schema' expects the fourth field of the struct to be called 'children'");
++	// pg_lake: besides 'children', a column can give the names it has in files written without field ids, and the
++	// field ids of the fields nested in it
++	for (idx_t field_idx = 3; field_idx < fields.size(); field_idx++) {
++		auto &field = fields[field_idx];
++		if (field.first == "children") {
++			continue;
++		}
++		if (field.first == "names" && field.second == LogicalType::LIST(LogicalType::VARCHAR)) {
++			continue;
++		}
++		if (field.first == "nested" && field.second == SchemaNestedFieldsType()) {
++			continue;
++		}
++		throw InvalidInputException("'schema' expects an optional field of the struct to be 'children', 'names' of "
++		                            "type VARCHAR[] or 'nested' of type %s",
++		                            SchemaNestedFieldsType().ToString());
+ 	}
+ }
+ 
+@@ -364,9 +444,28 @@ static MultiFileColumnDefinition ParseSchemaDefinition(ClientContext &context, c
+ 		                      result.type.ToString());
+ 	}
+ 	result.default_expression = ConstantExpression::FromValue(*default_value);
+-	if (children.size() > 3 && !children[3].IsNull()) {
+-		result.children = ParseSchemaMap(context, children[3], root_key_type, false);
+-		VerifySchemaChildren(result);
++	auto &fields = StructType::GetChildTypes(column_def.type());
++	for (idx_t field_idx = 3; field_idx < children.size(); field_idx++) {
++		auto &field_name = fields[field_idx].first;
++		auto &child = children[field_idx];
++		if (child.IsNull()) {
++			continue;
++		}
++		if (field_name == "children") {
++			result.children = ParseSchemaMap(context, child, root_key_type, false);
++			VerifySchemaChildren(result);
++		} else if (field_name == "nested" && result.identifier.type().id() == LogicalTypeId::INTEGER &&
++		           result.type.IsNested()) {
++			vector<SchemaNestedField> nested;
++			for (auto &entry : ListValue::GetChildren(child)) {
++				auto &entry_fields = StructValue::GetChildren(entry);
++				nested.push_back({IntegerValue::Get(entry_fields[0]), IntegerValue::Get(entry_fields[1]),
++				                  StringValue::Get(entry_fields[2]), SchemaMappedNames(entry_fields[3])});
++			}
++			if (!nested.empty()) {
++				AddNestedFieldIds(result, nested);
++			}
++		}
+ 	}
+ 	return result;
+ }
+@@ -405,6 +504,134 @@ static vector<MultiFileColumnDefinition> ParseSchemaMap(ClientContext &context,
+ 	return result;
+ }
+ 
++//! The names the schema option's "names" and "nested" fields give the columns and nested fields of files written
++//! without field ids (an Iceberg name mapping), as a LIST of STRUCT(field_id, names). Kept in custom_options, beside
++//! the schema, so that the layout of MultiFileColumnDefinition, which extensions built separately share, does not
++//! change.
++static Value CollectSchemaMappedNames(const Value &schema_value) {
++	auto entry_type =
++	    LogicalType::STRUCT({{"field_id", LogicalType::INTEGER}, {"names", LogicalType::LIST(LogicalType::VARCHAR)}});
++	vector<Value> entries;
++	auto add = [&](const Value &field_id, const Value &names) {
++		if (field_id.IsNull() || names.IsNull() || ListValue::GetChildren(names).empty()) {
++			return;
++		}
++		entries.push_back(Value::STRUCT({{"field_id", field_id.DefaultCastAs(LogicalType::INTEGER)}, {"names", names}}));
++	};
++	if (MapType::KeyType(schema_value.type()).id() != LogicalTypeId::INTEGER) {
++		return Value();
++	}
++	for (auto &entry : ListValue::GetChildren(schema_value)) {
++		auto &map_entry = StructValue::GetChildren(entry);
++		auto &column_def = map_entry[1];
++		auto &fields = StructType::GetChildTypes(column_def.type());
++		auto &children = StructValue::GetChildren(column_def);
++		for (idx_t field_idx = 3; field_idx < children.size(); field_idx++) {
++			if (fields[field_idx].first == "names") {
++				add(map_entry[0], children[field_idx]);
++			} else if (fields[field_idx].first == "nested" && !children[field_idx].IsNull()) {
++				for (auto &nested : ListValue::GetChildren(children[field_idx])) {
++					auto &nested_fields = StructValue::GetChildren(nested);
++					add(nested_fields[1], nested_fields[3]);
++				}
++			}
++		}
++	}
++	if (entries.empty()) {
++		return Value();
++	}
++	return Value::LIST(entry_type, std::move(entries));
++}
++
++using mapped_names_t = unordered_map<int32_t, vector<string>>;
++
++static bool HasMappedName(const mapped_names_t &mapped_names, const MultiFileColumnDefinition &global_column,
++                          const string &name) {
++	if (global_column.identifier.IsNull() || global_column.identifier.type().id() != LogicalTypeId::INTEGER) {
++		return false;
++	}
++	auto entry = mapped_names.find(global_column.GetIdentifierFieldId());
++	return entry != mapped_names.end() &&
++	       std::find(entry->second.begin(), entry->second.end(), name) != entry->second.end();
++}
++
++//! Gives the fields nested in a column of a file written without field ids the ids of the schema's nested fields: a
++//! struct field by one of the names the name mapping gives it, a list element and a map key and value by position
++static void AssignNestedFieldIdsFromMappedNames(MultiFileColumnDefinition &local_column,
++                                                const MultiFileColumnDefinition &global_column,
++                                                const mapped_names_t &mapped_names) {
++	auto assign = [&](MultiFileColumnDefinition &local_child, const MultiFileColumnDefinition &global_child) {
++		if (local_child.identifier.IsNull()) {
++			local_child.identifier = global_child.identifier;
++		}
++		AssignNestedFieldIdsFromMappedNames(local_child, global_child, mapped_names);
++	};
++	if (global_column.children.empty() || local_column.type.id() != global_column.type.id()) {
++		return;
++	}
++	switch (global_column.type.id()) {
++	case LogicalTypeId::STRUCT:
++		for (auto &local_child : local_column.children) {
++			for (auto &global_child : global_column.children) {
++				if (HasMappedName(mapped_names, global_child, local_child.name.GetIdentifierName())) {
++					assign(local_child, global_child);
++					break;
++				}
++			}
++		}
++		break;
++	case LogicalTypeId::LIST:
++		if (local_column.children.size() == 1 && global_column.children.size() == 1) {
++			assign(local_column.children[0], global_column.children[0]);
++		}
++		break;
++	case LogicalTypeId::MAP:
++		if (local_column.children.size() == 1 && local_column.children[0].children.size() == 2 &&
++		    global_column.children.size() == 2) {
++			assign(local_column.children[0].children[0], global_column.children[0]);
++			assign(local_column.children[0].children[1], global_column.children[1]);
++		}
++		break;
++	default:
++		break;
++	}
++}
++
++//! Gives the columns of a file written without field ids the field ids their names map to, as Iceberg readers do with
++//! a table's name mapping. A file with field ids keeps them, mapped names or not.
++static void AssignFieldIdsFromMappedNames(vector<MultiFileColumnDefinition> &local_columns,
++                                          const vector<MultiFileColumnDefinition> &global_columns,
++                                          const Value &schema_mapped_names) {
++	for (auto &column : local_columns) {
++		if (!column.identifier.IsNull() && (column.identifier.type().id() != LogicalTypeId::INTEGER ||
++		                                    column.GetIdentifierFieldId() != MultiFileReader::ORDINAL_FIELD_ID)) {
++			return;
++		}
++	}
++	mapped_names_t mapped_names;
++	for (auto &entry : ListValue::GetChildren(schema_mapped_names)) {
++		auto &fields = StructValue::GetChildren(entry);
++		auto &names = mapped_names[IntegerValue::Get(fields[0])];
++		for (auto &name : ListValue::GetChildren(fields[1])) {
++			if (!name.IsNull()) {
++				names.push_back(StringValue::Get(name));
++			}
++		}
++	}
++	for (auto &local_column : local_columns) {
++		if (!local_column.identifier.IsNull()) {
++			continue;
++		}
++		for (auto &global_column : global_columns) {
++			if (HasMappedName(mapped_names, global_column, local_column.name.GetIdentifierName())) {
++				local_column.identifier = global_column.identifier;
++				AssignNestedFieldIdsFromMappedNames(local_column, global_column, mapped_names);
++				break;
++			}
++		}
++	}
++}
++
+ vector<MultiFileColumnDefinition> MultiFileReader::ParseSchemaOption(ClientContext &context,
+                                                                      const Value &schema_value) {
+ 	if (schema_value.type().id() != LogicalTypeId::MAP) {
+@@ -650,6 +877,10 @@ bool MultiFileReader::ParseOption(const Identifier &key, const Value &val, Multi
+ 		options.SetBoundSchema(val, context);
+ 	} else if (key == "schema") {
+ 		options.schema = ParseSchemaOption(context, val);
++		auto schema_mapped_names = CollectSchemaMappedNames(val);
++		if (!schema_mapped_names.IsNull()) {
++			options.custom_options["schema_mapped_names"] = std::move(schema_mapped_names);
++		}
+ 		if (options.schema.empty()) {
+ 			throw BinderException("'schema' cannot be empty");
+ 		}
+@@ -906,6 +1137,10 @@ void MultiFileReader::FinalizeBind(MultiFileReaderData &reader_data, const Multi
+                                    const vector<ColumnIndex> &global_column_ids, ClientContext &context,
+                                    optional_ptr<MultiFileReaderGlobalState> global_state) {
+ 	// create a map of name -> column index
++	auto schema_mapped_names = file_options.custom_options.find("schema_mapped_names");
++	if (schema_mapped_names != file_options.custom_options.end()) {
++		AssignFieldIdsFromMappedNames(reader_data.reader->columns, global_columns, schema_mapped_names->second);
++	}
+ 	auto &local_columns = reader_data.reader->GetColumns();
+ 	auto &filename = reader_data.reader->GetFileName();
+ 	case_insensitive_map_t<idx_t> name_map;

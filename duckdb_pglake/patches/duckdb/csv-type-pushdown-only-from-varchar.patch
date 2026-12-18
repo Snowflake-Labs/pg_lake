@@ -1,0 +1,17 @@
+diff --git a/src/function/table/read_csv.cpp b/src/function/table/read_csv.cpp
+index c0d7ca173a8..2f43889f7d5 100644
+--- a/src/function/table/read_csv.cpp
++++ b/src/function/table/read_csv.cpp
+@@ -176,6 +176,12 @@ static bool PushdownProjectionExpression(ClientContext &context, const TableFunc
+ 	if (bind_data.reader_bind.filename_idx.IsValid() && bind_data.reader_bind.filename_idx.GetIndex() == idx) {
+ 		return false;
+ 	}
++	// pg_lake: reading the column as the target type parses the text of the field as that type, which is what casting
++	// it does only when the column is VARCHAR. A column of another type casts its value, so a TIMESTAMPTZ read as
++	// VARCHAR would lose the time zone it is rendered in, and a DOUBLE read as INTEGER would not round.
++	if (bind_data.types[idx].id() != LogicalTypeId::VARCHAR) {
++		return false;
++	}
+ 	bind_data.types[idx] = target_type;
+ 	bind_data.columns[idx].type = target_type;
+ 	return true;

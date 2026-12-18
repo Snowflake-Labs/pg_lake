@@ -201,22 +201,19 @@ def test_retried_download_starts_clean(flaky_http_server, pgduck_conn):
     assert not stage_path.exists(), f"staging file was left behind: {stage_path}"
 
 
-def test_retried_download_is_not_cached(
+def test_retried_download_on_httplib_starts_clean(
     flaky_http_server, httplib_http_client, pgduck_conn
 ):
-    """A download whose retry succeeded must still match the object.
+    """On the httplib client, a retry replaces the partial attempt too.
 
-    On the httplib client, HTTPUtil::SendRequest retries a request error by
-    re-running the content handler from the start of the body, and the handler
-    appends to an output file that still holds whatever the previous attempt
-    delivered. So a retry that succeeds leaves a partial copy followed by a
-    complete one: longer than the object, with no exception, and reported as
-    success.
-
-    Nothing revalidates a finalized cache entry against object storage, so that
-    entry would be served for every later read of the URL. For an Avro manifest
-    the second copy begins exactly where the reader looks for the next block
-    header, which is the shape that produces the corruption in #550.
+    HTTPUtil::SendRequest retries a request error by re-running the content
+    handler from the start of the body. The download handler starts the output
+    over when a retry's response arrives, so the partial attempt is not kept
+    ahead of the complete one: otherwise the entry would be longer than the
+    object, and nothing revalidates a finalized cache entry against object
+    storage. For an Avro manifest the second copy would begin exactly where the
+    reader looks for the next block header, which is the shape that produces
+    the corruption in #550.
     """
     port, state = flaky_http_server
     url = f"http://127.0.0.1:{port}/flaky.bin"
@@ -226,42 +223,19 @@ def test_retried_download_is_not_cached(
     )
     stage_path = Path(f"{cached_path}.pgl-stage")
 
-    error = run_query(
-        f"CALL pg_lake_cache_file('{url}');", pgduck_conn, raise_error=False
-    )
+    run_command(f"CALL pg_lake_cache_file('{url}');", pgduck_conn)
     pgduck_conn.rollback()
 
     # Guards against the test passing for the wrong reason: the request has to
-    # have been retried, otherwise this is just a plain failed download.
+    # have been retried, otherwise there was no partial attempt to discard.
     assert state["gets"] >= 2, (
         f"the download was not retried ({state['gets']} GET(s)), so the "
-        f"accumulation this test is about never happened"
+        f"retry behaviour this test is about never happened"
     )
 
-    cached_size = cached_path.stat().st_size if cached_path.exists() else None
-    assert isinstance(error, str), (
-        f"a retried download was cached as {cached_size} bytes for a "
-        f"{TRUNCATED_BODY_SIZE}-byte object"
-    )
-    assert not cached_path.exists(), f"over-long download was published: {cached_path}"
-
-    # The rejected download stays staged, which is deliberate: the sweep at the
-    # top of ManageCache reclaims it. Nothing races us for it here -- this suite
-    # talks to pgduck_server directly, so there is no cache worker running, and
-    # unwinding out of CacheFile released the lock the sweep needs.
-    assert stage_path.exists(), (
-        f"expected the rejected download to stay staged for the sweep to "
-        f"reclaim: {stage_path}"
-    )
-
-    # A budget far above the cache contents, so this only exercises the staging
-    # sweep and does not evict anything another test cached.
-    run_command("SELECT count(*) FROM pg_lake_manage_cache(21474836480);", pgduck_conn)
-    pgduck_conn.rollback()
-
-    assert (
-        not stage_path.exists()
-    ), f"sweep did not reclaim the staging file: {stage_path}"
+    assert cached_path.exists(), f"the retried download was not cached: {cached_path}"
+    assert cached_path.read_bytes() == b"x" * TRUNCATED_BODY_SIZE
+    assert not stage_path.exists(), f"staging file was left behind: {stage_path}"
 
 
 @pytest.fixture
