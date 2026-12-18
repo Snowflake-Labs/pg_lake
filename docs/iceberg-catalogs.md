@@ -216,6 +216,7 @@ Catalog servers created before pg_lake 3.8 got `managed 'true'` when the extensi
 | `oauth_endpoint` | server | OAuth2 token endpoint URL, if the catalog does not serve it at `<rest_endpoint>/v1/oauth/tokens`. |
 | `enable_vended_credentials` | server | Ask the catalog for temporary storage credentials instead of using pgduck_server's own. |
 | `managed` | server | Let pg_lake own and maintain the writable tables of this catalog. Without it, every writable table of the catalog is [unmanaged](#write-tables-shared-with-other-engines), for catalogs whose tables pg_lake should never own or maintain. Cannot be removed or set to `false` while the server has managed tables. |
+| `multi_table_commit` | server | Whether the catalog supports committing several tables in one request (`POST /v1/{prefix}/transactions/commit`). Default `true`. When `false`, pg_lake commits each table with its own request, and a transaction can modify only one table of the catalog. The built-in catalog does not commit several tables in one request when it uses `horizon` authentication. |
 | `scope` | server or user mapping | OAuth2 scope. Default `PRINCIPAL_ROLE:ALL`. The user mapping wins if both set it. |
 | `client_id`, `client_secret` | user mapping | OAuth2 client credentials. |
 

@@ -189,6 +189,13 @@ ApplyGUCDefaults(RestCatalogOptions * opts, bool isBuiltin)
 	 * deployment edge with a certificate its owner never asked for.
 	 */
 	opts->authType = isBuiltin ? RestCatalogAuthType : REST_CATALOG_AUTH_TYPE_OAUTH2;
+
+	/*
+	 * Horizon has no multi-table commit.  Only the built-in catalog reaches
+	 * it, and its server options cannot be changed, so the auth type alone
+	 * decides; user-created servers can set the option.
+	 */
+	opts->multiTableCommit = opts->authType != REST_CATALOG_AUTH_TYPE_HORIZON;
 	opts->enableVendedCredentials = RestCatalogEnableVendedCredentials;
 	opts->locationPrefix = defaultLocationPrefix ? pstrdup(defaultLocationPrefix) : NULL;
 }
@@ -559,6 +566,8 @@ CopyRestCatalogOptions(MemoryContext dst, const RestCatalogOptions * src)
 	copy->warehouse = src->warehouse ? pstrdup(src->warehouse) : NULL;
 	copy->authType = src->authType;
 	copy->enableVendedCredentials = src->enableVendedCredentials;
+	copy->managedTables = src->managedTables;
+	copy->multiTableCommit = src->multiTableCommit;
 	copy->isBuiltin = src->isBuiltin;
 
 	MemoryContextSwitchTo(oldctx);

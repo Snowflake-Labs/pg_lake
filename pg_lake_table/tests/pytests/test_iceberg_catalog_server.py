@@ -163,6 +163,7 @@ def test_reject_unknown_server_option(superuser_conn, extension):
         "oauth_endpoint",
         "scope",
         "enable_vended_credentials",
+        "multi_table_commit",
         "location_prefix",
         "catalog_name",
     ]
@@ -220,6 +221,48 @@ def test_reject_invalid_vended_creds(superuser_conn, extension):
         raise_error=False,
     )
     assert err is not None
+    superuser_conn.rollback()
+
+
+def test_multi_table_commit_option(superuser_conn, extension):
+    """multi_table_commit is a boolean server option, not a user mapping one."""
+    run_command(
+        """
+        CREATE SERVER test_mtc TYPE 'rest'
+            FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint 'http://localhost:8181', multi_table_commit 'false')
+        """,
+        superuser_conn,
+    )
+    run_command(
+        "ALTER SERVER test_mtc OPTIONS (SET multi_table_commit 'true')", superuser_conn
+    )
+
+    err = run_command(
+        "ALTER SERVER test_mtc OPTIONS (SET multi_table_commit 'maybe')",
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "multi_table_commit" in str(err)
+    superuser_conn.rollback()
+
+    run_command(
+        """
+        CREATE SERVER test_mtc TYPE 'rest'
+            FOREIGN DATA WRAPPER iceberg_catalog
+            OPTIONS (rest_endpoint 'http://localhost:8181')
+        """,
+        superuser_conn,
+    )
+    err = run_command(
+        """
+        CREATE USER MAPPING FOR PUBLIC SERVER test_mtc
+            OPTIONS (multi_table_commit 'false')
+        """,
+        superuser_conn,
+        raise_error=False,
+    )
+    assert "invalid option" in str(err)
     superuser_conn.rollback()
 
 
@@ -411,6 +454,7 @@ def test_user_mapping_hint_lists_user_mapping_options_only(superuser_conn, exten
         "rest_auth_type",
         "oauth_endpoint",
         "enable_vended_credentials",
+        "multi_table_commit",
         "location_prefix",
         "catalog_name",
     ]

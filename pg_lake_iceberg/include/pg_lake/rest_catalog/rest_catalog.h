@@ -174,6 +174,8 @@ typedef struct RestCatalogOptions
 	int			authType;
 	bool		enableVendedCredentials;
 	bool		managedTables;	/* tables of the server are managed='true' */
+	bool		multiTableCommit;	/* commits go to transactions/commit,
+									 * rather than one table at a time */
 	bool		isBuiltin;		/* the extension-owned built-in server, whose
 								 * endpoint no user can choose; gates every
 								 * deployment-wide credential */

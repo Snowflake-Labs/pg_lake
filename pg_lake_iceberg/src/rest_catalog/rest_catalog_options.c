@@ -111,6 +111,9 @@ static const IcebergCatalogOptionDesc iceberg_catalog_option_descs[] = {
 	{"managed", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, managedTables),
 		0,
 	CATALOG_OPT_CTX_SERVER},
+	{"multi_table_commit", CATALOG_OPT_BOOL, offsetof(RestCatalogOptions, multiTableCommit),
+		0,
+	CATALOG_OPT_CTX_SERVER},
 	{"location_prefix", CATALOG_OPT_LOCATION_PREFIX, offsetof(RestCatalogOptions, locationPrefix),
 		CATALOG_OPT_NONEMPTY | CATALOG_OPT_HAS_SCHEME,
 	CATALOG_OPT_CTX_SERVER},
@@ -282,7 +285,7 @@ ApplyCatalogOptionValue(RestCatalogOptions * opts,
  *   - ForeignServerRelationId:  CREATE SERVER / ALTER SERVER OPTIONS.
  *     Anything non-credential: rest_endpoint, rest_auth_type,
  *     oauth_endpoint, scope, enable_vended_credentials, managed,
- *     location_prefix, catalog_name, warehouse.
+ *     multi_table_commit, location_prefix, catalog_name, warehouse.
  *
  *   - UserMappingRelationId:    CREATE USER MAPPING / ALTER USER MAPPING
  *     OPTIONS.  Per-user credentials: client_id, client_secret, and
