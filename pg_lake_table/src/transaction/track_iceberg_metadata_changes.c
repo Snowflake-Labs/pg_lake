@@ -42,6 +42,7 @@
 #include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "pg_lake/transaction/transaction_hooks.h"
+#include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/injection_points.h"
 #include "pg_lake/json/json_utils.h"
 #include "pg_lake/util/s3_writer_utils.h"
@@ -125,6 +126,7 @@ static int	ComparePartitionSpecsById(const ListCell *a, const ListCell *b);
 
 static char *IdentifierJson(const char *namespaceFlat, const char *tableName);
 static int	GetEffectiveMaxSnapshotAgeInSecs(Oid relationId);
+static void ErrorIfManagedHorizonCatalogTable(Oid relationId);
 
 
 
@@ -1016,9 +1018,55 @@ BindRelationToXactRestCatalog(Oid relationId)
 		GetIcebergCatalogType(relationId) != REST_CATALOG_READ_WRITE)
 		return;
 
+	ErrorIfManagedHorizonCatalogTable(relationId);
+
 	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 	EnsureXactBoundToRestCatalog(relationId);
+}
+
+
+/*
+ * IsManagedHorizonCatalogTable returns whether relationId is a table pg_lake
+ * manages in the built-in REST catalog while that catalog uses horizon
+ * authentication. Such tables come from before the catalog switched to
+ * horizon authentication, since CREATE TABLE makes only unmanaged tables
+ * there. The catalog maintains its tables itself, so pg_lake must neither
+ * publish its own snapshots over the catalog's nor vacuum the table.
+ */
+bool
+IsManagedHorizonCatalogTable(Oid relationId)
+{
+	if (!IsHorizonCatalogServer(PG_LAKE_REST_CATALOG_SERVER_NAME) ||
+		!IsPgLakeIcebergForeignTableById(relationId) ||
+		GetIcebergCatalogType(relationId) != REST_CATALOG_READ_WRITE)
+		return false;
+
+	ForeignTable *foreignTable = GetForeignTable(relationId);
+	char	   *catalog = GetStringOption(foreignTable->options, "catalog", false);
+
+	return IsHorizonCatalogServer(ResolveRelationCatalogServerName(relationId, catalog));
+}
+
+
+/*
+ * ErrorIfManagedHorizonCatalogTable errors if relationId is a table that
+ * IsManagedHorizonCatalogTable says pg_lake must not change.
+ */
+static void
+ErrorIfManagedHorizonCatalogTable(Oid relationId)
+{
+	if (!IsManagedHorizonCatalogTable(relationId))
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot modify managed table \"%s\" of a catalog with horizon "
+					"authentication", get_rel_name(relationId)),
+			 errdetail("The built-in REST catalog uses horizon authentication, and "
+					   "that catalog maintains its tables itself."),
+			 errhint("Copy its rows into a new table of the catalog, and then "
+					 "drop this table.")));
 }
 
 
@@ -1029,6 +1077,9 @@ void
 RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationType,
 							 const char *body)
 {
+	if (operationType != REST_CATALOG_DROP_TABLE)
+		ErrorIfManagedHorizonCatalogTable(relationId);
+
 	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 

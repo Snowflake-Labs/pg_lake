@@ -373,18 +373,40 @@ ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server)
 
 
 /*
+ * IsHorizonCatalogServer returns whether serverName is the built-in REST
+ * catalog server while it uses horizon authentication. That catalog
+ * maintains its tables itself, so pg_lake must not manage any of them. The
+ * built-in server takes its auth type from the GUC alone, since its options
+ * cannot be changed.
+ */
+bool
+IsHorizonCatalogServer(const char *serverName)
+{
+	return serverName != NULL &&
+		RestCatalogAuthType == REST_CATALOG_AUTH_TYPE_HORIZON &&
+		pg_strcasecmp(serverName, PG_LAKE_REST_CATALOG_SERVER_NAME) == 0;
+}
+
+
+/*
  * RestCatalogServerHasUnmanagedTables returns whether catalog names a
  * user-created iceberg_catalog server whose tables all keep their state in
  * the catalog, which is the case unless the server has managed 'true'. The
  * 'snowflake' alias of the built-in REST catalog has only unmanaged tables
- * too, while 'rest' and the other built-in catalogs have managed tables. It
- * reads only the server options, so it needs no credentials.
+ * too, and so does 'rest' while the built-in catalog uses horizon
+ * authentication; otherwise 'rest' and the other built-in catalogs have
+ * managed tables. It reads only the server options, so it needs no
+ * credentials.
  */
 bool
 RestCatalogServerHasUnmanagedTables(const char *catalog)
 {
 	if (catalog == NULL || IsBuiltinCatalogServerName(catalog))
 		return false;
+
+	if (pg_strcasecmp(catalog, REST_CATALOG_NAME) == 0 &&
+		IsHorizonCatalogServer(PG_LAKE_REST_CATALOG_SERVER_NAME))
+		return true;
 
 	ForeignServer *server = NULL;
 

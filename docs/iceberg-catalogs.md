@@ -354,6 +354,22 @@ built-in REST catalog; use `catalog = 'rest'` for tables pg_lake manages:
 CREATE TABLE events () USING iceberg WITH (catalog = 'polaris');
 ```
 
+When `pg_lake_iceberg.rest_catalog_auth_type` is `horizon`, the catalog maintains its tables
+itself, so `catalog = 'rest'` also has only unmanaged tables. A managed table created there
+before the auth type changed cannot be modified, and VACUUM skips it. Its rows may exist only
+in pg_lake, so to keep them, copy them into a new table of the catalog before dropping it.
+With horizon authentication, `catalog_name` and `catalog_namespace` are the Snowflake database
+and schema. Attaching the catalog's table with `managed = false` instead would show the
+catalog's copy, which can be older or empty. The managed table can still be dropped, but the catalog keeps
+its copy of the table if the drop does not reach it.
+
+```sql
+CREATE TABLE events_new USING iceberg
+WITH (catalog = 'rest', catalog_name = 'MY_DB', catalog_namespace = 'MY_SCHEMA')
+AS SELECT * FROM events;
+DROP TABLE events;
+```
+
 When columns are given and the catalog has no such table, pg_lake creates it in the catalog
 first, outside any transaction block. The catalog creates it right away, so an error later in
 the same statement leaves it there. A column type that Iceberg would hand back as another type,

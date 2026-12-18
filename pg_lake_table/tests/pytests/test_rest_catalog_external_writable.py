@@ -2001,6 +2001,88 @@ def test_snowflake_catalog_is_unmanaged(pg_conn, rest_catalog, set_polaris_gucs)
                 rest_catalog.drop_table(f"{NAMESPACE}.{name}")
 
 
+def test_horizon_catalog_has_no_managed_tables(
+    superuser_conn, rest_catalog, set_polaris_gucs
+):
+    """With horizon authentication the built-in catalog maintains its tables
+    itself, so pg_lake neither creates managed tables there nor changes or
+    vacuums the ones from before."""
+    if rest_catalog is None:
+        pytest.skip("needs the test Polaris server")
+
+    pg_name = f'"{NAMESPACE}".horizon_managed'
+    run_command(
+        f"CREATE TABLE {pg_name} (id bigint) USING iceberg WITH (catalog='rest')",
+        superuser_conn,
+    )
+    run_command(f"INSERT INTO {pg_name} VALUES (1)", superuser_conn)
+    superuser_conn.commit()
+
+    try:
+        run_command(
+            "SET pg_lake_iceberg.rest_catalog_auth_type TO 'horizon'", superuser_conn
+        )
+        superuser_conn.commit()
+
+        for catalog in ["rest", "snowflake"]:
+            error = run_command(
+                f"""CREATE TABLE "{NAMESPACE}".horizon_new (id bigint) USING iceberg
+                    WITH (catalog='{catalog}', managed='true')""",
+                superuser_conn,
+                raise_error=False,
+            )
+            assert f'catalog "{catalog}" only has unmanaged tables' in str(error)
+            assert "horizon authentication" in str(error)
+            superuser_conn.rollback()
+
+        # writes to a managed table from before are refused, before any file
+        # is written
+        expected = 'cannot modify managed table "horizon_managed"'
+        for statement in [
+            f"INSERT INTO {pg_name} VALUES (2)",
+            f"INSERT INTO {pg_name} SELECT s FROM generate_series(2, 3) s",
+            f"UPDATE {pg_name} SET id = 2",
+            f"DELETE FROM {pg_name}",
+            f"TRUNCATE {pg_name}",
+        ]:
+            error = run_command(statement, superuser_conn, raise_error=False)
+            assert expected in str(error), statement
+            assert "Copy its rows into a new table" in str(error), statement
+            superuser_conn.rollback()
+
+        # its rows can still be read, to copy them out as the hint says
+        res = run_query(f"SELECT id FROM {pg_name}", superuser_conn)
+        assert res == [[1]]
+
+        with pytest.raises(psycopg2.errors.FeatureNotSupported, match=expected):
+            superuser_conn.cursor().copy_expert(
+                f"COPY {pg_name} FROM STDIN", io.StringIO("2\n")
+            )
+        superuser_conn.rollback()
+
+        # DDL that changes the table metadata, by commit at the latest
+        with pytest.raises(psycopg2.errors.FeatureNotSupported, match=expected):
+            run_command(f"ALTER TABLE {pg_name} ADD COLUMN val text", superuser_conn)
+            superuser_conn.commit()
+        superuser_conn.rollback()
+
+        # it can still be dropped
+        run_command(f"DROP TABLE {pg_name}", superuser_conn)
+        superuser_conn.rollback()
+
+        # VACUUM skips the table
+        superuser_conn.autocommit = True
+        del superuser_conn.notices[:]
+        run_command(f"VACUUM {pg_name}", superuser_conn)
+        assert any("skipping vacuum" in n for n in superuser_conn.notices)
+    finally:
+        superuser_conn.autocommit = False
+        superuser_conn.rollback()
+        run_command("RESET pg_lake_iceberg.rest_catalog_auth_type", superuser_conn)
+        run_command(f"DROP TABLE IF EXISTS {pg_name}", superuser_conn)
+        superuser_conn.commit()
+
+
 def test_upgrade_keeps_catalog_servers_managed(superuser_conn):
     """Updating pg_lake_iceberg from 3.7 adds managed 'true' to the catalog
     servers that have no managed option, so their tables stay managed."""
