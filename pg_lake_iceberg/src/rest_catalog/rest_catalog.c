@@ -98,7 +98,8 @@ ResolveRestCatalogBaseUri(const char *endpoint)
  * Returns a palloc'd string, or NULL when:
  *   - the endpoint is unreachable or returns a non-200 status,
  *   - the body is empty or not JSON, or
- *   - the response carries no string overrides.prefix or defaults.prefix.
+ *   - the response carries no non-empty string overrides.prefix or
+ *     defaults.prefix.
  *
  * Callers should treat NULL as "no auto-detected prefix" and fall back to
  * get_database_name() or whatever default they need.
@@ -143,11 +144,17 @@ FetchRestCatalogConfigPrefix(RestCatalogOptions * opts)
 
 	Jsonb	   *config = DatumGetJsonbP(configDatum);
 
-	/* overrides.prefix takes precedence over defaults.prefix */
+	/*
+	 * overrides.prefix takes precedence over defaults.prefix. An empty prefix
+	 * counts as none, since it would build URLs like /v1//namespaces.
+	 */
 	char	   *prefix = JsonbGetOptionalString(config, 2, "overrides", "prefix");
 
-	if (prefix == NULL)
+	if (prefix == NULL || *prefix == '\0')
 		prefix = JsonbGetOptionalString(config, 2, "defaults", "prefix");
+
+	if (prefix == NULL || *prefix == '\0')
+		return NULL;
 
 	return prefix;
 }
