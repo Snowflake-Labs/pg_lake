@@ -277,6 +277,8 @@ apt-get install -y \
     liblzma-dev \
     libsnappy-dev \
     perl \
+    autoconf \
+    automake \
     libtool \
     libjansson-dev \
     libcurl4-openssl-dev \
@@ -325,6 +327,8 @@ dnf -y install \
     perl \
     perl-IPC-Run \
     perl-IPC-Cmd \
+    autoconf \
+    automake \
     libtool \
     jansson-devel \
     jq \
@@ -367,6 +371,8 @@ brew install \
     snappy \
     jansson \
     curl \
+    autoconf \
+    automake \
     libtool \
     flex \
     bison \

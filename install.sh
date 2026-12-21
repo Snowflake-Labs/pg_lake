@@ -276,6 +276,8 @@ install_system_deps() {
                 liblzma-dev \
                 libsnappy-dev \
                 perl \
+                autoconf \
+                automake \
                 libtool \
                 libjansson-dev \
                 libpam0g-dev \
@@ -325,6 +327,8 @@ install_system_deps() {
                 perl \
                 perl-IPC-Run \
                 perl-IPC-Cmd \
+                autoconf \
+                automake \
                 libtool \
                 jansson-devel \
                 jq \
@@ -368,6 +372,8 @@ install_system_deps() {
                 snappy \
                 jansson \
                 curl \
+                autoconf \
+                automake \
                 libtool \
                 flex \
                 bison \
