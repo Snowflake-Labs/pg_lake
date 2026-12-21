@@ -717,6 +717,11 @@ PGMapIcebergJsonDeserialize(const char *mapJson, Field * field, PGType pgType)
 		Datum		keyDatum = PGIcebergJsonDeserialize(keyJsonString, keyField, keysPGType, &isNullKey);
 		Datum		valueDatum = PGIcebergJsonDeserialize(valueJsonString, valueField, valuesPGType, &isNullValue);
 
+		if (isNullKey)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("iceberg map value has a null key")));
+
 		Datum		pairDatum[2] = {keyDatum, valueDatum};
 		bool		pairNulls[2] = {isNullKey, isNullValue};
 
