@@ -47,7 +47,11 @@
 #include "pg_lake/pgduck/iceberg_validation.h"
 #include "pg_lake/pgduck/rewrite_left_join.h"
 #include "pg_lake/pgduck/rewrite_or_join.h"
+#include "pg_lake/storage/local_storage.h"
 #include "pg_lake/util/s3_writer_utils.h"
+#include "postmaster/postmaster.h"
+#include "storage/fd.h"
+#include "storage/ipc.h"
 #include "utils/guc.h"
 #include "utils/varlena.h"
 
@@ -58,6 +62,10 @@ void		_PG_init(void);
 static bool PgLakeStageLocationCheckHook(char **newvalue, void **extra, GucSource source);
 static bool PgLakeAllowedAzureHostSuffixesCheckHook(char **newvalue, void **extra,
 													GucSource source);
+static bool PgLakeTempDirectoryCheckHook(char **newvalue, void **extra, GucSource source);
+static void PgLakeShmemStartupHook(void);
+
+static shmem_startup_hook_type PreviousShmemStartupHook = NULL;
 
 /* pg_lake_engine.enabled setting */
 static bool QueryEngineEnabled = true;
@@ -281,6 +289,30 @@ _PG_init(void)
 							   PgLakeStageLocationCheckHook,
 							   NULL, NULL);
 
+	DefineCustomStringVariable(
+							   "pg_lake_engine.temp_directory",
+							   gettext_noop("Directory for the temporary files shared with pgduck_server"),
+							   gettext_noop("Must be an absolute path. Empty uses the data "
+											"directory's base/pgsql_tmp. Leftover pgsql_tmp* files "
+											"in another directory are removed at server start "
+											"and after a crash."),
+							   &PgLakeTempDirectory,
+							   "",
+							   PGC_POSTMASTER,
+							   GUC_NOT_IN_SAMPLE,
+							   PgLakeTempDirectoryCheckHook,
+							   NULL, NULL);
+
+	/*
+	 * Only a library loaded by the postmaster can clean up at start and after
+	 * a crash.
+	 */
+	if (process_shared_preload_libraries_in_progress)
+	{
+		PreviousShmemStartupHook = shmem_startup_hook;
+		shmem_startup_hook = PgLakeShmemStartupHook;
+	}
+
 	if (QueryEngineEnabled)
 	{
 		InitializePgLakeEngineIdCache();
@@ -299,6 +331,55 @@ _PG_init(void)
 		InitializeUtilityHook();
 		StartPGDuckCacheWorker();
 	}
+}
+
+
+/*
+ * PgLakeTempDirectoryCheckHook accepts an empty value or an absolute path that fits in
+ * MAXPGPATH, which GenerateTempFileName copies it into.
+ */
+static bool
+PgLakeTempDirectoryCheckHook(char **newvalue, void **extra, GucSource source)
+{
+	if (*newvalue == NULL || (*newvalue)[0] == '\0')
+		return true;
+
+	if (!is_absolute_path(*newvalue))
+	{
+		GUC_check_errdetail("pg_lake_engine.temp_directory must be an absolute path.");
+		return false;
+	}
+
+	if (strlen(*newvalue) >= MAXPGPATH)
+	{
+		GUC_check_errdetail("pg_lake_engine.temp_directory must be shorter than %d bytes.", MAXPGPATH);
+		return false;
+	}
+
+	return true;
+}
+
+
+/*
+ * PgLakeShmemStartupHook removes the temporary files a previous run left in
+ * pg_lake_engine.temp_directory, like PostgreSQL does for its own pgsql_tmp
+ * directories. The postmaster runs this at startup and after a crash restart,
+ * before it accepts connections. After a crash, it keeps the files if
+ * remove_temp_files_after_crash is off, as PostgreSQL does.
+ */
+static void
+PgLakeShmemStartupHook(void)
+{
+	static bool startupDone = false;
+
+	if (PreviousShmemStartupHook)
+		PreviousShmemStartupHook();
+
+	if (PgLakeTempDirectory != NULL && PgLakeTempDirectory[0] != '\0' &&
+		(!startupDone || remove_temp_files_after_crash))
+		RemovePgTempFilesInDir(PgLakeTempDirectory, true, false);
+
+	startupDone = true;
 }
 
 
