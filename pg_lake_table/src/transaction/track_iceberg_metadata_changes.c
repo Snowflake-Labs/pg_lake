@@ -42,6 +42,7 @@
 #include "pg_lake/transaction/external_rest_catalog_table.h"
 #include "pg_lake/transaction/track_iceberg_metadata_changes.h"
 #include "pg_lake/transaction/transaction_hooks.h"
+#include "pg_lake/util/catalog_type.h"
 #include "pg_lake/util/injection_points.h"
 #include "pg_lake/json/json_utils.h"
 #include "pg_lake/util/s3_writer_utils.h"
@@ -125,6 +126,10 @@ static int	ComparePartitionSpecsById(const ListCell *a, const ListCell *b);
 
 static char *IdentifierJson(const char *namespaceFlat, const char *tableName);
 static int	GetEffectiveMaxSnapshotAgeInSecs(Oid relationId);
+static void ErrorIfManagedHorizonCatalogTable(Oid relationId);
+static void ErrorIfOtherTableForSingleTableCommit(Oid relationId);
+static void PostSingleTableCommit(RestCatalogRequestPerTable * requestPerTable,
+								  const char *body);
 
 
 
@@ -149,6 +154,9 @@ typedef struct PgLakeXactRestCatalogContext
 	char	   *catalogName;	/* REST prefix every table in this transaction
 								 * commits under, or NULL before the first
 								 * table binds */
+	Oid			singleCommitRelationId; /* the one table a catalog without
+										 * multi-table commits publishes, or
+										 * InvalidOid */
 }			PgLakeXactRestCatalogContext;
 
 static PgLakeXactRestCatalogContext * PgLakeXactRestCatalog = NULL;
@@ -560,10 +568,13 @@ PostAllRestCatalogRequests(void)
 	/*
 	 * Now that all create table requests have been posted, we can post all
 	 * the other modifications. All table modifications are sent in a single
-	 * HTTP request to ensure atomicity.
+	 * HTTP request to ensure atomicity, or, for a catalog without multi-table
+	 * commits, the modifications of the one table the transaction changes go
+	 * to that table.
 	 */
 	char	   *catalogName = NULL;
 	bool		hasRestCatalogChanges = false;
+	bool		multiTableCommit = PgLakeXactRestCatalog->catalogOpts->multiTableCommit;
 	StringInfo	batchRequestBody = makeStringInfo();
 
 	appendStringInfo(batchRequestBody, "{");	/* start msg body  */
@@ -614,19 +625,14 @@ PostAllRestCatalogRequests(void)
 			continue;
 		}
 
-		if (hasRestCatalogChanges)
-		{
-			appendStringInfoChar(batchRequestBody, ',');	/* separate previous
-															 * table change */
-		}
+		StringInfo	tableChange = makeStringInfo();
 
-		appendStringInfoChar(batchRequestBody, '{');	/* start per-table json
-														 * object */
-		appendJsonKey(batchRequestBody, "identifier");
-		appendStringInfo(batchRequestBody, "%s", requestPerTable->tableIdentifier);
-		appendStringInfoChar(batchRequestBody, ',');
-		appendStringInfoString(batchRequestBody, "\"requirements\":[],");
-		appendStringInfoString(batchRequestBody, " \"updates\":[");
+		appendStringInfoChar(tableChange, '{'); /* start per-table json object */
+		appendJsonKey(tableChange, "identifier");
+		appendStringInfo(tableChange, "%s", requestPerTable->tableIdentifier);
+		appendStringInfoChar(tableChange, ',');
+		appendStringInfoString(tableChange, "\"requirements\":[],");
+		appendStringInfoString(tableChange, " \"updates\":[");
 
 		ListCell   *requestCell = NULL;
 
@@ -634,25 +640,42 @@ PostAllRestCatalogRequests(void)
 		{
 			RestCatalogRequest *request = (RestCatalogRequest *) lfirst(requestCell);
 
-			appendStringInfoString(batchRequestBody, request->body);
+			appendStringInfoString(tableChange, request->body);
 
 			bool		lastRequest = (requestCell == list_tail(requestPerTable->tableModifyRequests));
 
 			if (!lastRequest)
 			{
-				appendStringInfoChar(batchRequestBody, ',');
+				appendStringInfoChar(tableChange, ',');
 			}
 
 			if (message_level_is_interesting(DEBUG2))
 			{
 				elog(DEBUG2, "REST Catalog Request Body size reached: %d bytes",
-					 batchRequestBody->len);
+					 batchRequestBody->len + tableChange->len);
 			}
 		}
 
-		appendStringInfoChar(batchRequestBody, ']');	/* close updates array */
-		appendStringInfoChar(batchRequestBody, '}');	/* close per-table json
-														 * object */
+		appendStringInfoChar(tableChange, ']'); /* close updates array */
+		appendStringInfoChar(tableChange, '}'); /* close per-table json object */
+
+		if (!multiTableCommit)
+		{
+			/* ErrorIfOtherTableForSingleTableCommit allows only one table */
+			Assert(requestPerTable->relationId ==
+				   PgLakeXactRestCatalog->singleCommitRelationId);
+
+			PostSingleTableCommit(requestPerTable, tableChange->data);
+			continue;
+		}
+
+		if (hasRestCatalogChanges)
+		{
+			appendStringInfoChar(batchRequestBody, ',');	/* separate previous
+															 * table change */
+		}
+
+		appendStringInfoString(batchRequestBody, tableChange->data);
 
 		/*
 		 * We have at least one change to send for this table
@@ -685,6 +708,29 @@ PostAllRestCatalogRequests(void)
 	 * Switch back to old context from commitContext.
 	 */
 	MemoryContextSwitchTo(oldContext);
+}
+
+
+/*
+ * PostSingleTableCommit publishes the changes of one table to the table's own
+ * endpoint, for a catalog without multi-table commits. The body is the same
+ * per-table object a transactions/commit request carries. Like the rest of
+ * PostAllRestCatalogRequests it runs after PostgreSQL committed, so a failure
+ * is only a WARNING.
+ */
+static void
+PostSingleTableCommit(RestCatalogRequestPerTable * requestPerTable, const char *body)
+{
+	HttpResult	httpResult = SendRequestToRestCatalog(PgLakeXactRestCatalog->catalogOpts,
+													  REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
+													  requestPerTable->tableRestUrl, body,
+													  PostHeadersWithAuth(PgLakeXactRestCatalog->catalogOpts));
+
+	if (httpResult.status != 200 && httpResult.status != 204)
+		ReportHTTPError(httpResult, WARNING, REST_CATALOG_OP_PUBLISH_COMMIT,
+						requestPerTable->catalogName,
+						requestPerTable->catalogNamespace,
+						requestPerTable->catalogTableName);
 }
 
 
@@ -1016,9 +1062,95 @@ BindRelationToXactRestCatalog(Oid relationId)
 		GetIcebergCatalogType(relationId) != REST_CATALOG_READ_WRITE)
 		return;
 
+	ErrorIfManagedHorizonCatalogTable(relationId);
+
 	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 	EnsureXactBoundToRestCatalog(relationId);
+	ErrorIfOtherTableForSingleTableCommit(relationId);
+}
+
+
+/*
+ * ErrorIfOtherTableForSingleTableCommit errors if the transaction already
+ * changes another table and its catalog has no multi-table commit. The
+ * changes are published after PostgreSQL commits, one request per table, so
+ * a failure between two of them would leave the catalog with only some of
+ * the transaction.
+ *
+ * The table is part of the context that ROLLBACK TO SAVEPOINT restores.
+ */
+static void
+ErrorIfOtherTableForSingleTableCommit(Oid relationId)
+{
+	RestCatalogOptions *catalogOpts = PgLakeXactRestCatalog->catalogOpts;
+
+	if (catalogOpts->multiTableCommit)
+		return;
+
+	Oid			otherRelationId = PgLakeXactRestCatalog->singleCommitRelationId;
+
+	if (!OidIsValid(otherRelationId))
+	{
+		PgLakeXactRestCatalog->singleCommitRelationId = relationId;
+		return;
+	}
+
+	if (otherRelationId == relationId)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot modify REST catalog tables \"%s\" and \"%s\" in one "
+					"transaction", get_rel_name(otherRelationId),
+					get_rel_name(relationId)),
+			 errdetail("Catalog \"%s\" commits one table per transaction.",
+					   catalogOpts->catalog),
+			 errhint("Modify each table in a separate transaction.")));
+}
+
+
+/*
+ * IsManagedHorizonCatalogTable returns whether relationId is a table pg_lake
+ * manages in the built-in REST catalog while that catalog uses horizon
+ * authentication. Such tables come from before the catalog switched to
+ * horizon authentication, since CREATE TABLE makes only unmanaged tables
+ * there. The catalog maintains its tables itself, so pg_lake must neither
+ * publish its own snapshots over the catalog's nor vacuum the table.
+ */
+bool
+IsManagedHorizonCatalogTable(Oid relationId)
+{
+	if (!IsHorizonCatalogServer(PG_LAKE_REST_CATALOG_SERVER_NAME) ||
+		!IsPgLakeIcebergForeignTableById(relationId) ||
+		GetIcebergCatalogType(relationId) != REST_CATALOG_READ_WRITE)
+		return false;
+
+	ForeignTable *foreignTable = GetForeignTable(relationId);
+	char	   *catalog = GetStringOption(foreignTable->options, "catalog", false);
+
+	return IsHorizonCatalogServer(ResolveRelationCatalogServerName(relationId, catalog));
+}
+
+
+/*
+ * ErrorIfManagedHorizonCatalogTable errors if relationId is a table that
+ * IsManagedHorizonCatalogTable says pg_lake must not change.
+ */
+static void
+ErrorIfManagedHorizonCatalogTable(Oid relationId)
+{
+	if (!IsManagedHorizonCatalogTable(relationId))
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot modify managed table \"%s\" of a catalog with horizon "
+					"authentication", get_rel_name(relationId)),
+			 errdetail("The built-in REST catalog uses horizon authentication, and "
+					   "that catalog maintains its tables itself."),
+			 errhint("Copy its rows into a new table of the catalog, and then "
+					 "drop this table.")));
 }
 
 
@@ -1029,6 +1161,9 @@ void
 RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationType,
 							 const char *body)
 {
+	if (operationType != REST_CATALOG_DROP_TABLE)
+		ErrorIfManagedHorizonCatalogTable(relationId);
+
 	PrepareIcebergStateForWrite();
 	InitRestCatalogRequestsHashIfNeeded();
 
@@ -1072,6 +1207,10 @@ RecordRestCatalogRequestInTx(Oid relationId, RestCatalogOperationType operationT
 
 		requestPerTable->isValid = true;
 	}
+
+	if (operationType != REST_CATALOG_CREATE_TABLE &&
+		operationType != REST_CATALOG_DROP_TABLE)
+		ErrorIfOtherTableForSingleTableCommit(relationId);
 
 	/*
 	 * Always allocate in TopTransactionContext as we need this in

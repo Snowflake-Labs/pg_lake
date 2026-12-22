@@ -74,6 +74,7 @@ extern PGDLLEXPORT HTAB *GetTrackedIcebergMetadataOperations(void);
 extern PGDLLEXPORT bool HasAnyTrackedIcebergMetadataChanges(void);
 extern PGDLLEXPORT bool IsIcebergTableCreatedInCurrentTransaction(Oid relation);
 extern PGDLLEXPORT void BindRelationToXactRestCatalog(Oid relationId);
+extern PGDLLEXPORT bool IsManagedHorizonCatalogTable(Oid relationId);
 extern PGDLLEXPORT void RegisterRestCatalogXactCaptureCallback(void);
 extern PGDLLEXPORT void IcebergMetadataSubXactCallback(SubXactEvent event,
 													   SubTransactionId mySubid,

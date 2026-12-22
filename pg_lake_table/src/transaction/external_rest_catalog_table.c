@@ -164,6 +164,7 @@ static void ErrorIfUnsupportedPartitioning(Oid relationId,
 										   IcebergTableMetadata * metadata);
 static struct ExternalTableFiles *GetExternalTableFiles(Oid relationId);
 static void ErrorIfOtherCatalog(Oid relationId);
+static void ErrorIfOtherTableForSingleTableCommit(Oid relationId);
 static void ErrorIfOtherRelationForCatalogTable(Oid relationId);
 static void ErrorIfUnsupportedWriteSchema(Oid relationId, IcebergTableMetadata * metadata);
 static void ErrorIfUnsupportedWriteField(Oid relationId, const char *name, Field * field);
@@ -302,6 +303,7 @@ PrepareExternalRestCatalogTableWrite(Oid relationId, bool writesData)
 	ErrorIfUnsupportedPartitioning(relationId, metadata);
 
 	ErrorIfOtherCatalog(relationId);
+	ErrorIfOtherTableForSingleTableCommit(relationId);
 	ErrorIfOtherRelationForCatalogTable(relationId);
 	ErrorIfPgLakeManagesCatalogTable(relationId);
 
@@ -600,22 +602,44 @@ CommitExternalRestCatalogTableChanges(void)
 	FinishAllUploads();
 
 	RestCatalogOptions *opts = GetRestCatalogOptionsForRelation(firstRelationId);
-	StringInfo	body = makeStringInfo();
+	char	   *url = NULL;
+	char	   *body = NULL;
 
-	appendStringInfoString(body, "{\"table-changes\":[");
-
-	foreach_ptr(char, tableChange, tableChanges)
+	if (opts->multiTableCommit)
 	{
-		if (tableChange != linitial(tableChanges))
-			appendStringInfoChar(body, ',');
+		StringInfo	batch = makeStringInfo();
 
-		appendStringInfoString(body, tableChange);
+		appendStringInfoString(batch, "{\"table-changes\":[");
+
+		foreach_ptr(char, tableChange, tableChanges)
+		{
+			if (tableChange != linitial(tableChanges))
+				appendStringInfoChar(batch, ',');
+
+			appendStringInfoString(batch, tableChange);
+		}
+
+		appendStringInfoString(batch, "]}");
+
+		url = psprintf(REST_CATALOG_TRANSACTION_COMMIT, opts->baseUri,
+					   URLEncodePrefix(XactCatalogName));
+		body = batch->data;
+	}
+	else
+	{
+		/* ErrorIfOtherTableForSingleTableCommit allows only one table */
+		if (list_length(tableChanges) > 1)
+			elog(ERROR, "cannot commit %d tables to a catalog without multi-table "
+				 "commits", list_length(tableChanges));
+
+		/* a table change is also the body of a commit to the table itself */
+		url = psprintf(REST_CATALOG_TABLE, opts->baseUri,
+					   URLEncodePrefix(XactCatalogName),
+					   URLEncodePath(GetRestCatalogNamespace(firstRelationId)),
+					   URLEncodePath(GetRestCatalogTableName(firstRelationId)));
+		body = linitial(tableChanges);
 	}
 
-	appendStringInfoString(body, "]}");
-
-	char	   *url = psprintf(REST_CATALOG_TRANSACTION_COMMIT, opts->baseUri,
-							   URLEncodePrefix(XactCatalogName));
 	char	   *tableName = get_rel_name(firstRelationId);
 	bool		multipleTables = list_length(tableChanges) > 1;
 
@@ -623,7 +647,7 @@ CommitExternalRestCatalogTableChanges(void)
 
 	HttpResult	httpResult =
 		SendNonIdempotentRequestToRestCatalog(opts, REST_CATALOG_OP_PUBLISH_COMMIT, HTTP_POST,
-											  url, body->data, PostHeadersWithAuth(opts));
+											  url, body, PostHeadersWithAuth(opts));
 
 	/* Polaris and Nessie answer 204, Lakekeeper 200 */
 	if (httpResult.status == 200 || httpResult.status == 204)
@@ -932,6 +956,49 @@ ErrorIfOtherCatalog(Oid relationId)
 						   XactCatalogName, GetForeignServer(XactCatalogServerId)->servername,
 						   get_rel_name(relationId), catalogName,
 						   GetForeignServer(serverId)->servername)));
+}
+
+
+/*
+ * ErrorIfOtherTableForSingleTableCommit errors if the transaction already
+ * writes another external table and its catalog has no multi-table commit.
+ * The tables would be committed one request at a time, and a failure in
+ * between would leave some of them committed.
+ *
+ * XactExternalTableIds is filled when a statement starts writing a table,
+ * so this also catches a second table of the same statement.  It is not
+ * undone by ROLLBACK TO SAVEPOINT, which keeps the check conservative.
+ */
+static void
+ErrorIfOtherTableForSingleTableCommit(Oid relationId)
+{
+	Oid			otherRelationId = InvalidOid;
+
+	foreach_oid(xactRelationId, XactExternalTableIds)
+	{
+		if (xactRelationId != relationId)
+		{
+			otherRelationId = xactRelationId;
+			break;
+		}
+	}
+
+	if (!OidIsValid(otherRelationId))
+		return;
+
+	RestCatalogOptions *opts = GetRestCatalogOptionsForRelation(relationId);
+
+	if (opts->multiTableCommit)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("cannot modify unmanaged REST catalog tables \"%s\" and \"%s\" "
+					"in one transaction", get_rel_name(otherRelationId),
+					get_rel_name(relationId)),
+			 errdetail("Catalog \"%s\" commits one table per transaction.",
+					   opts->catalog),
+			 errhint("Modify each table in a separate transaction.")));
 }
 
 

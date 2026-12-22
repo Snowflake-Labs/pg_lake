@@ -537,7 +537,8 @@ GetAutoVacuumEnabledTables(List *relationIdList)
 
 	foreach_oid(relationId, relationIdList)
 	{
-		if (IsAutoVacuumEnabled(relationId))
+		/* the catalog maintains them, see IsManagedHorizonCatalogTable */
+		if (IsAutoVacuumEnabled(relationId) && !IsManagedHorizonCatalogTable(relationId))
 		{
 			filteredRelationIdList = lappend_oid(filteredRelationIdList, relationId);
 		}
@@ -806,6 +807,15 @@ VacuumLakeTables(ProcessUtilityParams * utilityParams)
 					 errmsg("lake table \"%s\" is read-only", get_rel_name(relationId))));
 
 			/* let other tables VACUUMed */
+			continue;
+		}
+
+		if (IsManagedHorizonCatalogTable(relationId))
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("skipping vacuum for iceberg table \"%s\" as its catalog "
+							"maintains it", get_rel_name(relationId))));
 			continue;
 		}
 

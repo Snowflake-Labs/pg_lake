@@ -174,6 +174,8 @@ typedef struct RestCatalogOptions
 	int			authType;
 	bool		enableVendedCredentials;
 	bool		managedTables;	/* tables of the server are managed='true' */
+	bool		multiTableCommit;	/* commits go to transactions/commit,
+									 * rather than one table at a time */
 	bool		isBuiltin;		/* the extension-owned built-in server, whose
 								 * endpoint no user can choose; gates every
 								 * deployment-wide credential */
@@ -392,6 +394,7 @@ typedef bool (*PgLakeRestCatalogAuthProvider) (const RestCatalogAuthRequest * re
  * so external callers should not depend on these.
  */
 void		ApplyServerOptionOverrides(RestCatalogOptions * opts, ForeignServer *server);
+extern PGDLLEXPORT bool IsHorizonCatalogServer(const char *serverName);
 extern PGDLLEXPORT bool RestCatalogServerHasUnmanagedTables(const char *catalog);
 extern PGDLLEXPORT bool IsUnmanagedRestCatalogTableCreate(List *options);
 void		ApplyUserMappingOverrides(RestCatalogOptions * opts, ForeignServer *server);

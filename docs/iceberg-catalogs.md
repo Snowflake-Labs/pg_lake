@@ -216,6 +216,7 @@ Catalog servers created before pg_lake 3.8 got `managed 'true'` when the extensi
 | `oauth_endpoint` | server | OAuth2 token endpoint URL, if the catalog does not serve it at `<rest_endpoint>/v1/oauth/tokens`. |
 | `enable_vended_credentials` | server | Ask the catalog for temporary storage credentials instead of using pgduck_server's own. |
 | `managed` | server | Let pg_lake own and maintain the writable tables of this catalog. Without it, every writable table of the catalog is [unmanaged](#write-tables-shared-with-other-engines), for catalogs whose tables pg_lake should never own or maintain. Cannot be removed or set to `false` while the server has managed tables. |
+| `multi_table_commit` | server | Whether the catalog supports committing several tables in one request (`POST /v1/{prefix}/transactions/commit`). Default `true`. When `false`, pg_lake commits each table with its own request (`POST /v1/{prefix}/namespaces/{namespace}/tables/{table}`), and a transaction can modify only one table of the catalog, managed or not. Dropping a table does not count towards the limit. The built-in catalog does not commit several tables in one request when it uses `horizon` authentication. |
 | `scope` | server or user mapping | OAuth2 scope. Default `PRINCIPAL_ROLE:ALL`. The user mapping wins if both set it. |
 | `client_id`, `client_secret` | user mapping | OAuth2 client credentials. |
 
@@ -353,6 +354,22 @@ built-in REST catalog; use `catalog = 'rest'` for tables pg_lake manages:
 CREATE TABLE events () USING iceberg WITH (catalog = 'polaris');
 ```
 
+When `pg_lake_iceberg.rest_catalog_auth_type` is `horizon`, the catalog maintains its tables
+itself, so `catalog = 'rest'` also has only unmanaged tables. A managed table created there
+before the auth type changed cannot be modified, and VACUUM skips it. Its rows may exist only
+in pg_lake, so to keep them, copy them into a new table of the catalog before dropping it.
+With horizon authentication, `catalog_name` and `catalog_namespace` are the Snowflake database
+and schema. Attaching the catalog's table with `managed = false` instead would show the
+catalog's copy, which can be older or empty. The managed table can still be dropped, but the catalog keeps
+its copy of the table if the drop does not reach it.
+
+```sql
+CREATE TABLE events_new USING iceberg
+WITH (catalog = 'rest', catalog_name = 'MY_DB', catalog_namespace = 'MY_SCHEMA')
+AS SELECT * FROM events;
+DROP TABLE events;
+```
+
 When columns are given and the catalog has no such table, pg_lake creates it in the catalog
 first, outside any transaction block. The catalog creates it right away, so an error later in
 the same statement leaves it there. A column type that Iceberg would hand back as another type,
@@ -376,7 +393,8 @@ The catalog commits the changes before PostgreSQL does, so:
 - A transaction that modifies unmanaged tables cannot also write tables that commit through
   PostgreSQL, such as regular tables and Iceberg tables pg_lake owns, or run DDL other than
   attaching an unmanaged table. Temporary tables and their DDL are allowed. All unmanaged tables
-  a transaction modifies must be in the same catalog, and commit together. Writes that go
+  a transaction modifies must be in the same catalog, and commit together. If the catalog
+  server has `multi_table_commit 'false'`, a transaction can modify only one of them. Writes that go
   around SQL statements, such as large objects (`lo_create`, `lo_import`), are not detected,
   and are lost if PostgreSQL fails to commit after the catalog did.
 - An unmanaged table cannot be dropped in a transaction that modified it.

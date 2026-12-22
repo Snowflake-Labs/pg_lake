@@ -896,6 +896,14 @@ ProcessCreateIcebergTableFromForeignTableStmt(ProcessUtilityParams * params)
 							makeDefElem(MANAGED_CATALOG_TABLE_OPTION,
 										(Node *) makeString("false"), -1));
 			else if (defGetBoolean(managedOption) &&
+					 IsCatalogOwnedByExtension(catalog) &&
+					 IsHorizonCatalogServer(PG_LAKE_REST_CATALOG_SERVER_NAME))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("catalog \"%s\" only has unmanaged tables", catalog),
+						 errdetail("The built-in REST catalog uses horizon authentication, "
+								   "and that catalog maintains its tables itself.")));
+			else if (defGetBoolean(managedOption) &&
 					 pg_strcasecmp(catalog, SNOWFLAKE_CATALOG_NAME) == 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
