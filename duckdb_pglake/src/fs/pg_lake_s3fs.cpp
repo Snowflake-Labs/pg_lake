@@ -225,7 +225,7 @@ PgLakeS3FileSystem::TryRemoveFile(const string &filename,
 	{
 		ErrorData error(ex);
 
-		PGDUCK_SERVER_DEBUG("Remove failed: %s", error.Message().c_str());
+		PGDUCK_SERVER_DEBUG("Remove failed: %s", FileUtils::RedactURLQueries(error.Message()).c_str());
 
 		/*
 		 * A file that is not found counts as removed, so the caller does not

@@ -68,12 +68,16 @@ extern bool IsOutputVerbose;
 void		iso8601_timestamp(char *buf);
 
 /*
- * Enough for the verb and the secret's name; the argument list that
- * follows is what QueryStringForLog leaves out.
+ * Statements are logged with %.500s; the extra room covers the text a
+ * redaction adds.
  */
-#define QUERY_LOG_BUF_SIZE 256
+#define QUERY_LOG_BUF_SIZE 600
+
+/* Matches the %.4096s limit on logged error messages. */
+#define MESSAGE_LOG_BUF_SIZE 4200
 
 const char *QueryStringForLog(const char *queryString, char *buf,
 							  size_t bufSize);
+const char *MessageForLog(const char *message, char *buf, size_t bufSize);
 
 #endif							/* // PG_DUCK_LOG_UTILS_H */

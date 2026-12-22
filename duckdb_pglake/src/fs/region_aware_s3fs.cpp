@@ -135,7 +135,7 @@ RegionAwareS3FileSystem::List(const string &urlPattern, bool isGlob, FileOpener 
 			if (LooksLikeRegionMismatch(error) ||
 				error.Message().find("no list response") != std::string::npos)
 			{
-				PGDUCK_SERVER_DEBUG("Glob failed: %s", error.Message().c_str());
+				PGDUCK_SERVER_DEBUG("Glob failed: %s", FileUtils::RedactURLQueries(error.Message()).c_str());
 
 				/* get the actual region from S3 headers */
 				string actualRegion = TryGetBucketRegionFromS3(urlPattern, opener);
@@ -293,7 +293,8 @@ RegionAwareS3FileSystem::WithResolvedRegion(const string &url,
 		if (!LooksLikeRegionMismatch(error))
 			throw;
 
-		PGDUCK_SERVER_DEBUG("S3 operation failed (retrying with refreshed region): %s", error.Message().c_str());
+		PGDUCK_SERVER_DEBUG("S3 operation failed (retrying with refreshed region): %s",
+							FileUtils::RedactURLQueries(error.Message()).c_str());
 
 		/* get the actual region from S3 headers */
 		string actualRegion = TryGetBucketRegionFromS3(url, opener);
@@ -687,7 +688,7 @@ RegionAwareS3FileSystem::GetBucketRegionFromS3(const string &url, optional_ptr<F
 	if (!PgLakeIsValidS3Region(region))
 	{
 		PGDUCK_SERVER_WARN("ignoring invalid x-amz-bucket-region \"%s\" returned for %s",
-						   region.c_str(), url.c_str());
+						   region.c_str(), FileUtils::URLForLog(url).c_str());
 		return string();
 	}
 
@@ -710,7 +711,8 @@ RegionAwareS3FileSystem::TryGetBucketRegionFromS3(const string &url, optional_pt
 	}
 	catch (std::exception &ex)
 	{
-		PGDUCK_SERVER_DEBUG("could not determine region of %s: %s", url.c_str(), ex.what());
+		PGDUCK_SERVER_DEBUG("could not determine region of %s: %s", FileUtils::URLForLog(url).c_str(),
+							FileUtils::RedactURLQueries(ex.what()).c_str());
 		return string();
 	}
 }

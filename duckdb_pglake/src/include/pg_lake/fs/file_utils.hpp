@@ -44,6 +44,9 @@ public:
 	 */
 	static bool IsOwnedByCurrentUser(const string &path);
 
+	static string URLForLog(const string &url);
+	static string RedactURLQueries(const string &message);
+
 };
 
 } // namespace duckdb
