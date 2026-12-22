@@ -787,12 +787,16 @@ def test_timezone_not_set_when_matching_engine_default(
     conn.autocommit = True
 
     def timezone_queries():
+        # DuckDB logs each statement of a multi-statement query with the
+        # semicolon that ends it
         rows = run_query(
             """
-            SELECT trim(message) FROM duckdb_logs
-            WHERE type = 'QueryLog'
-              AND (trim(message) LIKE 'SET TimeZone%'
-                   OR trim(message) = 'SELECT current_setting(''TimeZone'')')
+            SELECT statement FROM (
+                SELECT rtrim(trim(message), ';') AS statement FROM duckdb_logs
+                WHERE type = 'QueryLog'
+            )
+            WHERE statement LIKE 'SET TimeZone%'
+               OR statement = 'SELECT current_setting(''TimeZone'')'
             """,
             pgduck_conn,
         )

@@ -433,11 +433,8 @@ def test_data_file_compression(spark_table, codec):
     spark_table.insert(0, 500)
     spark_table.attach()
 
-    # Iceberg's lz4 is the deprecated Hadoop-framed codec, not LZ4_RAW
-    if codec == "lz4":
-        spark_table.assert_refused('Unsupported compression codec "LZ4"')
-        return
-
+    # Iceberg's lz4 is the deprecated Hadoop-framed codec, not LZ4_RAW, which
+    # the query engine reads since DuckDB 2.0
     spark_table.assert_same_rows()
 
 
