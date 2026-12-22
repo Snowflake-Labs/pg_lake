@@ -700,21 +700,27 @@ PGMapIcebergJsonDeserialize(const char *mapJson, Field * field, PGType pgType)
 	for (int pairIdx = 0; pairIdx < numPairs; pairIdx++)
 	{
 		bool		isNullKey = false;
-
-		const char *keyJsonString = GET_SPI_VALUE(JSONOID, pairIdx, 1, &isNullKey);
-
-		if (isNullKey)
-		{
-			ereport(ERROR, (errmsg("cannot have NULL for map key entry")));
-		}
-
 		bool		isNullValue = false;
 
-		const char *valueJsonString = GET_SPI_VALUE(JSONOID, pairIdx, 2, &isNullValue);
+		Datum		keyJsonDatum = GET_SPI_DATUM(pairIdx, 1, &isNullKey);
+		Datum		valueJsonDatum = GET_SPI_DATUM(pairIdx, 2, &isNullValue);
 
+		/* the shorter of the two arrays is padded with SQL NULLs */
+		if (isNullKey || isNullValue)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("iceberg map value has a different number of keys and values")));
+
+		const char *keyJsonString = TextDatumGetCString(keyJsonDatum);
+		const char *valueJsonString = TextDatumGetCString(valueJsonDatum);
 
 		Datum		keyDatum = PGIcebergJsonDeserialize(keyJsonString, keyField, keysPGType, &isNullKey);
 		Datum		valueDatum = PGIcebergJsonDeserialize(valueJsonString, valueField, valuesPGType, &isNullValue);
+
+		if (isNullKey)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("iceberg map value has a null key")));
 
 		Datum		pairDatum[2] = {keyDatum, valueDatum};
 		bool		pairNulls[2] = {isNullKey, isNullValue};
