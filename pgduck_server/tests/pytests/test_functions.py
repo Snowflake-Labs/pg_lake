@@ -1,6 +1,7 @@
 import os
 from decimal import Decimal
 
+import psycopg2
 import pytest
 from utils_pytest import *
 
@@ -90,3 +91,23 @@ def do_list_files_paginate(pgduck_conn):
     )
     assert len(result) == 1100
     assert result[1099][0] == prefix + "/1099.csv"
+
+
+def test_list_files_respects_external_access(tmp_path):
+    server = PgDuckServer(unix_socket_directory=str(tmp_path), port=8589)
+    connection = None
+    try:
+        assert is_server_listening(server.socket_path)
+        connection = psycopg2.connect(host=str(tmp_path), port=8589)
+        run_command("SET enable_external_access = false", connection)
+        for url in [f"s3://{TEST_BUCKET}/*", f"az://{TEST_BUCKET}/*"]:
+            error = run_command(
+                f"SELECT * FROM pg_lake_list_files('{url}')",
+                connection,
+                raise_error=False,
+            )
+            assert "file system operations are disabled" in str(error)
+    finally:
+        if connection:
+            connection.close()
+        server.cleanup()

@@ -471,6 +471,12 @@ static void ListFilesExec(ClientContext &context, TableFunctionInput &data_p, Da
 		DatabaseInstance &db = DatabaseInstance::GetDatabase(context);
 		BufferManager &bufferManager = BufferManager::GetBufferManager(db);
 
+		if (!DBConfig::GetConfig(db).CanAccessFile(globPattern, FileType::FILE_TYPE_DIR))
+		{
+			throw PermissionException("Cannot access directory \"%s\" - file system operations are disabled by configuration",
+									  globPattern);
+		}
+
 		/*
 		 * It seems a bit simpler to just instantiate file systems
 		 * than to implement singleton infrastructure just for this purpose.
