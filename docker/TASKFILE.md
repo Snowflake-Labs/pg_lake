@@ -121,6 +121,14 @@ task s3:list
 
 ### Build Images for Registry
 
+Set the destination before building registry images, even for a cache-only build.
+Use your lowercase username or organization as the image owner.
+
+```bash
+export REGISTRY=ghcr.io  # or docker.io for Docker Hub
+export IMAGE_OWNER=myusername
+```
+
 ```bash
 # Build pg_lake_postgres for registry (multi-platform)
 task build:pg-lake-postgres
@@ -144,23 +152,18 @@ task build:all PG_MAJOR=17
 # Build for multiple platforms (amd64 + arm64)
 task build:all PLATFORMS="linux/amd64,linux/arm64"
 
-# Build all PostgreSQL versions (16, 17, 18)
+# Build all PostgreSQL versions (16, 17, 18, 19)
 task build:all-pg-versions
 ```
 
 ### Push to Registry
 
+Log in to the registry you selected above. The login tasks do not set
+`REGISTRY` or `IMAGE_OWNER`. See [authentication environment variables](#authentication-environment-variables).
+
+Use `task login:ghcr` for GHCR or `task login:dockerhub` for Docker Hub.
+
 ```bash
-# Login to Docker Hub
-export DOCKER_HUB_TOKEN=your_token
-export DOCKER_HUB_USERNAME=your_username
-task login:dockerhub
-
-# Or login to GitHub Container Registry
-export GITHUB_TOKEN=your_token
-export GITHUB_ACTOR=your_github_username
-task login:ghcr
-
 # Push single image
 task push:pg-lake-postgres VERSION=v3.1.0
 
@@ -243,9 +246,9 @@ You can customize builds using these variables:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `REGISTRY` | `docker.io` | Container registry (docker.io, ghcr.io, etc.) |
-| `IMAGE_OWNER` | `${DOCKER_HUB_USERNAME}` | Registry username/org |
-| `VERSION` | `latest` | Image version tag |
+| `REGISTRY` | `ghcr.io` | Container registry (docker.io, ghcr.io, etc.) |
+| `IMAGE_OWNER` | `${DOCKER_HUB_USERNAME}` | Registry username/org. Set explicitly for GHCR |
+| `VERSION` | `latest` | Image tag prefix. Use `PG_LAKE_REF` to select the source |
 | `PG_MAJOR` | `18` | PostgreSQL major version (16, 17, 18, or 19) |
 | `PG_LAKE_REF` | `main` | pg_lake source branch or tag to build |
 | `PLATFORMS` | `linux/amd64,linux/arm64` | Target platforms for registry builds |
@@ -305,19 +308,13 @@ Images pushed to registries are tagged as:
 
 ```
 REGISTRY/IMAGE_OWNER/pg_lake:VERSION-pgMAJOR
-REGISTRY/IMAGE_OWNER/pg_lake:VERSION
+REGISTRY/IMAGE_OWNER/pg_lake:VERSION-pgMAJOR-OS
 REGISTRY/IMAGE_OWNER/pgduck-server:VERSION-pgMAJOR
-REGISTRY/IMAGE_OWNER/pgduck-server:VERSION
+REGISTRY/IMAGE_OWNER/pgduck-server:VERSION-pgMAJOR-OS
 ```
 
-Examples:
-
-```
-docker.io/${DOCKER_HUB_USERNAME}/pg_lake:v3.1.0-pg18
-docker.io/${DOCKER_HUB_USERNAME}/pg_lake:v3.1.0
-docker.io/${DOCKER_HUB_USERNAME}/pg_lake:latest
-docker.io/${DOCKER_HUB_USERNAME}/pgduck-server:v3.1.0-pg17
-```
+`OS` comes from `BASE_IMAGE_OS`. With the defaults, each image gets the tags
+`latest-pg18` and `latest-pg18-almalinux`. There is no bare `latest` tag.
 
 ### Local Images
 
@@ -332,16 +329,12 @@ pgduck-server:local-pg18
 
 ## Pulling Images
 
+Use the same registry, owner and version you pushed. For example, after
+`task push:all VERSION=v3.1.0` with the default PostgreSQL version, pull both images.
+
 ```bash
-# Pull from Docker Hub
-docker pull docker.io/${DOCKER_HUB_USERNAME}/pg_lake:latest
-docker pull docker.io/${DOCKER_HUB_USERNAME}/pgduck-server:latest
-
-# Pull from GitHub Container Registry
-docker pull ghcr.io/${DOCKER_HUB_USERNAME}/pg_lake:latest
-
-# Pull specific version
-docker pull docker.io/${DOCKER_HUB_USERNAME}/pg_lake:v3.1.0-pg18
+docker pull ${REGISTRY}/${IMAGE_OWNER}/pg_lake:v3.1.0-pg18
+docker pull ${REGISTRY}/${IMAGE_OWNER}/pgduck-server:v3.1.0-pg18
 ```
 
 ## Using with Docker Compose
@@ -369,16 +362,16 @@ task compose:up
 
 ### Using Registry Images
 
-To use published registry images, update your `docker-compose.yml`:
+Use the same exported variables and tags in `docker-compose.yml`.
 
 ```yaml
 services:
   pg_lake-postgres:
-    image: docker.io/${DOCKER_HUB_USERNAME}/pg_lake:latest
+    image: ${REGISTRY}/${IMAGE_OWNER}/pg_lake:v3.1.0-pg18
     # ... rest of config
 
   pgduck-server:
-    image: docker.io/${DOCKER_HUB_USERNAME}/pgduck-server:latest
+    image: ${REGISTRY}/${IMAGE_OWNER}/pgduck-server:v3.1.0-pg18
     # ... rest of config
 ```
 
@@ -499,7 +492,9 @@ task images:list
 ### Releasing Images
 
 ```bash
-# 1. Build multi-platform for registry
+# 1. Build for Docker Hub
+export REGISTRY=docker.io
+export IMAGE_OWNER="$DOCKER_HUB_USERNAME"
 task build:all VERSION=v3.1.0-rc1
 
 # 2. Push to registry
