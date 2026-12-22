@@ -73,6 +73,8 @@ typedef enum ReadRowLocationMode
 }			ReadRowLocationMode;
 
 
+extern PGDLLEXPORT char *PositionDeleteFilter(List *positionDeletePaths,
+											  uint64 positionDeleteRowCount);
 extern PGDLLEXPORT char *ReadDataSourceQuery(List *dataFilePaths,
 											 List *positionDeletePaths,
 											 List *equalityDeleteScans,
