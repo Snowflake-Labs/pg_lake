@@ -228,7 +228,7 @@ PgLakeCacheWorkerMain(Datum arg)
 		 */
 		int			delay = CacheManagerIntervalMs;
 
-		if (isCachingEnabled)
+		if (!isCachingEnabled)
 			delay = Max(delay, 60000);
 
 		if (!isEngineAvailable)
