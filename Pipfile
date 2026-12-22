@@ -14,7 +14,7 @@ flask-cors = "~=6.0"
 moto = "~=5.1"
 psycopg2-binary = "~=2.9"
 pyarrow = "~=22.0"
-pyiceberg = "~=0.10"
+pyiceberg = "~=0.12"
 pyspark = {extras = ["sql"], version = "==3.5.3"}
 pytest-postgresql = "~=7.0"
 psycopg-binary = "~=3.2"
