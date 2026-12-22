@@ -17,11 +17,13 @@
 
 #include "postgres.h"
 
+#include "pg_lake/extensions/postgis.h"
 #include "pg_lake/iceberg/compatibility_mode.h"
 #include "pg_lake/iceberg/iceberg_field.h"
 #include "pg_lake/iceberg/iceberg_representation.h"
 #include "pg_lake/pgduck/numeric.h"
 #include "pg_lake/util/rel_utils.h"
+#include "utils/lsyscache.h"
 
 /*
  * State for the TypeHasUnrepresentableLeaf probe: what to look for, and
@@ -64,6 +66,17 @@ IcebergStorageFieldForColumnType(PGType declaredType,
 	Field	   *storageField = DeepCopyField(surfaceField);
 
 	ApplyCompatibilityStorageMapping(storageField, mode);
+
+	/*
+	 * A top-level geography column is stored as its EWKB bytes. The surface
+	 * field stays string, so the difference is persisted as a storage
+	 * override, and tables created before this keep storing the hex string
+	 * the geography output function produces. Geography nested in arrays,
+	 * composite types or maps is still stored as string.
+	 */
+	if (storageField->type == FIELD_TYPE_SCALAR &&
+		IsGeographyTypeId(getBaseType(declaredType.postgresTypeOid)))
+		storageField->field.scalar.typeName = pstrdup("binary");
 
 	if (surfaceFieldOut != NULL)
 		*surfaceFieldOut = surfaceField;

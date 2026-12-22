@@ -171,5 +171,6 @@ extern PGDLLEXPORT Field * StorageStructFieldByName(Field * storageStruct,
 													const char *name);
 extern PGDLLEXPORT bool ScalarLeafStorageDiverges(Field * storageField,
 												  Oid surfaceOid, int32 surfaceTypmod);
+extern PGDLLEXPORT bool GeographyStoredAsBinary(Field * storageField, Oid typeOid);
 extern PGDLLEXPORT bool TypeHasStorageDivergentLeaf(Oid typeOid, int32 typmod,
 													Field * storageField);
