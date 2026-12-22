@@ -10,6 +10,10 @@ This guide covers installing pg_lake from source. For Docker-based setup, see [d
 
 ## Add pg_lake to an Existing PostgreSQL Installation
 
+Packaged PostgreSQL usually runs as the `postgres` operating system account. Before starting
+pgduck_server, [check which account to use](#start-pgduck_server-and-use-pg_lake) so PostgreSQL
+can connect to its socket.
+
 If you already have PostgreSQL 16, 17, 18, or 19 installed, you can add pg_lake extensions using the automated installation script:
 
 ```bash
@@ -156,6 +160,14 @@ make install-fast
 ```
 
 ### Start pgduck_server and Use pg_lake
+
+The PostgreSQL server account needs access to the pgduck_server socket, which has mode
+`0770` by default. For a local test, you can run pgduck_server as the same operating system
+user as PostgreSQL. For production, see
+[running pgduck_server under a separate Linux user](#running-pgduck_server-under-a-separate-linux-user).
+
+Make sure the account running pgduck_server can write to the cache directory and has the
+credentials it needs to access object storage.
 
 ```bash
 # Set up AWS credentials (recommended)
