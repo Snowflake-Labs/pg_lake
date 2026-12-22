@@ -27,9 +27,13 @@ pg_lake_iceberg.default_location_prefix = 's3://mybucket/iceberg'
 
 # only needed if pgduck_server does not use the default socket (/tmp, port 5332)
 #pg_lake_engine.host = 'host=/var/run/pgduck port=5332'
+
+# only needed to keep the temporary files shared with pgduck_server outside the data directory
+#pg_lake_engine.temp_directory = '/var/lib/pg_lake_tmp'
 ```
 
-Restart PostgreSQL after changing `shared_preload_libraries` or `pg_lake_engine.host`, then
+Restart PostgreSQL after changing `shared_preload_libraries`, `pg_lake_engine.host` or
+`pg_lake_engine.temp_directory`, then
 create the extensions in each database that uses pg_lake:
 
 ```sql

@@ -18,6 +18,8 @@
 #ifndef PG_LAKE_LOCAL_STORAGE_H
 #define PG_LAKE_LOCAL_STORAGE_H
 
+extern PGDLLEXPORT char *PgLakeTempDirectory;
+
 extern PGDLLEXPORT char *GenerateTempFileName(char *pattern, bool ensureCleanup);
 extern PGDLLEXPORT int64 GetLocalFileSize(char *path);
 extern PGDLLEXPORT void DeleteLocalFile(char *path);

@@ -55,6 +55,7 @@ The query engine itself, pgduck_server, is configured with command-line options;
 | `pg_lake_table.copy_on_write_threshold`<span class="pglake-meta">Default `20`, set by user</span> | Percentage of deleted rows in a file above which a delete rewrites the file instead of writing a position delete file. `0` always rewrites, `100` never does. |
 | `pg_lake_table.max_open_files_for_partitioned_write`<span class="pglake-meta">Default `5000`, set by superuser</span> | Maximum number of partition staging files a write keeps open. See [partitioning](iceberg-partitioning.md#configuring-open-files-for-partitioned-writes). |
 | `pg_lake_table.enable_partitioned_write_pushdown`<span class="pglake-meta">Default `off`, set by user</span> | Let DuckDB write partitioned `INSERT ... SELECT` and `COPY FROM` statements directly. |
+| `pg_lake_engine.temp_directory`<span class="pglake-meta">Default empty, set by restart</span> | Absolute path of the directory for temporary files shared with pgduck_server. Empty uses PostgreSQL's own temporary file directory in the data directory. Leftover `pgsql_tmp*` files in this directory are removed at server start, and after a crash unless `remove_temp_files_after_crash` is off. |
 
 ## Query planning
 

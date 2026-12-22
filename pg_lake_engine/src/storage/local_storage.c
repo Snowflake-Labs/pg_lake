@@ -30,6 +30,9 @@
 
 static void EnsureTempFileCleanup(char *path);
 
+/* pg_lake_engine.temp_directory setting; empty means base/pgsql_tmp */
+char	   *PgLakeTempDirectory = NULL;
+
 
 /*
  * GenerateTempFileName generates an appropriate path for a temporary file
@@ -39,6 +42,8 @@ static void EnsureTempFileCleanup(char *path);
  * $PGDATA/base/pgsql_tmp/pgsql_tmp.<pattern>_<pid>.<counter>
  *
  * which ensures uniqueness (pattern just for recognizability).
+ *
+ * If pg_lake_engine.temp_directory is set, that directory is used instead.
  */
 char *
 GenerateTempFileName(char *pattern, bool ensureCleanup)
@@ -46,8 +51,16 @@ GenerateTempFileName(char *pattern, bool ensureCleanup)
 	static long tempFileCounter = 0;
 	char		tempDirPath[MAXPGPATH];
 
-	/* typically points to base/pgsql_tmp */
-	TempTablespacePath(tempDirPath, InvalidOid);
+	if (PgLakeTempDirectory != NULL && PgLakeTempDirectory[0] != '\0')
+		strlcpy(tempDirPath, PgLakeTempDirectory, sizeof(tempDirPath));
+	else
+	{
+		/* typically points to base/pgsql_tmp, relative to DataDir */
+		char		relativeTempDirPath[MAXPGPATH];
+
+		TempTablespacePath(relativeTempDirPath, InvalidOid);
+		snprintf(tempDirPath, sizeof(tempDirPath), "%s/%s", DataDir, relativeTempDirPath);
+	}
 
 	(void) MakePGDirectory(tempDirPath);
 
@@ -56,8 +69,8 @@ GenerateTempFileName(char *pattern, bool ensureCleanup)
 	 * Generate a tempfile name that should be unique within the current
 	 * database instance.
 	 */
-	char	   *filePath = psprintf("%s/%s/%s.%s_%d.%ld",
-									DataDir, tempDirPath, PG_TEMP_FILE_PREFIX,
+	char	   *filePath = psprintf("%s/%s.%s_%d.%ld",
+									tempDirPath, PG_TEMP_FILE_PREFIX,
 									pattern, MyProcPid, tempFileCounter++);
 
 	if (ensureCleanup)
