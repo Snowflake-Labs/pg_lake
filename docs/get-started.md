@@ -64,6 +64,10 @@ After [building and installing](building-from-source.md) pg_lake:
    pgduck_server --cache_dir /var/lib/pgduck/cache
    ```
 
+   The operating system account that runs PostgreSQL (often `postgres`) needs access to this
+   socket. For a local test, you can run pgduck_server as that account. For production, see
+   [running pgduck_server under a separate Linux user](building-from-source.md#running-pgduck_server-under-a-separate-linux-user).
+
 3. Make sure pgduck_server can reach your object storage. For AWS, it uses the usual credential
    chain, such as `~/.aws/credentials` or an instance profile; see
    [object storage credentials](configuration.md#object-storage-credentials) for other options.
