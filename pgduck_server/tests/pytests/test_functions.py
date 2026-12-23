@@ -93,16 +93,23 @@ def do_list_files_paginate(pgduck_conn):
     assert result[1099][0] == prefix + "/1099.csv"
 
 
-def test_list_files_respects_external_access(tmp_path):
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT * FROM pg_lake_list_files('{url}')",
+        "SELECT pg_lake_remove_file('{url}')",
+    ],
+)
+def test_file_functions_respect_external_access(tmp_path, statement):
     server = PgDuckServer(unix_socket_directory=str(tmp_path), port=8589)
     connection = None
     try:
         assert is_server_listening(server.socket_path)
         connection = psycopg2.connect(host=str(tmp_path), port=8589)
         run_command("SET enable_external_access = false", connection)
-        for url in [f"s3://{TEST_BUCKET}/*", f"az://{TEST_BUCKET}/*"]:
+        for url in [f"s3://{TEST_BUCKET}/file.csv", f"az://{TEST_BUCKET}/file.csv"]:
             error = run_command(
-                f"SELECT * FROM pg_lake_list_files('{url}')",
+                statement.format(url=url),
                 connection,
                 raise_error=False,
             )
