@@ -4262,6 +4262,14 @@ foreign_join_ok(PlannerInfo *root, RelOptInfo *joinrel, JoinType jointype,
 		bool		is_remote_clause = is_foreign_expr(root, joinrel,
 													   rinfo->clause);
 
+		/*
+		 * Local conditions are evaluated on the result of the join, which
+		 * does not have the columns of the inner side of a semi-join.
+		 */
+		if (jointype == JOIN_SEMI && !is_remote_clause &&
+			bms_overlap(rinfo->clause_relids, innerrel->relids))
+			return false;
+
 		if (IS_OUTER_JOIN(jointype) &&
 			!RINFO_IS_PUSHED_DOWN(rinfo, joinrel->relids))
 		{
