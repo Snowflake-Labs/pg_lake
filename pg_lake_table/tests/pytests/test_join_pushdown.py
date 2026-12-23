@@ -80,6 +80,63 @@ def test_semi_join(create_join_tables, pg_conn):
         assert_has_foreign_scan_at_top(query_to_assert := query, pg_conn)
 
 
+# quote_ident is not pushed down
+semi_join_local_condition_queries = {
+    "exists": """
+        SELECT id FROM test_fdw_join.lake t1 WHERE EXISTS (
+            SELECT 1 FROM test_fdw_join.lake t2 WHERE t1.name = quote_ident(t2.name))""",
+    "in": """
+        SELECT id FROM test_fdw_join.lake WHERE (id, name) IN (
+            SELECT id, quote_ident(name) FROM test_fdw_join.lake)""",
+    "join_and_aggregate": """
+        SELECT count(*), min(t1.name)
+        FROM test_fdw_join.lake t1 JOIN test_fdw_join.lake t3 USING (id)
+        WHERE EXISTS (
+            SELECT 1 FROM test_fdw_join.lake t2 WHERE t1.name = quote_ident(t2.name))""",
+}
+
+
+@pytest.mark.parametrize("pushdown", ["on", "off"])
+@pytest.mark.parametrize(
+    "query",
+    semi_join_local_condition_queries.values(),
+    ids=semi_join_local_condition_queries.keys(),
+)
+def test_semi_join_local_condition(create_join_tables, pg_conn, query, pushdown):
+    url = f"s3://{TEST_BUCKET}/test_s3_join_tables/local_condition.parquet"
+
+    try:
+        run_command(
+            f"""
+            SET LOCAL pg_lake_table.enable_full_query_pushdown TO {pushdown};
+            CREATE TABLE test_fdw_join.heap AS
+                SELECT * FROM (VALUES (1, 'apple'), (2, 'Banana'), (3, 'cherry')) v (id, name);
+            COPY test_fdw_join.heap TO '{url}';
+            CREATE FOREIGN TABLE test_fdw_join.lake ()
+                SERVER pg_lake OPTIONS (path '{url}');
+            """,
+            pg_conn,
+        )
+        assert_query_results_on_tables(
+            query, pg_conn, ["test_fdw_join.lake"], ["test_fdw_join.heap"]
+        )
+    finally:
+        pg_conn.rollback()
+
+
+def test_semi_join_foreign_scan(create_join_tables, pg_conn):
+    run_command("SET LOCAL pg_lake_table.enable_full_query_pushdown TO off", pg_conn)
+    assert_remote_query_contains_expression(
+        """
+        SELECT t1.text_col FROM test_fdw_join.ft1 t1 WHERE EXISTS (
+            SELECT 1 FROM test_fdw_join.ft1 t2
+            WHERE t1.int_col = t2.int_col AND t1.text_col <= t2.text_col)""",
+        "EXISTS",
+        pg_conn,
+    )
+    pg_conn.rollback()
+
+
 def assert_has_foreign_scan_at_top(query_to_assert, pg_conn):
 
     # TODO: make it EXPLAIN ANALYZE
