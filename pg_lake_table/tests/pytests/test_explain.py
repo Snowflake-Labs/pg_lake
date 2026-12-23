@@ -109,7 +109,7 @@ def test_explain_generic_plan(pg_conn, explain_table):
                 )
             )
             assert scan in result
-            assert "ANY (($2)::integer[])" in result
+            assert "ANY (COALESCE(($2)::integer[], " in result
             assert "UNGROUPED_AGGREGATE" in result
 
     run_command("RESET pg_lake_table.enable_full_query_pushdown", pg_conn)

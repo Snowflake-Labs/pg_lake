@@ -36,6 +36,7 @@ This category includes features that `pgduck_server` supports but might not work
 - `date_trunc` exhibits slightly different behaviour in DuckDB where millennium and century start at 2000 instead of 2001. We correct for that, but only if the field is a constant. In addition, the 3-argument version of date_trunc that specifies a time zone is not available in DuckDB.
 - Statistical aggregates `stddev`, `stddev_pop`, `stddev_samp`, `variance`, `var_pop`, `var_samp`  may yield slightly different results between the two systems. Especially  `variance`, `var_pop`, `var_samp` on `real` columns may yield slightly more different results.
 - Ordered set aggregates (e.g. percentile_cont, percentile_disc) on interval are not pushed down
+- `ANY` and `ALL` of a NULL array return NULL in PostgreSQL, but `false` and `true` in DuckDB, as for an empty array. We replace a NULL array with `[NULL]` to correct for that, if it is a parameter, a constant or a column of an Iceberg table that we write. We leave out other expressions, such as `array || array`, since DuckDB can return NULL where PostgreSQL does not. We leave out columns of other tables, since the file can have another type. We also leave out arrays of `interval`, `json`, composite and nested types, and types without an equivalent in DuckDB, because DuckDB can fail or not return NULL when it compares them with NULL.
 
 
 ### Seamlessly Shippable Features

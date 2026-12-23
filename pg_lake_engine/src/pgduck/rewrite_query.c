@@ -41,13 +41,16 @@
 #include "pg_lake/pgduck/serialize.h"
 #include "pg_lake/pgduck/shippable_builtin_functions.h"
 #include "pg_lake/pgduck/to_char.h"
+#include "pg_lake/pgduck/type.h"
 #include "pg_lake/util/numeric.h"
 #include "pg_lake/util/operator_utils.h"
+#include "pg_lake/util/table_type.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
+#include "parser/parsetree.h"
 #include "rewrite/rewriteManip.h"
 #include "utils/builtins.h"
 #include "utils/fmgroids.h"
@@ -71,6 +74,8 @@ typedef struct RewriteQueryTreeContext
 {
 	/* current level of the query (0 is top level) */
 	int			level;
+	/* the queries we are in, as they were before the rewrite, innermost first */
+	List	   *queries;
 	/* our extra arg from rewrite rule */
 	int			funcIntArg;
 }			RewriteQueryTreeContext;
@@ -223,6 +228,10 @@ static Node *RewriteAggregateExpression(Aggref *node, void *context);
 static Node *RewriteStringAggNullDelimiter(Node *node, void *context);
 
 static Node *RewriteOperatorExpression(OpExpr *node, void *context);
+static Node *RewriteScalarArrayOpExpr(ScalarArrayOpExpr *arrayOpExpr,
+									  RewriteQueryTreeContext * context);
+static bool IsScalarArrayType(Oid arrayTypeId);
+static bool IsNullWheneverPostgresIs(Node *array, List *queries);
 static Node *FindCompatibleFunctionWithName(OpExpr *opExpr, char *funcname);
 
 static Node *RewriteSQLValueFunction(SQLValueFunction *node, void *context);
@@ -592,11 +601,13 @@ RewriteQueryTreeForPGDuckMutator(Node *node, RewriteQueryTreeContext * context)
 		query->hasForUpdate = false;
 
 		context->level++;
+		context->queries = lcons(query, context->queries);
 
 		Query	   *rewrittenQuery = query_tree_mutator(query,
 														RewriteQueryTreeForPGDuckMutator,
 														context, 0);
 
+		context->queries = list_delete_first(context->queries);
 		context->level--;
 
 		/*
@@ -663,6 +674,10 @@ RewriteQueryTreeForPGDuckMutator(Node *node, RewriteQueryTreeContext * context)
 		OpExpr	   *opExpr = (OpExpr *) node;
 
 		node = RewriteOperatorExpression(opExpr, context);
+	}
+	else if (IsA(node, ScalarArrayOpExpr))
+	{
+		node = RewriteScalarArrayOpExpr((ScalarArrayOpExpr *) node, context);
 	}
 	else if (IsA(node, Aggref))
 	{
@@ -2543,6 +2558,117 @@ RewriteOperatorExpression(OpExpr *opExpr, void *context)
 	node = DowncastFloatConstInOpExpr(node);
 
 	return node;
+}
+
+
+/*
+ * RewriteScalarArrayOpExpr makes a comparison with ANY or ALL of a NULL array
+ * return NULL, as in PostgreSQL.
+ *
+ * DuckDB turns the array into a subquery, SELECT unnest(array), which has no
+ * rows for a NULL array. ANY is then false and ALL true, as for an empty array.
+ * We replace a NULL array with [NULL], for which both are NULL whatever is on
+ * the left.
+ *
+ * We send [NULL] as a string without a type, which DuckDB casts to the type of
+ * the array. A NULL with a type of its own fails when DuckDB has another type
+ * for the array, for example for a numeric with too many digits.
+ */
+static Node *
+RewriteScalarArrayOpExpr(ScalarArrayOpExpr *arrayOpExpr, RewriteQueryTreeContext * context)
+{
+	Node	   *array = lsecond(arrayOpExpr->args);
+
+	if (!IsScalarArrayType(exprType(array)) ||
+		!IsNullWheneverPostgresIs(array, context->queries))
+		return (Node *) arrayOpExpr;
+
+	Const	   *nullElementArray = makeConst(UNKNOWNOID, -1, InvalidOid, -2,
+											 CStringGetDatum("[null]"),
+											 false, false);
+	CoalesceExpr *coalesceExpr = makeNode(CoalesceExpr);
+
+	coalesceExpr->coalescetype = exprType(array);
+	coalesceExpr->coalescecollid = exprCollation(array);
+	coalesceExpr->args = list_make2(array, nullElementArray);
+	coalesceExpr->location = -1;
+
+	lsecond(arrayOpExpr->args) = coalesceExpr;
+
+	return (Node *) arrayOpExpr;
+}
+
+
+/*
+ * IsScalarArrayType returns whether DuckDB returns NULL for every comparison of
+ * an element of the given array type with NULL.
+ *
+ * It does not for a list, a struct or JSON. For an interval, it fails on < and
+ * > unless it knows that the array is NULL or empty.
+ */
+static bool
+IsScalarArrayType(Oid arrayTypeId)
+{
+	Oid			elementTypeId = getBaseType(get_base_element_type(arrayTypeId));
+
+	switch (GetDuckDBTypeForPGType(MakePGType(elementTypeId, -1)))
+	{
+		case DUCKDB_TYPE_INVALID:
+		case DUCKDB_TYPE_INTERVAL:
+		case DUCKDB_TYPE_LIST:
+		case DUCKDB_TYPE_STRUCT:
+		case DUCKDB_TYPE_MAP:
+		case DUCKDB_TYPE_JSON:
+			return false;
+		default:
+			return true;
+	}
+}
+
+
+/*
+ * IsNullWheneverPostgresIs returns whether an array expression can be NULL, and
+ * is NULL in DuckDB exactly when it is NULL in PostgreSQL. That holds for
+ * parameters, NULL constants, columns of our Iceberg tables, and casts of them.
+ *
+ * It does not hold for every function or operator. For example, array || NULL
+ * is NULL in DuckDB only. We also leave out the columns of other tables, since
+ * their files can have another type than the column, such as a struct.
+ */
+static bool
+IsNullWheneverPostgresIs(Node *array, List *queries)
+{
+	if (IsA(array, RelabelType))
+		return IsNullWheneverPostgresIs((Node *) ((RelabelType *) array)->arg, queries);
+
+	if (IsA(array, ArrayCoerceExpr))
+		return IsNullWheneverPostgresIs((Node *) ((ArrayCoerceExpr *) array)->arg, queries);
+
+	if (IsA(array, Const))
+		return ((Const *) array)->constisnull;
+
+	if (IsA(array, Var))
+	{
+		Var		   *var = (Var *) array;
+
+		if (var->varlevelsup >= list_length(queries))
+			return false;
+
+		queries = list_copy_tail(queries, var->varlevelsup);
+
+		RangeTblEntry *rte = rt_fetch(var->varno, ((Query *) linitial(queries))->rtable);
+
+#if PG_VERSION_NUM >= 180000
+		/* a grouped column */
+		if (rte->rtekind == RTE_GROUP)
+			return IsNullWheneverPostgresIs(list_nth(rte->groupexprs, var->varattno - 1),
+											queries);
+#endif
+
+		return rte->rtekind == RTE_RELATION && IsInternalIcebergTable(rte->relid);
+	}
+
+	return IsA(array, Param);
 }
 
 
