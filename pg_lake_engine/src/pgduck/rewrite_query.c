@@ -45,6 +45,7 @@
 #include "pg_lake/util/operator_utils.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "optimizer/clauses.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_func.h"
 #include "parser/parse_oper.h"
@@ -213,6 +214,8 @@ static Node *RewriteFuncExprPostgisSpheroid(Node *node, char *functionName,
 											int argCount, Oid *argTypes);
 static Node *RewriteOpExprPostgisBoxIntersects(Node *node, void *context);
 static Node *RewriteOpExprLikeNotLike(Node *node, void *context);
+static Node *RewriteOpExprLikeEscape(Node *node, void *context);
+static bool ContainsNonExternalParam(Node *node, void *context);
 static Node *RewriteOpExprXor(Node *node, void *context);
 static Node *RewriteOpExprSqrt(Node *node, void *context);
 static Node *RewriteOpExprIntegerDivision(Node *node, void *context);
@@ -421,6 +424,18 @@ static OperatorRewriteRuleByName BuiltinOperatorRewriteRulesByName[] =
 	},
 	{
 		"pg_catalog", "!~*", NULL, RewriteOpExprLikeNotLike
+	},
+	{
+		"pg_catalog", "~~", NULL, RewriteOpExprLikeEscape
+	},
+	{
+		"pg_catalog", "!~~", NULL, RewriteOpExprLikeEscape
+	},
+	{
+		"pg_catalog", "~~*", NULL, RewriteOpExprLikeEscape
+	},
+	{
+		"pg_catalog", "!~~*", NULL, RewriteOpExprLikeEscape
 	},
 	{
 		"pg_catalog", "#", NULL, RewriteOpExprXor
@@ -2509,10 +2524,14 @@ RewriteOperatorExpression(OpExpr *opExpr, void *context)
 	 * are other operators without bool return values that are also compared,
 	 * then we can be less restrictive, but let's start by being cautious
 	 * about pushdown/transformation.
+	 *
+	 * Operators without a commutator, such as LIKE and the regular expression
+	 * ones, need their rewrite rule instead.
 	 */
 	if (list_length(opExpr->args) == 2 &&
 		nodeTag(linitial(opExpr->args)) == T_FieldSelect &&
-		opExpr->opresulttype == BOOLOID)
+		opExpr->opresulttype == BOOLOID &&
+		OidIsValid(get_commutator(opExpr->opno)))
 	{
 		node = (Node *) CommutateOpExpr(opExpr);
 	}
@@ -3574,6 +3593,147 @@ RewriteOpExprLikeNotLike(Node *node, void *context)
 	}
 
 	return (Node *) funcExpr;
+}
+
+
+/*
+ * RewriteOpExprLikeEscape rewrites LIKE, ILIKE and their negations to DuckDB's
+ * like_escape() and ilike_escape(), with a backslash as the escape character.
+ * PostgreSQL has that escape character by default, DuckDB's operators have
+ * none.
+ *
+ * A pattern without a backslash means the same in both, and DuckDB turns only
+ * the operator into a range filter for read_parquet(). So a constant without
+ * one keeps the operator. For another pattern that is the same for every row,
+ * such as $1 || '%', we let DuckDB choose: it has the parameter values when it
+ * plans the query, and folds the CASE.
+ */
+static Node *
+RewriteOpExprLikeEscape(Node *node, void *context)
+{
+	OpExpr	   *opExpr = castNode(OpExpr, node);
+
+	if (list_length(opExpr->args) != 2)
+		return node;
+
+	Oid			leftType = exprType(linitial(opExpr->args));
+	Node	   *pattern = lsecond(opExpr->args);
+
+	/* only affect text and char(n) operators */
+	if ((leftType != TEXTOID && leftType != BPCHAROID) ||
+		exprType(pattern) != TEXTOID)
+		return node;
+
+	/* LIKE ANY (SELECT ..) and the like need an operator */
+	if (ContainsNonExternalParam(pattern, NULL))
+		return node;
+
+	Node	   *strippedPattern = pattern;
+
+	while (IsA(strippedPattern, RelabelType))
+		strippedPattern = (Node *) ((RelabelType *) strippedPattern)->arg;
+
+	if (IsA(strippedPattern, Const))
+	{
+		Const	   *patternConst = (Const *) strippedPattern;
+
+		if (patternConst->constisnull ||
+			strchr(TextDatumGetCString(patternConst->constvalue), '\\') == NULL)
+			return node;
+	}
+
+	/* one of ~~, !~~, ~~* and !~~* */
+	char	   *operatorName = get_oper_name(opExpr->opno);
+	bool		negated = operatorName[0] == '!';
+	bool		caseInsensitive = operatorName[strlen(operatorName) - 1] == '*';
+
+	char	   *functionName = caseInsensitive ? "ilike_escape" : "like_escape";
+	List	   *qualifiedName = list_make2(makeString(PG_LAKE_INTERNAL_NSP),
+										   makeString(functionName));
+	Oid			argTypes[] = {leftType, TEXTOID, TEXTOID};
+	Oid			foundFunction = LookupFuncName(qualifiedName, 3, argTypes, true);
+
+	if (foundFunction == InvalidOid)
+	{
+		/* can't find the function, likely related to version issues */
+		ereport(ERROR,
+				(errmsg("cannot find %s function for pushdown", functionName),
+				 errhint("run: ALTER EXTENSION pg_lake UPDATE;")));
+	}
+
+	/* the function shares its arguments with the operator, which we may keep */
+	FuncExpr   *funcExpr = ConvertOpExprToFuncExpr(copyObject(opExpr));
+
+	funcExpr->funcid = foundFunction;
+	funcExpr->args = lappend(funcExpr->args, MakeStringConst("\\"));
+
+	Expr	   *escapeExpr = (Expr *) funcExpr;
+
+	if (negated)
+		escapeExpr = make_notclause(escapeExpr);
+
+	/*
+	 * The CASE repeats the pattern and the left side, so neither can be
+	 * volatile, return a set, or have a subquery, aggregate or window
+	 * function to run twice. DuckDB would not fold it for a pattern that
+	 * depends on the row. A column of an outer query still gets the CASE,
+	 * which is right but not folded.
+	 */
+	if (IsA(strippedPattern, Const) ||
+		contain_var_clause(pattern) ||
+		contain_volatile_functions((Node *) opExpr) ||
+		contain_subplans((Node *) opExpr) ||
+		contain_aggs_of_level((Node *) opExpr, 0) ||
+		contain_window_function((Node *) opExpr) ||
+		expression_returns_set((Node *) opExpr))
+		return (Node *) escapeExpr;
+
+	/* CASE WHEN 0 < strpos(pattern, '\') THEN escapeExpr ELSE opExpr END */
+	FuncExpr   *strposExpr = makeFuncExpr(F_STRPOS, INT4OID,
+										  list_make2(copyObject(pattern),
+													 MakeStringConst("\\")),
+										  InvalidOid, DEFAULT_COLLATION_OID,
+										  COERCE_EXPLICIT_CALL);
+
+	CaseWhen   *caseWhenExpr = makeNode(CaseWhen);
+
+	caseWhenExpr->expr = make_opclause(Int4LessOperator, BOOLOID, false,
+									   (Expr *) MakeIntConst(0),
+									   (Expr *) strposExpr,
+									   InvalidOid, InvalidOid);
+	caseWhenExpr->result = escapeExpr;
+	caseWhenExpr->location = -1;
+
+	CaseExpr   *caseExpr = makeNode(CaseExpr);
+
+	caseExpr->casetype = BOOLOID;
+	caseExpr->args = list_make1(caseWhenExpr);
+	caseExpr->defresult = (Expr *) opExpr;
+	caseExpr->location = -1;
+
+	return (Node *) caseExpr;
+}
+
+
+/*
+ * ContainsNonExternalParam returns whether the expression has a parameter that
+ * is not a query parameter, such as the one that stands for the subquery's
+ * column in the comparison of LIKE ANY (SELECT ..).
+ */
+static bool
+ContainsNonExternalParam(Node *node, void *context)
+{
+	if (node == NULL)
+		return false;
+
+	if (IsA(node, Param))
+		return ((Param *) node)->paramkind != PARAM_EXTERN;
+
+	/* the parameters in the comparison of a nested subquery are its own */
+	if (IsA(node, SubLink))
+		return false;
+
+	return expression_tree_walker(node, ContainsNonExternalParam, context);
 }
 
 

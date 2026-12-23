@@ -21,6 +21,6 @@ def test_internal_schema(
     """,
         pg_conn,
     )[0][0]
-    assert result == 67
+    assert result == 71
 
     pg_conn.rollback()

@@ -35,3 +35,29 @@ CREATE FUNCTION __lake__internal__nsp__.error(text)
  LANGUAGE C
  VOLATILE PARALLEL SAFE STRICT
 AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
+
+-- DuckDB's like_escape() and ilike_escape(), which LIKE and ILIKE are
+-- rewritten to for the escape character that DuckDB's operators do not have
+CREATE FUNCTION __lake__internal__nsp__.like_escape(text, text, text)
+ RETURNS bool
+ LANGUAGE C
+ IMMUTABLE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
+
+CREATE FUNCTION __lake__internal__nsp__.like_escape(bpchar, text, text)
+ RETURNS bool
+ LANGUAGE C
+ IMMUTABLE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
+
+CREATE FUNCTION __lake__internal__nsp__.ilike_escape(text, text, text)
+ RETURNS bool
+ LANGUAGE C
+ IMMUTABLE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
+
+CREATE FUNCTION __lake__internal__nsp__.ilike_escape(bpchar, text, text)
+ RETURNS bool
+ LANGUAGE C
+ IMMUTABLE PARALLEL SAFE STRICT
+AS 'MODULE_PATHNAME', $function$pg_lake_internal_dummy_function$function$;
