@@ -471,6 +471,12 @@ static void ListFilesExec(ClientContext &context, TableFunctionInput &data_p, Da
 		DatabaseInstance &db = DatabaseInstance::GetDatabase(context);
 		BufferManager &bufferManager = BufferManager::GetBufferManager(db);
 
+		if (!DBConfig::GetConfig(db).CanAccessFile(globPattern, FileType::FILE_TYPE_DIR))
+		{
+			throw PermissionException("Cannot access directory \"%s\" - file system operations are disabled by configuration",
+									  globPattern);
+		}
+
 		/*
 		 * It seems a bit simpler to just instantiate file systems
 		 * than to implement singleton infrastructure just for this purpose.
@@ -587,7 +593,12 @@ RemoveFileScalarFun(DataChunk &args, ExpressionState &state, Vector &result) {
 	UnaryExecutor::Execute<string_t, bool>(
 		fileNameVector, result, args.size(),
 		[&](string_t fileName) {
-			paths.push_back(fileName.GetString());
+			string path = fileName.GetString();
+
+			if (!DBConfig::GetConfig(state.GetContext()).CanAccessFile(path, FileType::FILE_TYPE_REGULAR))
+				throw PermissionException("Cannot access file \"%s\" - file system operations are disabled by configuration", path);
+
+			paths.push_back(path);
 
 			/*
 			 * Ideally we would return whether the file existed before removal.
