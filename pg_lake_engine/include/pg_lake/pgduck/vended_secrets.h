@@ -92,6 +92,13 @@ extern PGDLLEXPORT void PushVendedSecretToPGDuck(PGDuckConnection * conn,
 												 const VendedSecret * secret);
 
 /*
+ * VendedSecretNamesPresentInPGDuck returns those of the given secret names
+ * that pgduck_server still holds.
+ */
+extern PGDLLEXPORT List *VendedSecretNamesPresentInPGDuck(PGDuckConnection * conn,
+														  List *secretNames);
+
+/*
  * DropVendedSecretFromPGDuck removes a previously-created vended secret
  * from DuckDB.  Safe to call even if the secret does not exist.
  */
