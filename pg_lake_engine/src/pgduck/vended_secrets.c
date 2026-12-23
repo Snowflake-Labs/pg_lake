@@ -440,13 +440,10 @@ PushNamedAzureSecret(PGDuckConnection * conn,
  * process-wide, shared across connections, and lost only when
  * pgduck_server restarts.  The storage-credential resolver tracks which
  * secrets this backend has pushed and, using the catalog-provided
- * expiry, re-pushes with CREATE OR REPLACE only when a secret is new or
- * nearing expiry -- so a warm scan needs no secret round-trip at all,
- * while rotating STS credentials are still refreshed before they lapse.
- * (Trade-off: if pgduck_server restarts, a backend that believes its
- * secret is still fresh will not re-push until the next reconcile that
- * has other work to do; the resolver batches CREATE and DROP for a
- * relation onto a single connection to keep that cost minimal.)
+ * expiry, re-pushes with CREATE OR REPLACE when a secret is new, nearing
+ * expiry, or no longer in pgduck_server -- another backend may have
+ * dropped it, or pgduck_server may have restarted -- so rotating STS
+ * credentials are refreshed before they lapse.
  */
 void
 PushVendedSecretToPGDuck(PGDuckConnection * conn,
@@ -463,6 +460,54 @@ PushVendedSecretToPGDuck(PGDuckConnection * conn,
 		PushNamedS3Secret(conn, secretName, secret);
 
 	pfree(secretName);
+}
+
+
+/*
+ * VendedSecretNamesPresentInPGDuck returns those of the given secret
+ * names that pgduck_server still holds.
+ */
+List *
+VendedSecretNamesPresentInPGDuck(PGDuckConnection * conn, List *secretNames)
+{
+	List	   *present = NIL;
+	StringInfoData query;
+	ListCell   *nameCell;
+	const char *separator = "";
+
+	if (secretNames == NIL)
+		return NIL;
+
+	initStringInfo(&query);
+	appendStringInfoString(&query,
+						   "SELECT name FROM duckdb_secrets() WHERE name IN (");
+
+	foreach(nameCell, secretNames)
+	{
+		appendStringInfo(&query, "%s'%s'", separator,
+						 EscapeSingleQuotes(lfirst(nameCell)));
+		separator = ", ";
+	}
+	appendStringInfoChar(&query, ')');
+
+	PGresult   *result = ExecuteQueryOnPGDuckConnection(conn, query.data);
+
+	PG_TRY();
+	{
+		ThrowIfPGDuckResultHasError(conn, result);
+
+		for (int row = 0; row < PQntuples(result); row++)
+			present = lappend(present, pstrdup(PQgetvalue(result, row, 0)));
+	}
+	PG_FINALLY();
+	{
+		PQclear(result);
+	}
+	PG_END_TRY();
+
+	pfree(query.data);
+
+	return present;
 }
 
 

@@ -61,6 +61,7 @@ typedef struct PushedSecretEntry
 	Oid			serverOid;
 	char	   *secretId;
 	TimestampTz expiresAt;
+	TimestampTz verifiedAt;		/* start of the xact that last saw it pushed */
 }			PushedSecretEntry;
 
 static HTAB *PushedSecrets = NULL;
@@ -68,10 +69,10 @@ static MemoryContext PushedSecretsContext = NULL;
 
 static void InitPushedSecretsIfNeeded(void);
 static List *ResolveStorageCredentials(Oid relationId);
-static void BestEffortReconcile(Oid relationId, List *toPush, List *toDrop,
-								List *toForget);
-static void ReconcileSecrets(Oid relationId, List *toPush, List *toDrop,
-							 List *toForget);
+static void BestEffortReconcile(Oid relationId, List *toPush, List *toVerify,
+								List *toDrop, List *toForget);
+static void ReconcileSecrets(Oid relationId, List *toPush, List *toVerify,
+							 List *toDrop, List *toForget);
 static VendedSecret MakeVendedSecret(const StorageCredential * sc);
 static void ReportOrRethrowBestEffortError(ErrorData *edata, const char *what,
 										   Oid relationId);
@@ -86,9 +87,9 @@ static void ReportOrRethrowBestEffortError(ErrorData *edata, const char *what,
  * compare what it returned against the registry of what this backend
  * already pushed, collecting the credentials that need a (re)push and
  * the secrets that are no longer vended.  Only if that leaves something
- * to do does the reconcile reach pgduck_server, so a warm scan -- the
- * common case, since a vended credential outlives many statements --
- * costs nothing beyond the catalog's own answer.
+ * to do does the reconcile reach pgduck_server.  A warm scan has the
+ * secret confirmed present once per transaction, since another backend
+ * or a pgduck_server restart may have removed it.
  *
  * A credential the catalog withdrew is not looked up in the registry:
  * every secret of the server at or below the table root is dropped
@@ -104,11 +105,13 @@ EnsureStorageCredentialsForRelation(Oid relationId)
 	List	   *creds;
 	List	   *desiredNames = NIL;
 	List	   *toPush = NIL;
+	List	   *toVerify = NIL;
 	List	   *toDrop = NIL;
 	List	   *toForget = NIL;
 	bool		vended = false;
 	ListCell   *lc;
 	TimestampTz now;
+	TimestampTz xactStart;
 	HASH_SEQ_STATUS seq;
 	PushedSecretEntry *entry;
 
@@ -130,6 +133,7 @@ EnsureStorageCredentialsForRelation(Oid relationId)
 
 	InitPushedSecretsIfNeeded();
 	now = GetCurrentTimestamp();
+	xactStart = GetCurrentTransactionStartTimestamp();
 
 	/* Decide which resolved credentials still need a (re)push. */
 	foreach(lc, creds)
@@ -153,10 +157,18 @@ EnsureStorageCredentialsForRelation(Oid relationId)
 		strlcpy(key, name, SECRET_NAME_MAXLEN);
 		entry = hash_search(PushedSecrets, key, HASH_FIND, &found);
 
-		/* Skip a secret we already pushed whose expiry is still safe. */
+		/*
+		 * A secret we pushed whose expiry is still safe needs no push, but
+		 * another backend or a pgduck_server restart may have removed it
+		 * since, so confirm it is still there once per transaction.
+		 */
 		if (found && entry->expiresAt > 0 &&
 			entry->expiresAt > now + REFRESH_MARGIN_USEC)
+		{
+			if (entry->verifiedAt != xactStart)
+				toVerify = lappend(toVerify, sc);
 			continue;
+		}
 
 		toPush = lappend(toPush, sc);
 	}
@@ -188,8 +200,8 @@ EnsureStorageCredentialsForRelation(Oid relationId)
 			toDrop = lappend(toDrop, entry);
 	}
 
-	if (toPush != NIL || toDrop != NIL || toForget != NIL)
-		BestEffortReconcile(relationId, toPush, toDrop, toForget);
+	if (toPush != NIL || toVerify != NIL || toDrop != NIL || toForget != NIL)
+		BestEffortReconcile(relationId, toPush, toVerify, toDrop, toForget);
 
 	/* only now, so that the secrets the catalog withdrew are gone */
 	if (!vended)
@@ -220,7 +232,7 @@ ForgetStorageCredentials(Oid relationId)
 	}
 
 	if (toDrop != NIL)
-		BestEffortReconcile(relationId, NIL, toDrop, NIL);
+		BestEffortReconcile(relationId, NIL, NIL, toDrop, NIL);
 }
 
 
@@ -379,7 +391,8 @@ MakeVendedSecret(const StorageCredential * sc)
 
 /*
  * ReconcileSecrets performs the actual pgduck work for one relation:
- * (re)push every credential in toPush, drop every stale secret in toDrop,
+ * (re)push every credential in toPush, as well as those of toVerify that
+ * pgduck_server no longer holds, drop every stale secret in toDrop,
  * then for every withdrawn credential in toForget drop each secret of its
  * server at or below its scope, and the cached files under it, updating
  * the per-backend registry to match.
@@ -393,13 +406,59 @@ MakeVendedSecret(const StorageCredential * sc)
  * best-effort swallow lives in the caller.
  */
 static void
-ReconcileSecrets(Oid relationId, List *toPush, List *toDrop, List *toForget)
+ReconcileSecrets(Oid relationId, List *toPush, List *toVerify, List *toDrop,
+				 List *toForget)
 {
 	PGDuckConnection *conn = GetPGDuckConnection();
 
 	PG_TRY();
 	{
 		ListCell   *lc;
+
+		if (toVerify != NIL)
+		{
+			List	   *names = NIL;
+			List	   *present;
+			ListCell   *nameCell;
+			TimestampTz xactStart = GetCurrentTransactionStartTimestamp();
+
+			foreach(lc, toVerify)
+			{
+				StorageCredential *sc = (StorageCredential *) lfirst(lc);
+
+				names = lappend(names,
+								GenerateVendedSecretName(sc->serverOid,
+														 sc->secretId));
+			}
+
+			present = VendedSecretNamesPresentInPGDuck(conn, names);
+
+			forboth(lc, toVerify, nameCell, names)
+			{
+				StorageCredential *sc = (StorageCredential *) lfirst(lc);
+				char	   *name = (char *) lfirst(nameCell);
+				bool		stillThere = false;
+				ListCell   *presentCell;
+
+				foreach(presentCell, present)
+				{
+					if (strcmp((char *) lfirst(presentCell), name) == 0)
+						stillThere = true;
+				}
+
+				if (stillThere)
+				{
+					char		key[SECRET_NAME_MAXLEN];
+					PushedSecretEntry *entry;
+
+					strlcpy(key, name, SECRET_NAME_MAXLEN);
+					entry = hash_search(PushedSecrets, key, HASH_FIND, NULL);
+					entry->verifiedAt = xactStart;
+				}
+				else
+					toPush = lappend(toPush, sc);
+			}
+		}
 
 		foreach(lc, toPush)
 		{
@@ -435,6 +494,7 @@ ReconcileSecrets(Oid relationId, List *toPush, List *toDrop, List *toForget)
 			entry->relationId = relationId;
 			entry->serverOid = sc->serverOid;
 			entry->expiresAt = sc->expiresAt;
+			entry->verifiedAt = GetCurrentTransactionStartTimestamp();
 		}
 
 		foreach(lc, toDrop)
@@ -501,20 +561,21 @@ ReconcileSecrets(Oid relationId, List *toPush, List *toDrop, List *toForget)
  * ResolveStorageCredentials.
  */
 static void
-BestEffortReconcile(Oid relationId, List *toPush, List *toDrop,
-					List *toForget)
+BestEffortReconcile(Oid relationId, List *toPush, List *toVerify,
+					List *toDrop, List *toForget)
 {
 	MemoryContext callerContext = CurrentMemoryContext;
 	ResourceOwner callerOwner = CurrentResourceOwner;
 
-	Assert(toPush != NIL || toDrop != NIL || toForget != NIL);
+	Assert(toPush != NIL || toVerify != NIL || toDrop != NIL ||
+		   toForget != NIL);
 
 	BeginInternalSubTransaction(NULL);
 	MemoryContextSwitchTo(callerContext);
 
 	PG_TRY();
 	{
-		ReconcileSecrets(relationId, toPush, toDrop, toForget);
+		ReconcileSecrets(relationId, toPush, toVerify, toDrop, toForget);
 
 		ReleaseCurrentSubTransaction();
 		MemoryContextSwitchTo(callerContext);
