@@ -30,7 +30,7 @@ test_cases = [
     ("text_ge", "WHERE col_text >= 'jkl'", 'WHERE ("col_text" >= \'jkl\'::"text")'),
     ("texteq", "WHERE col_text = 'moo'", 'WHERE ("col_text" = \'moo\'::"text")'),
     ("textne", "WHERE col_text <> 'pqr'", 'WHERE ("col_text" <> \'pqr\'::"text")'),
-    ("textlike", "WHERE col_text LIKE col_text", "~~"),
+    ("textlike", "WHERE col_text LIKE col_text", '"like_escape"('),
     ("textlike", "WHERE col_text LIKE '%m%'", "~~"),
     ("textnlike", "WHERE col_text NOT LIKE '%q%'", "!~~"),
     ("texticlike", "WHERE col_text ILIKE '%M%'", "~~*"),
@@ -186,6 +186,279 @@ def test_name_column_query_pushdown(
     print(explain_result)
     assert f"Custom Plan Provider" in str(explain_result)
     assert f"Query Pushdown" in str(explain_result)
+
+
+# A backslash in a LIKE pattern escapes the next character. Only a constant
+# pattern without one keeps the operator.
+like_escape_test_cases = [
+    (
+        "like",
+        r"col_text LIKE 'a\_c'",
+        r"""WHERE "like_escape"("col_text", 'a\_c'::"text", '\'::"text")""",
+    ),
+    (
+        "not_like",
+        r"col_text NOT LIKE 'a\_c'",
+        r"""WHERE (NOT "like_escape"("col_text", 'a\_c'::"text", '\'::"text"))""",
+    ),
+    (
+        "ilike",
+        r"col_text ILIKE 'A\_C'",
+        r"""WHERE "ilike_escape"("col_text", 'A\_C'::"text", '\'::"text")""",
+    ),
+    (
+        "not_ilike",
+        r"col_text NOT ILIKE 'A\_C'",
+        r"""WHERE (NOT "ilike_escape"("col_text", 'A\_C'::"text", '\'::"text"))""",
+    ),
+    ("like_percent", r"col_text LIKE 'a\%c'", 'WHERE "like_escape"('),
+    ("like_backslash", r"col_text LIKE 'a\\bc'", 'WHERE "like_escape"('),
+    ("like_backslash_prefix", r"col_text LIKE 'C:\\%'", 'WHERE "like_escape"('),
+    ("like_escape_clause", "col_text LIKE 'a#_c' ESCAPE '#'", 'WHERE "like_escape"('),
+    (
+        "like_column",
+        "col_text LIKE col_pattern",
+        r"""WHERE "like_escape"("col_text", "col_pattern", '\'::"text")""",
+    ),
+    ("like_null_column", "(col_text LIKE col_pattern) IS NULL", '"like_escape"('),
+    ("like_null", "(col_text LIKE NULL) IS NULL", None),
+    (
+        "bpchar_like",
+        r"col_char LIKE 'a\_c'",
+        r"""WHERE "like_escape"("col_char", 'a\_c'::"text", '\'::"text")""",
+    ),
+    (
+        "bpchar_not_ilike",
+        r"col_char NOT ILIKE 'A\_C'",
+        'WHERE (NOT "ilike_escape"("col_char"',
+    ),
+    ("bpchar_padded", r"col_char LIKE 'a\_ '", 'WHERE "like_escape"("col_char"'),
+    (
+        "struct_field_like",
+        r"(col_struct).f LIKE 'a\_c'",
+        'WHERE "like_escape"(("col_struct")."f"',
+    ),
+    (
+        "struct_field_not_ilike",
+        r"(col_struct).f NOT ILIKE 'A\_C'",
+        'WHERE (NOT "ilike_escape"(("col_struct")."f"',
+    ),
+    (
+        "struct_field_regex",
+        "(col_struct).f ~ 'b'",
+        'WHERE "lake_regexp_matches"(("col_struct")."f"',
+    ),
+    (
+        "struct_field_like_no_backslash",
+        "(col_struct).f LIKE 'a_c%'",
+        """WHERE (("col_struct")."f" ~~ 'a_c%'::"text")""",
+    ),
+    (
+        "like_no_backslash",
+        "col_text LIKE 'a_c'",
+        """WHERE ("col_text" ~~ 'a_c'::"text")""",
+    ),
+    (
+        "not_ilike_no_backslash",
+        "col_text NOT ILIKE 'A_C'",
+        """WHERE ("col_text" !~~* 'A_C'::"text")""",
+    ),
+    (
+        "like_no_backslash_varchar",
+        "col_text LIKE 'a_c'::varchar",
+        """WHERE ("col_text" ~~ """,
+    ),
+]
+
+
+@pytest.mark.parametrize("table", ["parquet", "iceberg"])
+@pytest.mark.parametrize("pushdown", ["on", "off"])
+@pytest.mark.parametrize(
+    "test_id, condition, expected_expression",
+    like_escape_test_cases,
+    ids=[test_case[0] for test_case in like_escape_test_cases],
+)
+def test_like_escape_pushdown(
+    like_escape_tables,
+    pg_conn,
+    table,
+    pushdown,
+    test_id,
+    condition,
+    expected_expression,
+):
+    run_command(
+        f"SET LOCAL pg_lake_table.enable_full_query_pushdown TO {pushdown}", pg_conn
+    )
+    query = f"SELECT id FROM like_escape.{table} WHERE {condition}"
+    if expected_expression is None:
+        assert_remote_query_not_contains_expression(query, '"like_escape"(', pg_conn)
+    else:
+        assert_remote_query_contains_expression(query, expected_expression, pg_conn)
+    assert_query_results_on_tables(
+        query, pg_conn, [f"like_escape.{table}"], ["like_escape.heap"]
+    )
+
+
+# DuckDB picks the operator or the function when it has the parameter values
+@pytest.mark.parametrize("table", ["parquet", "iceberg"])
+@pytest.mark.parametrize("pushdown", ["on", "off"])
+@pytest.mark.parametrize(
+    "types, pattern, expected_pattern, values, expected_filter",
+    [
+        (
+            "text",
+            "$1",
+            '($1)::"text"',
+            ["'abc%'", r"'a\_c'", "NULL"],
+            "col_text>='abc' AND col_text<'abd'",
+        ),
+        (
+            "text, text",
+            "$1 || $2",
+            '(($1)::"text" || ($2)::"text")',
+            ["'ab', '%'", r"'a\', '_c'", "'a', NULL"],
+            "col_text>='ab' AND col_text<'ac'",
+        ),
+    ],
+    ids=["parameter", "concatenation"],
+)
+def test_like_escape_parameter_pushdown(
+    like_escape_tables,
+    pg_conn,
+    table,
+    pushdown,
+    types,
+    pattern,
+    expected_pattern,
+    values,
+    expected_filter,
+):
+    # an aggregate returns a row for the NULL pattern too
+    run_command(
+        f"""
+        SET LOCAL pg_lake_table.enable_full_query_pushdown TO {pushdown};
+        SET LOCAL plan_cache_mode TO force_generic_plan;
+        PREPARE like_escape_heap({types}) AS
+            SELECT count(*), min(id), max(id) FROM like_escape.heap
+            WHERE col_text LIKE {pattern};
+        PREPARE like_escape_{table}({types}) AS
+            SELECT count(*), min(id), max(id) FROM like_escape.{table}
+            WHERE col_text LIKE {pattern};
+        """,
+        pg_conn,
+    )
+
+    for value in values:
+        query = f"EXECUTE like_escape_{table}({value})"
+        assert_remote_query_contains_expression(
+            query,
+            rf"""WHEN (0 < "strpos"({expected_pattern}, '\'::"text")) THEN "like_escape"(""",
+            pg_conn,
+        )
+        assert_query_results_on_tables(
+            query, pg_conn, [f"like_escape_{table}"], ["like_escape_heap"]
+        )
+
+    # without a backslash the pattern is still a range filter
+    plan = run_query(
+        f"EXPLAIN (ANALYZE, VERBOSE) EXECUTE like_escape_{table}({values[0]})", pg_conn
+    )
+    assert f"Filters: {expected_filter}" in "\n".join(row[0] for row in plan)
+
+
+# a CASE would run the subquery twice
+def test_like_escape_subquery_pushdown(like_escape_tables, pg_conn):
+    run_command(
+        """
+        SET LOCAL plan_cache_mode TO force_generic_plan;
+        PREPARE like_escape_heap(text) AS SELECT count(*) FROM like_escape.heap
+            WHERE (SELECT max(col_text) FROM like_escape.heap) LIKE $1;
+        PREPARE like_escape_iceberg(text) AS SELECT count(*) FROM like_escape.iceberg
+            WHERE (SELECT max(col_text) FROM like_escape.iceberg) LIKE $1;
+        """,
+        pg_conn,
+    )
+    query = r"EXECUTE like_escape_iceberg('nul\l')"
+    assert_remote_query_contains_expression(query, '"like_escape"((', pg_conn)
+    assert_remote_query_not_contains_expression(query, "CASE", pg_conn)
+    assert_query_results_on_tables(
+        query, pg_conn, ["like_escape_iceberg"], ["like_escape_heap"]
+    )
+
+
+# DuckDB reads backslashes as is, whatever the setting is in PostgreSQL
+@pytest.mark.parametrize("pushdown", ["on", "off"])
+@pytest.mark.parametrize("pattern", ["col_pattern", r"E'a\\_c'"])
+def test_like_escape_nonstandard_strings(
+    like_escape_tables, pg_conn, pushdown, pattern
+):
+    if get_pg_version_num(pg_conn) >= 190000:
+        pytest.skip("standard_conforming_strings is always on in PostgreSQL 19")
+
+    run_command(
+        f"""
+        SET LOCAL pg_lake_table.enable_full_query_pushdown TO {pushdown};
+        SET LOCAL standard_conforming_strings TO off;
+        """,
+        pg_conn,
+    )
+    query = f"SELECT id FROM like_escape.iceberg WHERE col_text LIKE {pattern}"
+    assert_remote_query_contains_expression(query, r""", '\'::"text")""", pg_conn)
+    assert_query_results_on_tables(
+        query, pg_conn, ["like_escape.iceberg"], ["like_escape.heap"]
+    )
+
+
+@pytest.fixture
+def like_escape_tables(create_like_escape_tables, pg_conn):
+    yield
+
+    pg_conn.rollback()
+    run_command("DEALLOCATE ALL", pg_conn)
+    pg_conn.commit()
+
+
+@pytest.fixture(scope="module")
+def create_like_escape_tables(pg_conn, s3, extension):
+    location = f"s3://{TEST_BUCKET}/create_like_escape_tables"
+    run_command(
+        rf"""
+        CREATE SCHEMA like_escape;
+        CREATE TYPE like_escape.composite AS (f text);
+        CREATE TABLE like_escape.heap (
+            id int, col_text text, col_char char(3), col_pattern text,
+            col_struct like_escape.composite
+        );
+        INSERT INTO like_escape.heap VALUES
+            (1, 'a_c', 'a_c', 'a\_c', ROW('a_c')),
+            (2, 'abc', 'abc', 'a\_c', ROW('abc')),
+            (3, 'a%c', 'a%c', 'a\%c', ROW('a%c')),
+            (4, 'a\bc', 'a\b', 'a\\bc', ROW('a\bc')),
+            (5, 'C:\temp', 'C:\', 'C:\\%', ROW('C:\temp')),
+            (6, 'null', 'a_', NULL, NULL);
+
+        COPY like_escape.heap TO '{location}/data.parquet';
+        CREATE FOREIGN TABLE like_escape.parquet (
+            id int, col_text text, col_char char(3), col_pattern text,
+            col_struct like_escape.composite
+        ) SERVER pg_lake OPTIONS (path '{location}/data.parquet');
+
+        CREATE TABLE like_escape.iceberg (
+            id int, col_text text, col_char char(3), col_pattern text,
+            col_struct like_escape.composite
+        ) USING iceberg WITH (location = '{location}/iceberg/');
+        INSERT INTO like_escape.iceberg SELECT * FROM like_escape.heap;
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    yield
+
+    pg_conn.rollback()
+    run_command("DROP SCHEMA like_escape CASCADE", pg_conn)
+    pg_conn.commit()
 
 
 # create the table on both Postgres

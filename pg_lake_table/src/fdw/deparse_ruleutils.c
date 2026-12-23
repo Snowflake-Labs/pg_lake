@@ -645,6 +645,14 @@ DeparseQualifiedQuery(Query *query)
 							 PGC_USERSET, PGC_S_SESSION,
 							 GUC_ACTION_SAVE, true, 0, false);
 
+	/*
+	 * DuckDB always reads a backslash in a string literal as is, but with
+	 * standard_conforming_strings off PostgreSQL would deparse it as two.
+	 */
+	(void) set_config_option("standard_conforming_strings", "on",
+							 PGC_USERSET, PGC_S_SESSION,
+							 GUC_ACTION_SAVE, true, 0, false);
+
 	bool		pretty = false;
 	char	   *newQuery = pg_get_querydef(query, pretty);
 
