@@ -24,6 +24,7 @@ import threading
 import time
 from pathlib import Path
 
+import psycopg2
 import pytest
 from helpers.server import _pgduck_servers
 from utils_pytest import *
@@ -306,3 +307,76 @@ def test_cache_worker_survives_pgduck_down(
             "DROP FOREIGN TABLE IF EXISTS test_cache_after_restart", superuser_conn
         )
         superuser_conn.commit()
+
+
+def _set_pgduck_memory_limit(limit):
+    """Set DuckDB's memory_limit in pgduck_server and return the limit it reports.
+
+    pgduck_server only warns when DuckDB cannot shrink to the new limit, so the
+    caller has to check the returned value.
+    """
+    conn = psycopg2.connect(
+        host=server_params.PGDUCK_UNIX_DOMAIN_PATH, port=server_params.PGDUCK_PORT
+    )
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(f"SET GLOBAL memory_limit = '{limit}'")
+            cursor.execute("SELECT current_setting('memory_limit')")
+            return cursor.fetchone()[0]
+    finally:
+        conn.close()
+
+
+def test_fatal_out_of_memory_reports_engine_error(
+    s3, pg_conn, extension, pgduck_server
+):
+    """A write that runs pgduck_server out of memory reports DuckDB's error.
+
+    pgduck_server exits right after it sends a fatal error. The backend used to
+    see the closed connection while it waited for the end of the query, and
+    reported "lost connection to query engine" instead of the error it had
+    already received.
+    """
+    url = f"s3://{TEST_BUCKET}/test_pgduck_crash/out_of_memory.parquet"
+    restarted = False
+    try:
+        limit = _set_pgduck_memory_limit("1MB")
+        assert limit.endswith("KiB"), f"pgduck_server kept memory_limit {limit}"
+
+        run_command("SET client_min_messages TO log", pg_conn)
+        del pg_conn.notices[:]
+
+        with pytest.raises(psycopg2.Error) as exc_info:
+            run_command(
+                f"""
+                COPY (SELECT s, repeat(md5(s::text), 40) FROM generate_series(1, 20000) s)
+                TO '{url}'
+                """,
+                pg_conn,
+            )
+        pg_conn.rollback()
+
+        assert exc_info.value.pgcode == "53200", exc_info.value.pgerror
+        assert "Out of Memory Error" in exc_info.value.pgerror
+
+        class_lines = [n for n in pg_conn.notices if "pgduck_engine_error:" in n]
+        assert any(
+            "pgduck_engine_error: out_of_memory" in line for line in class_lines
+        ), f"expected the out_of_memory class, got {class_lines!r}"
+        for line in class_lines:
+            assert "lost_connection" not in line
+            assert "Out of Memory Error" not in line
+            assert url not in line
+
+        _restart_pgduck_server()
+        restarted = True
+
+        run_command(f"COPY (SELECT 1 AS id) TO '{url}'", pg_conn)
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        if not restarted:
+            # also undoes the memory limit when the write did not end the server
+            _kill_pgduck_server()
+            _restart_pgduck_server()

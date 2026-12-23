@@ -66,6 +66,8 @@ static bool StartCancelQuery(PGconn *conn, TimestampTz endtime);
 static bool FinishCancelQuery(PGconn *conn, TimestampTz endtime, bool consume_input);
 static bool WaitForLastResultWithTimeout(PGconn *conn, TimestampTz endtime,
 										 PGresult **result, bool *timed_out);
+static PGresult *TryWaitForResult(PGDuckConnection * pgDuckConnection,
+								  bool *connectionLost);
 typedef struct PGDuckTimeZoneEntry PGDuckTimeZoneEntry;
 typedef struct QueryEngineConnectionCacheEntry QueryEngineConnectionCacheEntry;
 
@@ -1328,7 +1330,29 @@ ExecuteQueryOnPGDuckConnection(PGDuckConnection * pgDuckConnection,
 PGresult *
 WaitForResult(PGDuckConnection * pgDuckConnection)
 {
+	bool		connectionLost = false;
+	PGresult   *result = TryWaitForResult(pgDuckConnection, &connectionLost);
+
+	if (connectionLost)
+	{
+		LogPGDuckErrorClass("lost_connection");
+		ereport(ERROR, (errmsg("lost connection to query engine")));
+	}
+
+	return result;
+}
+
+
+/*
+ * TryWaitForResult is like WaitForResult, but returns NULL and sets
+ * *connectionLost when the connection breaks.
+ */
+static PGresult *
+TryWaitForResult(PGDuckConnection * pgDuckConnection, bool *connectionLost)
+{
 	PGconn	   *conn = pgDuckConnection->conn;
+
+	*connectionLost = false;
 
 	while (PQisBusy(conn))
 	{
@@ -1357,8 +1381,8 @@ WaitForResult(PGDuckConnection * pgDuckConnection)
 			if (!PQconsumeInput(conn))
 			{
 				/*
-				 * Do not release the connection here: WaitForResult does not
-				 * own it.  Connection lifetime is the caller's
+				 * Do not release the connection here: TryWaitForResult does
+				 * not own it.  Connection lifetime is the caller's
 				 * responsibility: either an enclosing PG_TRY/PG_FINALLY
 				 * releases it, or the transaction/subtransaction abort
 				 * callback (PGDuckClientTransactionCallback /
@@ -1366,8 +1390,8 @@ WaitForResult(PGDuckConnection * pgDuckConnection)
 				 * Releasing here would risk a double-free or PQfinish() of a
 				 * connection the caller still holds a pointer to.
 				 */
-				LogPGDuckErrorClass("lost_connection");
-				ereport(ERROR, (errmsg("lost connection to query engine")));
+				*connectionLost = true;
+				return NULL;
 			}
 		}
 	}
@@ -1398,7 +1422,22 @@ WaitForLastResult(PGDuckConnection * pgDuckConnection)
 	{
 		for (;;)
 		{
-			PGresult   *res = WaitForResult(pgDuckConnection);
+			bool		connectionLost = false;
+			PGresult   *res = TryWaitForResult(pgDuckConnection, &connectionLost);
+
+			if (connectionLost)
+			{
+				/*
+				 * pgduck_server exits right after sending a fatal error, such
+				 * as running out of memory, so that error is the one to
+				 * report.
+				 */
+				if (last_res != NULL && PGDuckResultHasError(last_res))
+					break;
+
+				LogPGDuckErrorClass("lost_connection");
+				ereport(ERROR, (errmsg("lost connection to query engine")));
+			}
 
 			if (res == NULL)
 				break;			/* query is complete */
