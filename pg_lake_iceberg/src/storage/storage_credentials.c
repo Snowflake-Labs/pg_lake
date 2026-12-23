@@ -37,6 +37,7 @@
 #include "pg_lake/pgduck/vended_secrets.h"
 #include "pg_lake/rest_catalog/rest_catalog.h"
 #include "pg_lake/storage/storage_credentials.h"
+#include "pg_lake/util/catalog_type.h"
 
 /* Deterministic vended-secret names fit comfortably below this. */
 #define SECRET_NAME_MAXLEN 128
@@ -210,9 +211,14 @@ EnsureStorageCredentialsForRelation(Oid relationId)
 
 
 /*
- * ForgetStorageCredentials drops every secret this backend pushed for
- * the relation.  See storage_credentials.h for why a dropped relation
- * must not leave its secrets behind.
+ * ForgetStorageCredentials drops every secret pushed for the relation,
+ * by this backend or another.  See storage_credentials.h for why a
+ * dropped relation must not leave its secrets behind.
+ *
+ * What another backend pushed is found by asking the catalog what it
+ * vends for the table, and dropping the secrets under each scope, the way
+ * a withdrawal does.  That is best-effort: with vending off, or a catalog
+ * that cannot be reached, only this backend's own secrets go.
  */
 void
 ForgetStorageCredentials(Oid relationId)
@@ -220,19 +226,29 @@ ForgetStorageCredentials(Oid relationId)
 	HASH_SEQ_STATUS seq;
 	PushedSecretEntry *entry;
 	List	   *toDrop = NIL;
+	List	   *toForget = NIL;
 
-	if (PushedSecrets == NULL || !OidIsValid(relationId))
+	if (!OidIsValid(relationId))
 		return;
 
-	hash_seq_init(&seq, PushedSecrets);
-	while ((entry = hash_seq_search(&seq)) != NULL)
+	if (PushedSecrets != NULL)
 	{
-		if (entry->relationId == relationId)
-			toDrop = lappend(toDrop, entry);
+		hash_seq_init(&seq, PushedSecrets);
+		while ((entry = hash_seq_search(&seq)) != NULL)
+		{
+			if (entry->relationId == relationId)
+				toDrop = lappend(toDrop, entry);
+		}
 	}
 
-	if (toDrop != NIL)
-		BestEffortReconcile(relationId, NIL, NIL, toDrop, NIL);
+	if (IsExternalRestCatalogType(GetIcebergCatalogType(relationId)))
+		toForget = ResolveStorageCredentials(relationId);
+
+	if (toDrop != NIL || toForget != NIL)
+	{
+		InitPushedSecretsIfNeeded();
+		BestEffortReconcile(relationId, NIL, NIL, toDrop, toForget);
+	}
 }
 
 

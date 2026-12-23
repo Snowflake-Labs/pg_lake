@@ -140,12 +140,15 @@ typedef struct StorageCredential
 extern PGDLLEXPORT void EnsureStorageCredentialsForRelation(Oid relationId);
 
 /*
- * ForgetStorageCredentials drops any secrets this backend pushed for the
- * relation.  Call it once the relation's storage no longer needs to be
- * reached, which for a read-only table is the moment it is dropped: it
- * owns none of the files it reads, so its drop queues no deletes.  Left
- * behind, an expired secret would still win DuckDB's longest-scope match
- * for everything under that prefix.
+ * ForgetStorageCredentials drops the secrets pushed for the relation, by
+ * this backend or another.  Call it once the relation's storage no longer
+ * needs to be reached, which for a read-only table is the moment it is
+ * dropped: it owns none of the files it reads, so its drop queues no
+ * deletes.  Left behind, an expired secret would still win DuckDB's
+ * longest-scope match for everything under that prefix.
+ *
+ * Another backend's secrets are found through the catalog, so they are
+ * dropped only when vending is on and the catalog can be reached.
  */
 extern PGDLLEXPORT void ForgetStorageCredentials(Oid relationId);
 

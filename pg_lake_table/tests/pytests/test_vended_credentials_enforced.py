@@ -1787,6 +1787,95 @@ def _vended_secrets_at(pgduck_conn, location):
     return [r for r in rows if r[1] and location in r[1]]
 
 
+def test_vended_secret_dropped_with_read_only_table_by_another_backend(
+    superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
+):
+    """A backend that never read the table still removes its secret on DROP."""
+    if installcheck or not _HAVE_PYICEBERG:
+        return
+
+    server = enforcing_s3_server
+    schema = "mv_ro_drop_other"
+    table = "vc_ro_drop_other"
+    tables, location, httpd, thread = _serve_vended_table(
+        server, pgduck_conn, superuser_conn, schema, table, "rdo"
+    )
+
+    pusher = dropper = None
+    try:
+        run_command(f"CREATE SCHEMA IF NOT EXISTS {schema}", superuser_conn)
+        superuser_conn.commit()
+        _attach_read_only(superuser_conn, schema, table)
+
+        pusher = open_pg_conn()
+        assert _scan_count(pusher, schema, table) == 10
+        assert _vended_secrets_at(pgduck_conn, location), "no vended secret pushed"
+
+        dropper = open_pg_conn()
+        run_command(f"DROP TABLE {schema}.{table}", dropper)
+        dropper.commit()
+
+        leftover = _vended_secrets_at(pgduck_conn, location)
+        assert not leftover, f"vended secret outlived its table: {leftover}"
+
+    finally:
+        for c in (pusher, dropper):
+            if c is not None:
+                c.close()
+        server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        _stop_mock_catalog(httpd, thread, conn=superuser_conn)
+
+
+def test_backend_repushes_a_secret_another_backend_dropped_with_the_table(
+    superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
+):
+    """The backend that pushed a secret reads the recreated table.
+
+    The drop took the secret away, so the pusher must not go on believing it
+    is in pgduck_server.
+    """
+    if installcheck or not _HAVE_PYICEBERG:
+        return
+
+    server = enforcing_s3_server
+    schema = "mv_ro_recreate"
+    table = "vc_ro_recreate"
+    tables, location, httpd, thread = _serve_vended_table(
+        server, pgduck_conn, superuser_conn, schema, table, "rrc"
+    )
+
+    pusher = dropper = None
+    try:
+        run_command(f"CREATE SCHEMA IF NOT EXISTS {schema}", superuser_conn)
+        superuser_conn.commit()
+        _attach_read_only(superuser_conn, schema, table)
+
+        pusher = open_pg_conn()
+        assert _scan_count(pusher, schema, table) == 10
+
+        dropper = open_pg_conn()
+        run_command(f"DROP TABLE {schema}.{table}", dropper)
+        dropper.commit()
+        assert not _vended_secrets_at(pgduck_conn, location)
+
+        _attach_read_only(superuser_conn, schema, table)
+
+        assert _scan_count(pusher, schema, table) == 10
+
+    finally:
+        for c in (pusher, dropper):
+            if c is not None:
+                c.close()
+        server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        _stop_mock_catalog(httpd, thread, conn=superuser_conn)
+
+
 def test_backend_repushes_a_secret_pgduck_server_lost(
     superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
 ):
@@ -1870,6 +1959,95 @@ def test_backend_repushes_after_another_backend_saw_vending_withdrawn(
             if c is not None:
                 c.close()
         server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        _stop_mock_catalog(httpd, thread, conn=superuser_conn)
+
+
+def test_rolled_back_drop_leaves_the_table_readable(
+    superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
+):
+    """A DROP that is rolled back has already taken the secret away."""
+    if installcheck or not _HAVE_PYICEBERG:
+        return
+
+    server = enforcing_s3_server
+    schema = "mv_ro_rollback"
+    table = "vc_ro_rollback"
+    tables, location, httpd, thread = _serve_vended_table(
+        server, pgduck_conn, superuser_conn, schema, table, "rrb"
+    )
+
+    reader = dropper = None
+    try:
+        run_command(f"CREATE SCHEMA IF NOT EXISTS {schema}", superuser_conn)
+        superuser_conn.commit()
+        _attach_read_only(superuser_conn, schema, table)
+
+        reader = open_pg_conn()
+        assert _scan_count(reader, schema, table) == 10
+
+        dropper = open_pg_conn()
+        run_command(f"DROP TABLE {schema}.{table}", dropper)
+        assert not _vended_secrets_at(pgduck_conn, location)
+        dropper.rollback()
+
+        assert _scan_count(reader, schema, table) == 10
+
+    finally:
+        for c in (reader, dropper):
+            if c is not None:
+                c.close()
+        server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
+        superuser_conn.commit()
+        _stop_mock_catalog(httpd, thread, conn=superuser_conn)
+
+
+def test_dropping_one_table_leaves_another_on_the_same_catalog_table_readable(
+    superuser_conn, pgduck_conn, extension, installcheck, enforcing_s3_server
+):
+    """Two tables attached to one catalog table share a secret."""
+    if installcheck or not _HAVE_PYICEBERG:
+        return
+
+    server = enforcing_s3_server
+    schema = "mv_ro_shared"
+    table = "vc_ro_shared"
+    tables, location, httpd, thread = _serve_vended_table(
+        server, pgduck_conn, superuser_conn, schema, table, "rsh"
+    )
+
+    reader = dropper = None
+    try:
+        run_command(f"CREATE SCHEMA IF NOT EXISTS {schema}", superuser_conn)
+        superuser_conn.commit()
+        _attach_read_only(superuser_conn, schema, table)
+        run_command(
+            f"""CREATE TABLE {schema}.{table}_twin ()
+                USING iceberg
+                WITH (catalog='rest', read_only=True, catalog_table_name='{table}')""",
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        reader = open_pg_conn()
+        assert _scan_count(reader, schema, f"{table}_twin") == 10
+
+        dropper = open_pg_conn()
+        run_command(f"DROP TABLE {schema}.{table}", dropper)
+        dropper.commit()
+
+        assert _scan_count(reader, schema, f"{table}_twin") == 10
+
+    finally:
+        for c in (reader, dropper):
+            if c is not None:
+                c.close()
+        server.relax()
+        run_command(f"DROP TABLE IF EXISTS {schema}.{table}_twin", superuser_conn)
         run_command(f"DROP TABLE IF EXISTS {schema}.{table}", superuser_conn)
         run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", superuser_conn)
         superuser_conn.commit()
