@@ -4,6 +4,7 @@ import array
 import duckdb
 import math
 import json
+import re
 from decimal import *
 from utils_pytest import *
 
@@ -625,3 +626,333 @@ def test_array_containment_composite_not_pushed(pg_conn, s3, extension):
         pg_conn,
     )
     pg_conn.commit()
+
+
+# DuckDB compares with ANY or ALL of a NULL list as if the list were empty, so a
+# NULL array is replaced by [NULL] before the comparison is sent.
+NULL_ARRAY_COLUMNS = "id int, n int, na int[]"
+
+null_array_cases = [
+    (f"{name}_{quantifier}", f"n {operator} {quantifier} (na)")
+    for name, operator in [
+        ("eq", "="),
+        ("ne", "<>"),
+        ("lt", "<"),
+        ("le", "<="),
+        ("gt", ">"),
+        ("ge", ">="),
+    ]
+    for quantifier in ["any", "all"]
+] + [
+    ("not_eq_any", "NOT (n = ANY (na))"),
+    ("not_ne_all", "NOT (n <> ALL (na))"),
+    ("null_const_any", "n = ANY (NULL::int[])"),
+    ("null_const_all", "n <> ALL (NULL::int[])"),
+    ("cast_any", "n::numeric = ANY (na::numeric[])"),
+    ("cast_all", "n::numeric <> ALL (na::numeric[])"),
+]
+
+
+@pytest.fixture(scope="module")
+def null_array_tables(pg_conn, s3, request, extension):
+    url = f"s3://{TEST_BUCKET}/{request.node.name}/null_array/data.parquet"
+
+    run_command(
+        f"""
+        CREATE SCHEMA null_array;
+        CREATE TABLE null_array.heap ({NULL_ARRAY_COLUMNS});
+        INSERT INTO null_array.heap VALUES
+            (1, 1, NULL), (2, 2, '{{2}}'), (3, 3, '{{9}}'), (4, NULL, NULL),
+            (5, 5, '{{}}'), (6, 6, '{{6,NULL}}'), (7, 7, '{{1,NULL}}'),
+            (8, NULL, '{{1}}'), (9, NULL, '{{}}');
+
+        CREATE TABLE null_array.lake ({NULL_ARRAY_COLUMNS}) USING iceberg
+            WITH (location = 's3://{TEST_BUCKET}/{request.node.name}/null_array/lake');
+        INSERT INTO null_array.lake SELECT * FROM null_array.heap;
+
+        COPY null_array.heap TO '{url}';
+        CREATE FOREIGN TABLE null_array.parquet ({NULL_ARRAY_COLUMNS})
+            SERVER pg_lake OPTIONS (path '{url}');
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    yield
+
+    pg_conn.rollback()
+    run_command("DROP SCHEMA null_array CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+@pytest.fixture(params=["on", "off"], ids=["full_pushdown", "scan_pushdown"])
+def full_query_pushdown(request, pg_conn, null_array_tables):
+    run_command(
+        f"SET pg_lake_table.enable_full_query_pushdown TO {request.param}", pg_conn
+    )
+    yield request.param
+    pg_conn.rollback()
+    run_command("RESET pg_lake_table.enable_full_query_pushdown", pg_conn)
+    pg_conn.commit()
+
+
+def assert_null_array_matches_heap(query, pg_conn):
+    """The query reads null_array.lake. It may return no rows, as on heap."""
+    expected = run_query(query.replace("null_array.lake", "null_array.heap"), pg_conn)
+    assert run_query(query, pg_conn) == expected, query
+
+    # a column of a file that we did not write is sent as it is
+    if not re.search(r"\bna\b", query):
+        parquet_query = query.replace("null_array.lake", "null_array.parquet")
+        assert run_query(parquet_query, pg_conn) == expected, parquet_query
+
+
+@pytest.mark.parametrize(
+    "test_id, expression", null_array_cases, ids=[case[0] for case in null_array_cases]
+)
+def test_null_array_any_all(pg_conn, full_query_pushdown, test_id, expression):
+    for query in [
+        f"SELECT id, {expression} FROM null_array.lake ORDER BY id",
+        f"SELECT id FROM null_array.lake WHERE {expression} ORDER BY id",
+        f"SELECT id FROM null_array.lake WHERE ({expression}) IS NULL ORDER BY id",
+        f"SELECT id FROM null_array.lake WHERE ({expression}) IS NOT TRUE ORDER BY id",
+    ]:
+        assert_null_array_matches_heap(query, pg_conn)
+
+
+@pytest.mark.parametrize("plan_cache_mode", ["force_custom_plan", "force_generic_plan"])
+def test_null_array_parameter(pg_conn, full_query_pushdown, plan_cache_mode):
+    run_command(f"SET LOCAL plan_cache_mode TO {plan_cache_mode}", pg_conn)
+
+    for expression in [
+        "n = ANY ($1)",
+        "n <> ALL ($1)",
+        "NOT (n = ANY ($1))",
+        "(n < ANY ($1)) IS NULL",
+        "(n >= ALL ($1)) IS NULL",
+    ]:
+        results = {}
+
+        for table in ["heap", "lake", "parquet"]:
+            run_command(
+                f"""PREPARE null_array_{table}(int[]) AS
+                    SELECT id FROM null_array.{table} WHERE {expression} ORDER BY id""",
+                pg_conn,
+            )
+            results[table] = [
+                run_query(f"EXECUTE null_array_{table}({value})", pg_conn)
+                for value in ["NULL", "'{}'", "'{2,5}'", "'{2,NULL}'"]
+            ]
+            run_command(f"DEALLOCATE null_array_{table}", pg_conn)
+
+        assert results["lake"] == results["heap"], expression
+        assert results["parquet"] == results["heap"], expression
+
+
+def test_null_array_join(pg_conn, full_query_pushdown):
+    # the left join adds NULL arrays, and generate_series keeps the join local
+    for query in [
+        """SELECT a.id FROM null_array.lake a LEFT JOIN null_array.lake b
+           ON a.id = b.id + 3 WHERE NOT (a.n = ANY (b.na)) ORDER BY a.id""",
+        """SELECT a.id, b.id FROM null_array.lake a JOIN null_array.lake b
+           ON a.n <> ALL (b.na) ORDER BY a.id, b.id""",
+        """SELECT a.id FROM null_array.lake a, generate_series(1, 2) s
+           WHERE a.n <> ALL (a.na) ORDER BY a.id""",
+        """SELECT a.id, (SELECT count(*) FROM null_array.lake b WHERE b.n <> ALL (a.na))
+           FROM null_array.lake a ORDER BY a.id""",
+        """SELECT na FROM null_array.lake GROUP BY na
+           HAVING (max(n) <> ALL (na)) IS NULL ORDER BY na""",
+    ]:
+        assert_null_array_matches_heap(query, pg_conn)
+
+
+def test_null_array_update_delete(pg_conn, full_query_pushdown):
+    for command in [
+        "DELETE FROM null_array.{t} WHERE n <> ALL (na)",
+        "DELETE FROM null_array.{t} WHERE NOT (n = ANY (na))",
+        "UPDATE null_array.{t} SET n = -1 WHERE n <> ALL (na)",
+        """PREPARE null_array_delete(int[]) AS
+           DELETE FROM null_array.{t} WHERE id <> ALL ($1);
+           EXECUTE null_array_delete(NULL)""",
+    ]:
+        rows = {}
+
+        for table in ["heap", "lake"]:
+            run_command("SAVEPOINT before_change", pg_conn)
+            run_command(command.format(t=table), pg_conn)
+            rows[table] = run_query(
+                f"SELECT id, n FROM null_array.{table} ORDER BY id", pg_conn
+            )
+            run_command("ROLLBACK TO before_change; DEALLOCATE ALL", pg_conn)
+
+        assert len(rows["heap"]) > 0
+        assert rows["lake"] == rows["heap"], command
+
+
+@pytest.mark.parametrize(
+    "column_type, first, second",
+    [
+        ("bigint", "1", "2"),
+        ("float8", "1.5", "2"),
+        ("numeric", "1.5", "2"),
+        ("numeric(10,2)", "1.25", "2"),
+        # equal up to the last digit, so the scale must stay the same
+        ("numeric(38,30)", "1." + "1" * 30, "1." + "1" * 29 + "2"),
+        # text in DuckDB
+        ("numeric(50,2)", "1.25", "2.25"),
+        ("text", "a", "b"),
+        ("char(3)", "a", "b"),
+        ("bool", "t", "f"),
+        ("date", "2026-01-01", "2026-02-01"),
+        ("timestamptz", "2026-01-01 01:02:03+02", "2026-02-01 00:00:00+00"),
+        # DuckDB does not accept NULL::timestamptz(3)
+        ("timestamptz(3)", "2026-01-01 01:02:03+02", "2026-02-01 00:00:00+00"),
+        ("uuid", "0" * 31 + "1", "0" * 31 + "2"),
+        ("bytea", r"\x01", r"\x02"),
+    ],
+)
+def test_null_array_element_types(
+    pg_conn, s3, full_query_pushdown, column_type, first, second
+):
+    type_name = re.sub(r"\W", "_", column_type)
+    location = f"s3://{TEST_BUCKET}/null_array_types/{full_query_pushdown}/{type_name}"
+    columns = f"id int, x {column_type}, xa {column_type}[]"
+
+    # replaces the tables until the rollback at the end of the test
+    run_command(
+        f"""
+        DROP TABLE null_array.heap, null_array.lake;
+        CREATE TABLE null_array.heap ({columns});
+        INSERT INTO null_array.heap VALUES
+            (1, '{first}', NULL),
+            (2, '{first}', ARRAY['{first}']::{column_type}[]),
+            (3, '{second}', ARRAY['{first}']::{column_type}[]),
+            (4, '{second}', ARRAY['{first}', NULL]::{column_type}[]),
+            (5, '{second}', '{{}}'),
+            (6, NULL, NULL);
+        CREATE TABLE null_array.lake ({columns}) USING iceberg
+            WITH (location = '{location}/lake');
+        INSERT INTO null_array.lake SELECT * FROM null_array.heap;
+        """,
+        pg_conn,
+    )
+
+    for expression in ["x = ANY (xa)", "x <> ALL (xa)", "(x <> ALL (xa)) IS NULL"]:
+        query = f"SELECT id FROM null_array.lake WHERE {expression} ORDER BY id"
+        expected = run_query(query.replace(".lake", ".heap"), pg_conn)
+        assert run_query(query, pg_conn) == expected, expression
+
+
+def test_other_array_remote_query(pg_conn, full_query_pushdown):
+    # other arrays are sent as they are
+    text_array = """('["2","5"]'::"text")::integer[]"""
+    array = "ARRAY[2, 5]" if full_query_pushdown == "on" else text_array
+
+    for expression, expected in [
+        ("n = ANY (ARRAY[2, 5])", f'"n" = ANY ({array})'),
+        ("n <> ALL ('{2,5}'::int[])", f'"n" <> ALL ({text_array})'),
+        ("n IN (2, 5)", f'"n" = ANY ({array})'),
+        ("n NOT IN (2, 5)", f'"n" <> ALL ({array})'),
+        ("n = ANY (COALESCE(na, '{}'))", ""),
+        # DuckDB returns NULL for this, and PostgreSQL returns na
+        ("n = ANY (na || NULL::int[])", ""),
+    ]:
+        query = f"SELECT * FROM null_array.lake WHERE {expression}"
+        assert_remote_query_contains_expression(query, expected, pg_conn)
+        assert_remote_query_not_contains_expression(query, "[null]", pg_conn)
+
+    # the file can have another type than the column
+    query = "SELECT * FROM null_array.parquet WHERE n = ANY (na)"
+    assert_remote_query_not_contains_expression(query, "[null]", pg_conn)
+
+
+@pytest.mark.parametrize("plan_cache_mode", ["force_custom_plan", "force_generic_plan"])
+@pytest.mark.parametrize(
+    "param_type, expression",
+    [
+        # DuckDB gives || of two NULLs no type, and neither side has a precision
+        ("numeric[]", "abs(n::numeric) = ANY ($1 || $1)"),
+        ("numeric[]", "max(n::numeric) = ANY ($1 || $1)"),
+        # DuckDB cannot join on these unless it knows that the array is empty
+        ("interval[]", "NOT (n * interval '1 day' >= ALL ($1))"),
+        ("interval[]", "n * interval '1 day' < ANY ($1)"),
+    ],
+    ids=["numeric", "numeric_having", "interval_all", "interval_any"],
+)
+def test_null_array_parameter_does_not_fail(
+    pg_conn, full_query_pushdown, plan_cache_mode, param_type, expression
+):
+    run_command(f"SET LOCAL plan_cache_mode TO {plan_cache_mode}", pg_conn)
+    clause = "GROUP BY id HAVING" if "max(" in expression else "WHERE"
+
+    for table in ["heap", "lake", "parquet"]:
+        run_command(
+            f"""PREPARE null_array_{table}({param_type}) AS
+                SELECT id FROM null_array.{table} {clause} {expression}""",
+            pg_conn,
+        )
+        assert run_query(f"EXECUTE null_array_{table}(NULL)", pg_conn) == []
+
+        # a generic plan is explained with NULL parameters
+        run_query(f"EXPLAIN (VERBOSE) EXECUTE null_array_{table}(NULL)", pg_conn)
+        run_command(f"DEALLOCATE null_array_{table}", pg_conn)
+
+
+def test_null_array_constant_does_not_fail(pg_conn, full_query_pushdown):
+    for query in [
+        """SELECT id FROM null_array.lake
+           WHERE abs(n::numeric) = ANY (NULL::numeric[] || NULL::numeric[])""",
+        """SELECT id FROM null_array.lake
+           WHERE n * interval '1 day' < ANY (NULL::interval[])""",
+        """WITH x AS MATERIALIZED (
+               SELECT id, n, NULL::numeric[] || NULL::numeric[] AS a
+               FROM null_array.lake)
+           SELECT id FROM x WHERE abs(n::numeric) = ANY (a)""",
+    ]:
+        assert_null_array_matches_heap(query, pg_conn)
+
+
+def test_null_array_remote_query(pg_conn, full_query_pushdown):
+    run_command(
+        """
+        SET LOCAL plan_cache_mode TO force_generic_plan;
+        PREPARE null_array_remote(int[]) AS
+        SELECT * FROM null_array.lake WHERE n = ANY ($1)""",
+        pg_conn,
+    )
+    for query, expected in [
+        (
+            "EXECUTE null_array_remote('{2,5}')",
+            "ANY (COALESCE(($1)::integer[], '[null]'))",
+        ),
+        (
+            "SELECT * FROM null_array.lake WHERE n = ANY (na)",
+            """ANY (COALESCE("na", '[null]'))""",
+        ),
+    ]:
+        assert_remote_query_contains_expression(query, expected, pg_conn)
+
+        if full_query_pushdown == "on":
+            assert_query_pushdownable(query, pg_conn)
+
+    run_command("DEALLOCATE null_array_remote", pg_conn)
+
+
+def test_null_array_composite_without_strict_pushdown(superuser_conn, s3, extension):
+    # DuckDB does not return NULL for every comparison of a struct with NULL
+    run_command(
+        f"""
+        CREATE TYPE null_array_pair AS (a int, b int);
+        CREATE TABLE null_array_pairs (c null_array_pair, ca null_array_pair[])
+            USING iceberg WITH (location = 's3://{TEST_BUCKET}/null_array_pairs');
+        INSERT INTO null_array_pairs
+        VALUES ((1, 2), ARRAY[(1, 2), (3, 4)]::null_array_pair[]), ((1, 2), NULL);
+        SET LOCAL pg_lake_table.enable_strict_pushdown TO off;
+        """,
+        superuser_conn,
+    )
+    query = "SELECT count(*) FROM null_array_pairs WHERE c < ANY (ca)"
+    assert_query_pushdownable(query, superuser_conn)
+    assert run_query(query, superuser_conn)[0][0] == 1
+
+    superuser_conn.rollback()

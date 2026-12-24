@@ -222,7 +222,7 @@ def test_text_casts_of_nested_type_values_are_computed(pg_conn, text_cast_tables
             ("SELECT id, ('{x}'::text)::int[] FROM text_cast.lake", "($1)::integer[]"),
             (
                 "SELECT id FROM text_cast.lake WHERE id = ANY (($1::text)::int[])",
-                "ANY (($1)::integer[])",
+                "ANY (COALESCE(($1)::integer[], ",
             ),
         ]:
             for explain in ["EXPLAIN (VERBOSE)", "EXPLAIN (VERBOSE, GENERIC_PLAN)"]:
