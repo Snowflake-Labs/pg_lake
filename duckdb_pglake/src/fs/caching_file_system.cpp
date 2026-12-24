@@ -374,27 +374,33 @@ PGLakeCachingFileSystem::Glob(const string &urlPattern, FileOpener *opener)
 
 
 /*
- * Copied from S3FileSystem because we want to call our own Glob
- * with some modifications to avoid showing nocache prefix.
+ * Copied from S3FileSystem with some modifications to avoid showing nocache
+ * prefix.
+ *
+ * We call Glob on the remote file system directly, because our own Glob looks
+ * for a file named like the pattern when nothing matches. The ** at the end
+ * already matches any file name, so for an empty directory that would only add
+ * a request.
  */
 bool
 PGLakeCachingFileSystem::ListFiles(const string &directory,
 							 const std::function<void(const string &, bool)> &callback,
 							 FileOpener *opener)
 {
-	string trimmed_dir = directory;
-	StringUtil::RTrim(trimmed_dir, PathSeparator(trimmed_dir));
-	auto globResult = Glob(JoinPath(trimmed_dir, "**"), opener);
+	string url = directory;
+
+	if (StringUtil::StartsWith(url, NO_CACHE_PREFIX))
+		url = url.substr(NO_CACHE_PREFIX.length());
+
+	StringUtil::RTrim(url, PathSeparator(url));
+	auto globResult = remoteFs->Glob(JoinPath(url, "**"), opener);
 
 	if (globResult.empty()) {
 		return false;
 	}
 
-	bool noCache = StringUtil::StartsWith(directory, NO_CACHE_PREFIX);
-
 	for (const OpenFileInfo &file : globResult) {
-		string url = noCache ? file.path.substr(NO_CACHE_PREFIX.length()) : file.path;
-		callback(url, false);
+		callback(file.path, false);
 	}
 
 	return true;

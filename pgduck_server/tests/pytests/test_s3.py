@@ -107,6 +107,47 @@ def test_s3_connection_caching(s3, pgduck_conn):
     pgduck_conn.rollback()
 
 
+def test_copy_to_folder_lists_it_once(s3, pgduck_conn):
+    """
+    A COPY that can write several files first checks that its target folder is
+    empty. That takes one list request, and no lookup of a file named "**".
+    """
+    folder = f"{TEST_BUCKET}/test_copy_to_folder_lists_it_once"
+
+    def copy_to(url):
+        perform_query(
+            f"""
+            COPY (SELECT * FROM generate_series(1,100))
+            TO '{url}' WITH (format 'parquet', file_size_bytes '512MB');
+        """,
+            pgduck_conn,
+        )
+
+    perform_query("CALL enable_logging('HTTP')", pgduck_conn)
+    try:
+        copy_to(f"s3://{folder}")
+
+        results = perform_query_on_cursor(
+            """
+            SELECT request.type::text, count(*)
+            FROM duckdb_logs_parsed('HTTP')
+            WHERE request.url LIKE '%test_copy_to_folder_lists_it_once%'
+            GROUP BY ALL ORDER BY ALL
+        """,
+            pgduck_conn,
+        )
+        assert results == [("GET", 1), ("PUT", 1)]
+    finally:
+        perform_query("CALL disable_logging()", pgduck_conn)
+        perform_query("CALL truncate_duckdb_logs()", pgduck_conn)
+
+    # the check finds the file that the first COPY wrote
+    for url in (f"s3://{folder}", f"nocaches3://{folder}"):
+        with pytest.raises(psycopg2.Error, match="is not empty"):
+            copy_to(url)
+        pgduck_conn.rollback()
+
+
 def test_copy_to_parquet_gcs(gcs, pgduck_conn):
     perform_query(
         f"""
