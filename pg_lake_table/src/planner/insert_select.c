@@ -407,12 +407,9 @@ RelationSuitableForPushdown(Relation relation, bool allowDefaultConsts)
 			return false;
 		}
 
-		if (allowDefaultConsts && constr->num_defval > 0)
-		{
-			return true;
-		}
-
-		return false;
+		/* defaults still need the partition and trigger checks below */
+		if (!allowDefaultConsts || constr->num_defval == 0)
+			return false;
 	}
 
 	/*

@@ -1625,3 +1625,60 @@ def test_explain_shows_temporal_validation_wrapper(
         run_command("RESET search_path;", pg_conn)
         run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE;", pg_conn)
         pg_conn.commit()
+
+
+def test_insert_select_default_with_trigger(
+    s3, pg_conn, extension, with_default_location
+):
+    # a column default must not let INSERT..SELECT skip row triggers
+    run_command(
+        """
+        CREATE SCHEMA test_default_with_trigger;
+        SET search_path TO test_default_with_trigger;
+
+        CREATE TABLE with_trigger (id int, tag text DEFAULT 'default') USING iceberg;
+
+        CREATE FUNCTION set_tag() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN NEW.tag := 'trigger'; RETURN NEW; END; $$;
+        CREATE TRIGGER set_tag BEFORE INSERT ON with_trigger
+        FOR EACH ROW EXECUTE FUNCTION set_tag();
+        """,
+        pg_conn,
+    )
+
+    results = run_query(
+        "EXPLAIN (ANALYZE, COSTS OFF) INSERT INTO with_trigger SELECT i FROM generate_series(1,10) i",
+        pg_conn,
+    )
+    assert "Custom Scan (Query Pushdown)" not in str(results)
+
+    results = run_query(
+        "SELECT tag, count(*) FROM with_trigger GROUP BY tag ORDER BY tag", pg_conn
+    )
+    assert results == [["trigger", 10]]
+
+    pg_conn.rollback()
+
+
+def test_insert_select_default_into_partition(
+    s3, pg_conn, extension, with_default_location
+):
+    # a column default must not let INSERT..SELECT skip the partition bound check
+    run_command(
+        """
+        CREATE SCHEMA test_default_into_partition;
+        SET search_path TO test_default_into_partition;
+
+        CREATE TABLE parent (id int, tag text DEFAULT 'default') PARTITION BY RANGE (id);
+        CREATE TABLE child PARTITION OF parent FOR VALUES FROM (1) TO (100) USING iceberg;
+        """,
+        pg_conn,
+    )
+
+    results = run_query(
+        "EXPLAIN (COSTS OFF) INSERT INTO child SELECT i FROM generate_series(1,10) i",
+        pg_conn,
+    )
+    assert "Custom Scan (Query Pushdown)" not in str(results)
+
+    pg_conn.rollback()
