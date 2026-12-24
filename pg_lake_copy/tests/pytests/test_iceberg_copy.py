@@ -100,6 +100,29 @@ def test_iceberg_copy(superuser_conn, cities_table):
     superuser_conn.rollback()
 
 
+def test_iceberg_copy_fewer_columns(superuser_conn, cities_table):
+    """The table columns have the names of later columns of the Iceberg table."""
+    run_command(
+        f"""
+		create table cities (lat text, long double precision);
+		copy cities from '{cities_table.metadata_location}' with (format 'iceberg');
+		create table city_list (id int, long text);
+		copy city_list (long) from '{cities_table.metadata_location}' with (format 'iceberg');
+	""",
+        superuser_conn,
+    )
+
+    result = run_query("select lat, long from cities order by lat", superuser_conn)
+    assert len(result) == 4
+    assert result[0] == ["Amsterdam", 52.371807]
+
+    result = run_query("select id, long from city_list order by long", superuser_conn)
+    assert len(result) == 4
+    assert result[0] == [None, "Amsterdam"]
+
+    superuser_conn.rollback()
+
+
 @pytest.fixture(scope="module")
 def iceberg_catalog(superuser_conn, s3):
     run_command(

@@ -204,7 +204,7 @@ def test_too_few_columns(pg_conn, duckdb_conn, tmp_path):
     # Try to copy into all columns
     copy_command = "COPY test_2cols FROM STDIN WITH (format 'parquet')"
     error = copy_from_file(copy_command, parquet_path, pg_conn, raise_error=False)
-    assert 'Referenced column "y" not found in FROM' in error
+    assert "has 1 columns available but 2 columns specified" in error
 
     pg_conn.rollback()
 
@@ -1615,5 +1615,24 @@ def test_copy_include_generated_columns_guc(pg_conn, duckdb_conn, tmp_path):
     )
     rows = duckdb_conn.fetchall()
     assert rows == [(10, 30), (20, 60)]
+
+    pg_conn.rollback()
+
+
+def test_copy_fewer_columns_than_file(pg_conn, tmp_path):
+    parquet_path = tmp_path / "test_fewer_columns.parquet"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c) TO '{parquet_path}' WITH (format 'parquet');
+        CREATE TABLE fewer_columns (c text, a text);
+        COPY fewer_columns FROM '{parquet_path}' WITH (format 'parquet');
+        COPY fewer_columns (a) FROM '{parquet_path}' WITH (format 'parquet');
+        """,
+        pg_conn,
+    )
+
+    res = run_query("SELECT c, a FROM fewer_columns ORDER BY c", pg_conn)
+    assert res == [["a1", "b1"], [None, "a1"]]
 
     pg_conn.rollback()

@@ -560,7 +560,7 @@ ErrorIfWritableTableWithReservedColumnName(List *columnDefList, PgLakeTableType 
 }
 
 /*
- * ErrorIfInvalidFilenameColumn errors if the _filename column is not in the last place.
+ * ErrorIfInvalidFilenameColumn errors if there is no _filename column of type text.
  */
 static void
 ErrorIfInvalidFilenameColumn(List *columnDefList)
@@ -605,8 +605,8 @@ ErrorIfInvalidFilenameColumn(List *columnDefList)
 	{
 		ereport(ERROR, (errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 						errmsg("no _filename column found"),
-						errdetail("When using the filename option, the last column "
-								  "must be _filename text")));
+						errdetail("When using the filename option, the column list "
+								  "must include _filename text")));
 	}
 }
 
@@ -757,8 +757,8 @@ ProcessCreateLakeTable(ProcessUtilityParams * params)
 	}
 
 	/*
-	 * If there is a filename option, check whether the _filename column is in
-	 * the right place.
+	 * If there is a filename option, check whether there is a _filename
+	 * column.
 	 */
 	bool		hasFilename = GetBoolOption(createStmt->options, "filename", false);
 
