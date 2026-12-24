@@ -309,11 +309,11 @@ def test_cache_worker_survives_pgduck_down(
         superuser_conn.commit()
 
 
-def _set_pgduck_memory_limit(limit):
-    """Set DuckDB's memory_limit in pgduck_server and return the limit it reports.
+def _set_pgduck_memory_limit(limit, threads=None):
+    """Set DuckDB's memory_limit, and threads if given, in pgduck_server.
 
-    pgduck_server only warns when DuckDB cannot shrink to the new limit, so the
-    caller has to check the returned value.
+    Returns the limit pgduck_server reports. It only warns when DuckDB cannot
+    shrink to the new limit, so the caller has to check the returned value.
     """
     conn = psycopg2.connect(
         host=server_params.PGDUCK_UNIX_DOMAIN_PATH, port=server_params.PGDUCK_PORT
@@ -321,11 +321,39 @@ def _set_pgduck_memory_limit(limit):
     conn.autocommit = True
     try:
         with conn.cursor() as cursor:
+            if threads is not None:
+                cursor.execute(f"SET GLOBAL threads = {threads}")
             cursor.execute(f"SET GLOBAL memory_limit = '{limit}'")
             cursor.execute("SELECT current_setting('memory_limit')")
             return cursor.fetchone()[0]
     finally:
         conn.close()
+
+
+def _expect_out_of_memory_error(pg_conn, query):
+    """Run a query that runs pgduck_server out of memory and return the class lines.
+
+    The query has to fail with DuckDB's error and SQLSTATE, and log the
+    out_of_memory class but not lost_connection.
+    """
+    run_command("SET client_min_messages TO log", pg_conn)
+    del pg_conn.notices[:]
+
+    with pytest.raises(psycopg2.Error) as exc_info:
+        run_command(query, pg_conn)
+    pg_conn.rollback()
+
+    assert exc_info.value.pgcode == "53200", exc_info.value.pgerror
+    assert "Out of Memory Error" in exc_info.value.pgerror
+
+    class_lines = [n for n in pg_conn.notices if "pgduck_engine_error:" in n]
+    assert any(
+        "pgduck_engine_error: out_of_memory" in line for line in class_lines
+    ), f"expected the out_of_memory class, got {class_lines!r}"
+    for line in class_lines:
+        assert "lost_connection" not in line
+        assert "Out of Memory Error" not in line
+    return class_lines
 
 
 def test_fatal_out_of_memory_reports_engine_error(
@@ -344,29 +372,14 @@ def test_fatal_out_of_memory_reports_engine_error(
         limit = _set_pgduck_memory_limit("1MB")
         assert limit.endswith("KiB"), f"pgduck_server kept memory_limit {limit}"
 
-        run_command("SET client_min_messages TO log", pg_conn)
-        del pg_conn.notices[:]
-
-        with pytest.raises(psycopg2.Error) as exc_info:
-            run_command(
-                f"""
-                COPY (SELECT s, repeat(md5(s::text), 40) FROM generate_series(1, 20000) s)
-                TO '{url}'
-                """,
-                pg_conn,
-            )
-        pg_conn.rollback()
-
-        assert exc_info.value.pgcode == "53200", exc_info.value.pgerror
-        assert "Out of Memory Error" in exc_info.value.pgerror
-
-        class_lines = [n for n in pg_conn.notices if "pgduck_engine_error:" in n]
-        assert any(
-            "pgduck_engine_error: out_of_memory" in line for line in class_lines
-        ), f"expected the out_of_memory class, got {class_lines!r}"
+        class_lines = _expect_out_of_memory_error(
+            pg_conn,
+            f"""
+            COPY (SELECT s, repeat(md5(s::text), 40) FROM generate_series(1, 20000) s)
+            TO '{url}'
+            """,
+        )
         for line in class_lines:
-            assert "lost_connection" not in line
-            assert "Out of Memory Error" not in line
             assert url not in line
 
         _restart_pgduck_server()
@@ -380,3 +393,137 @@ def test_fatal_out_of_memory_reports_engine_error(
             # also undoes the memory limit when the write did not end the server
             _kill_pgduck_server()
             _restart_pgduck_server()
+
+
+def test_object_store_catalog_out_of_memory_reports_engine_error(
+    s3,
+    pg_conn,
+    extension,
+    pgduck_server,
+    with_default_location,
+    adjust_object_store_settings,
+):
+    """A catalog read that runs pgduck_server out of memory reports DuckDB's error.
+
+    The read retries an error result, since a catalog file that is being
+    rewritten can fail to read. The retry ran over the connection the fatal
+    error had closed, and reported "lost connection to query engine".
+    """
+    schema = "test_pgduck_crash_catalog_nsp"
+    run_command(
+        f"""
+        CREATE SCHEMA {schema};
+        CREATE TABLE {schema}.writable (a int) USING iceberg WITH (catalog='object_store');
+        INSERT INTO {schema}.writable VALUES (1), (2);
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+    wait_until_object_store_writable_table_pushed(pg_conn, schema, "writable")
+
+    # a read-only table finds its metadata location in the catalog file
+    run_command(
+        f"""
+        CREATE TABLE {schema}.reader () USING iceberg
+        WITH (catalog='object_store', read_only=True, catalog_table_name='writable')
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    query = f"SELECT count(*) AS n FROM {schema}.reader"
+    restarted = False
+    try:
+        assert int(run_query(query, pg_conn)[0]["n"]) == 2
+        pg_conn.commit()
+
+        limit = _set_pgduck_memory_limit("1MB")
+        assert limit.endswith("KiB"), f"pgduck_server kept memory_limit {limit}"
+
+        _expect_out_of_memory_error(pg_conn, query)
+
+        _restart_pgduck_server()
+        restarted = True
+
+        assert int(run_query(query, pg_conn)[0]["n"]) == 2
+        pg_conn.commit()
+    finally:
+        pg_conn.rollback()
+        if not restarted:
+            _kill_pgduck_server()
+            _restart_pgduck_server()
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", pg_conn)
+        pg_conn.commit()
+
+
+def test_rescan_out_of_memory_reports_engine_error(
+    s3, pg_conn, extension, pgduck_server
+):
+    """A rescan that runs pgduck_server out of memory reports DuckDB's error.
+
+    A rescan reads the rest of the previous scan before it sends the query
+    again. It dropped an error that arrived there, and the resend reported
+    "lost connection to query engine".
+    """
+    schema = "test_pgduck_crash_rescan_nsp"
+    url_prefix = f"s3://{TEST_BUCKET}/test_pgduck_crash/rescan"
+
+    # the first scan stops early in the large first file, so pgduck_server
+    # reaches the 64 MiB values of the second file only while the rescan reads
+    # the rest
+    run_command(
+        f"""
+        COPY (SELECT s AS id, md5(s::text) AS val FROM generate_series(1, 1000000) s)
+        TO '{url_prefix}/a.parquet';
+        COPY (SELECT 1000000 + s AS id, repeat('x', 64 * 1024 * 1024) AS val
+              FROM generate_series(1, 2) s)
+        TO '{url_prefix}/b.parquet';
+        CREATE SCHEMA {schema};
+        CREATE FOREIGN TABLE {schema}.t (id int, val text)
+        SERVER pg_lake OPTIONS (path '{url_prefix}/*.parquet');
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    # the first row of each scan satisfies EXISTS, and the nested loop rescans
+    # the foreign table for the next outer row; length() makes the scan read
+    # the values
+    query = f"""
+        SELECT count(*) FROM (VALUES (1), (2), (3)) v(x)
+        WHERE EXISTS (SELECT 1 FROM {schema}.t WHERE t.id >= v.x AND length(t.val) > 0)
+    """
+    restarted = False
+    try:
+        # not committed, so the rollback after the error undoes them
+        run_command(
+            """
+            SET pg_lake_table.enable_full_query_pushdown TO off;
+            SET enable_hashjoin TO off;
+            SET enable_mergejoin TO off;
+            SET enable_material TO off;
+            """,
+            pg_conn,
+        )
+        plan = "\n".join(row[0] for row in run_query(f"EXPLAIN {query}", pg_conn))
+        assert "Nested Loop" in plan and "Foreign Scan" in plan, plan
+
+        # more threads would read the second file during the first scan
+        limit = _set_pgduck_memory_limit("32MB", threads=1)
+        assert limit.endswith("MiB"), f"pgduck_server kept memory_limit {limit}"
+
+        _expect_out_of_memory_error(pg_conn, query)
+
+        _restart_pgduck_server()
+        restarted = True
+
+        rows = run_query(f"SELECT count(*) AS n FROM {schema}.t WHERE id <= 3", pg_conn)
+        pg_conn.commit()
+        assert int(rows[0]["n"]) == 3
+    finally:
+        pg_conn.rollback()
+        if not restarted:
+            _kill_pgduck_server()
+            _restart_pgduck_server()
+        run_command(f"DROP SCHEMA IF EXISTS {schema} CASCADE", pg_conn)
+        pg_conn.commit()
