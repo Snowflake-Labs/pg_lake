@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 import psycopg2
 from utils_pytest import *
@@ -679,3 +682,93 @@ def test_merge_on_read(pg_conn, extension):
     check_table_size(pg_conn, "test_merge_on_read", 9)
 
     pg_conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "first_statement, changed_rows",
+    [
+        ("DELETE FROM {table} WHERE x <= 10", []),
+        ("UPDATE {table} SET y = -1 WHERE x <= 10", [(x, -1) for x in range(1, 11)]),
+    ],
+    ids=["delete", "update"],
+)
+def test_copy_on_write_after_update_lock_wait(
+    pg_conn, s3, extension, with_default_location, first_statement, changed_rows
+):
+    """A copy-on-write DELETE keeps the changes of a statement it waited for.
+
+    The DELETE waits for the update lock of a statement that changes other rows
+    of the same file, then rewrites the file. It used to look up the file's
+    position deletes with its snapshot from before the wait, so the rewrite
+    brought back the rows the other statement had deleted.
+    """
+    # qualified, because the other sessions do not share pg_conn's search_path
+    table = "test_copy_on_write_lock_wait.t"
+    run_command(
+        f"""
+        CREATE SCHEMA test_copy_on_write_lock_wait;
+        CREATE TABLE {table} (x int, y int) USING iceberg
+        WITH (autovacuum_enabled = 'false');
+        INSERT INTO {table} SELECT s, s FROM generate_series(1, 100) s;
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    first_conn = open_pg_conn()
+    second_conn = open_pg_conn()
+    outcome = {}
+
+    def delete_with_copy_on_write():
+        try:
+            run_command(
+                f"""
+                SET pg_lake_table.copy_on_write_threshold TO 0;
+                DELETE FROM {table} WHERE x = 50;
+                """,
+                second_conn,
+            )
+            second_conn.commit()
+        except Exception as error:
+            outcome["error"] = error
+
+    try:
+        # 10% of the file stays under the default threshold, so this writes a
+        # position delete, and it holds the update lock until it commits
+        run_command(first_statement.format(table=table), first_conn)
+
+        second_pid = run_query("SELECT pg_backend_pid()", second_conn)[0][0]
+        second_conn.commit()
+
+        delete = threading.Thread(target=delete_with_copy_on_write, daemon=True)
+        delete.start()
+
+        deadline = time.time() + 30
+        while True:
+            waiting = run_query(
+                f"SELECT EXISTS (SELECT FROM pg_locks WHERE pid = {second_pid} "
+                "AND locktype = 'advisory' AND NOT granted)",
+                pg_conn,
+            )[0][0]
+            pg_conn.rollback()
+            if waiting:
+                break
+            assert delete.is_alive(), outcome
+            assert time.time() < deadline, "the DELETE did not wait for the lock"
+            time.sleep(0.05)
+
+        first_conn.commit()
+        delete.join(timeout=60)
+        assert not delete.is_alive(), "the DELETE did not finish"
+        if "error" in outcome:
+            raise outcome["error"]
+
+        rows = run_query(f"SELECT x, y FROM {table} ORDER BY x", pg_conn)
+        expected = changed_rows + [(x, x) for x in range(11, 101) if x != 50]
+        assert [tuple(row) for row in rows] == expected
+    finally:
+        first_conn.close()
+        second_conn.close()
+        pg_conn.rollback()
+        run_command("DROP SCHEMA test_copy_on_write_lock_wait CASCADE", pg_conn)
+        pg_conn.commit()

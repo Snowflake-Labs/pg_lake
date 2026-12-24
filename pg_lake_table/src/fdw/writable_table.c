@@ -594,10 +594,13 @@ ApplyDeleteFile(Relation rel, char *sourcePath, int64 sourceRowCount, int64 live
 			 *
 			 * Since there may already have been merge-on-read deletions, we
 			 * also filter out deletions from existing position delete files.
+			 * The statement's snapshot predates its wait for the update lock,
+			 * so it misses those of a statement that committed meanwhile.
 			 */
 
 			List	   *existingPositionDeletes =
-				GetPossiblePositionDeleteFiles(relationId, list_make1(sourcePath), NULL);
+				GetPossiblePositionDeleteFiles(relationId, list_make1(sourcePath),
+											   GetLatestSnapshot());
 
 			/* copy-on-write deletion */
 			char	   *newDataFilePath = GenerateDataFileNameForTable(relationId, true);
