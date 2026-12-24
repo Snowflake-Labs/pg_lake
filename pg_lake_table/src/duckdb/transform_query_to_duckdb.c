@@ -249,22 +249,29 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 
 	if (tableScan->equalityDeleteReadGroups != NIL)
 	{
-		/*
-		 * The equality delete read does not emit the row locations that
-		 * UPDATE and DELETE need.
-		 */
-		if (tableScan->isUpdateDelete)
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("UPDATE and DELETE are not supported on table \"%s\" "
-							"because it has equality delete files",
-							get_rel_name(relationId))));
-
 		if (EnableEqualityDeleteValidation && !tableScan->equalityDeleteFilesValidated)
 		{
 			ValidateEqualityDeleteFiles(tableScan->equalityDeleteScans);
 			tableScan->equalityDeleteFilesValidated = true;
 		}
+
+		/*
+		 * The read groups do not skip files that a simple DELETE removes
+		 * without reading. Only tables pg_lake manages mark such files, and
+		 * they have no equality deletes.
+		 */
+		if (skipFullMatchFiles)
+		{
+			foreach_ptr(PgLakeFileScan, fileScan, tableScan->fileScans)
+			{
+				if (fileScan->allRowsMatch)
+					elog(ERROR, "cannot skip fully matching files of a table with equality deletes");
+			}
+		}
+
+		/* the read skips any file scan that is in no group */
+		Assert(EqualityReadGroupsCoverFileScans(tableScan->equalityDeleteReadGroups,
+												tableScan->fileScans));
 
 		if (projection == NULL)
 			readCall = EqualityDeleteReadQuery(tableScan->equalityDeleteReadGroups,
@@ -272,9 +279,19 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 											   readTupleDesc, options, schema, NULL,
 											   readFlags);
 		else
+		{
+			/*
+			 * The projected read does not emit the row locations that UPDATE
+			 * and DELETE need. Only pushed-down queries include child tables,
+			 * and UPDATE and DELETE are not pushed down.
+			 */
+			if (tableScan->isUpdateDelete)
+				elog(ERROR, "cannot read row locations of a child table with equality deletes");
+
 			readCall = ProjectEqualityDeleteRead(tableScan, positionDeletePaths,
 												 compression, projection,
 												 options, schema);
+		}
 	}
 	else
 		readCall = ReadDataSourceQuery(dataFilePaths, positionDeletePaths,

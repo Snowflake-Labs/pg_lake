@@ -811,6 +811,49 @@ PlanIcebergEqualityDeletes(IcebergTableMetadata * metadata, List *dataFiles,
 }
 
 /*
+ * EqualityReadGroupsCoverFileScans returns whether each of the file scans is
+ * in exactly one of the read groups. A scan with equality deletes reads only
+ * the groups, so a file scan in no group would be skipped, and putting it in
+ * a group without deletes could bring back rows its equality deletes
+ * removed. Callers that add file scans after planning must add a group for
+ * them too.
+ */
+bool
+EqualityReadGroupsCoverFileScans(List *groups, List *fileScans)
+{
+	HASHCTL		hashInfo = {0};
+	int			groupedCount = 0;
+
+	hashInfo.keysize = sizeof(PgLakeFileScan *);
+	hashInfo.entrysize = sizeof(PgLakeFileScan *);
+	hashInfo.hcxt = CurrentMemoryContext;
+
+	HTAB	   *groupedScans = hash_create("grouped file scans", 64, &hashInfo,
+										   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	foreach_ptr(PgLakeEqualityDeleteReadGroup, group, groups)
+	{
+		foreach_ptr(PgLakeFileScan, fileScan, group->fileScans)
+		{
+			hash_search(groupedScans, &fileScan, HASH_ENTER, NULL);
+			groupedCount++;
+		}
+	}
+
+	bool		covered = groupedCount == list_length(fileScans);
+
+	foreach_ptr(PgLakeFileScan, fileScan, fileScans)
+	{
+		if (!hash_search(groupedScans, &fileScan, HASH_FIND, NULL))
+			covered = false;
+	}
+
+	hash_destroy(groupedScans);
+
+	return covered;
+}
+
+/*
  * EqualityDeleteReadQuery returns the read of a snapshot that has equality
  * deletes: one ReadDataSourceQuery per read group, with the group's equality
  * deletes and all position deletes, joined with UNION ALL. The other
