@@ -1941,6 +1941,13 @@ postgresReScanForeignScan(ForeignScanState *node)
 	PGresult   *res = WaitForLastResult(fsstate->conn);
 
 	/*
+	 * after an error that closed the connection, the resend below would only
+	 * report it lost
+	 */
+	if (res != NULL && PQstatus(fsstate->conn->conn) == CONNECTION_BAD)
+		CheckPGDuckResult(fsstate->conn, res);
+
+	/*
 	 * We might get back more results than the executor requires (e.g. when
 	 * LIMIT in a subplan is not pushed down), simply discard the result.
 	 */

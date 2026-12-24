@@ -88,9 +88,11 @@ GetJsonFromURINoCache(const char *jsonFileUri)
 
 			/*
 			 * a racing writer shows up as an error result or (torn read) zero
-			 * rows
+			 * rows; an error that closed the connection is not one, and a
+			 * retry over that connection would only report it lost
 			 */
 			if (!lastAttempt &&
+				PQstatus(pgDuckConn->conn) != CONNECTION_BAD &&
 				(PGDuckResultHasError(result) || PQntuples(result) != 1))
 			{
 				PQclear(result);
