@@ -376,7 +376,7 @@ ProbeKeptConnection(PGDuckConnection * connection)
 	PQclear(ExecuteQueryOnPGDuckConnection(connection, ""));
 
 	if (PQstatus(connection->conn) == CONNECTION_BAD)
-		ereport(ERROR, (errmsg("lost connection to query engine")));
+		ThrowPGDuckLostConnection(ERRCODE_INTERNAL_ERROR);
 }
 
 

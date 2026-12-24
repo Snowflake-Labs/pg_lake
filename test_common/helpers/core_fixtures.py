@@ -26,6 +26,7 @@ from .server import (
     setup_pgduck_server,
     start_postgres,
     stop_postgres,
+    stop_session_pgduck_server,
 )
 from .db import get_pg_version_num
 
@@ -52,10 +53,10 @@ def pgduck_server(installcheck, s3):
         _pgduck_started = True
         yield None
     else:
-        server = setup_pgduck_server()
+        setup_pgduck_server()
         _pgduck_started = True
         yield
-        server.cleanup()
+        stop_session_pgduck_server()
 
 
 @pytest.fixture(scope="session")
