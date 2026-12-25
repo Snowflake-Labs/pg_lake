@@ -245,6 +245,13 @@ BuildReadDataSourceQueryForTableScan(PgLakeTableScan * tableScan, bool skipFullM
 		schema = GetDataFileSchemaForTable(relationId);
 	}
 
+	/*
+	 * A table can leave out the trailing columns of its files. The columns of
+	 * a parent table do not have to be the leading ones of the child.
+	 */
+	else if (projection == NULL)
+		readFlags |= READ_DATA_LEADING_COLUMNS;
+
 	char	   *readCall;
 
 	if (tableScan->equalityDeleteReadGroups != NIL)

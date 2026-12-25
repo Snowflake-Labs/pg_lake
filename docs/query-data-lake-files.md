@@ -101,7 +101,9 @@ OPTIONS (path 's3://pglakedemobucket/events/*.csv', filename 'true');
 SELECT _filename, count(*) FROM events_source GROUP BY 1;
 ```
 
-If you list the columns yourself, add `_filename text` as the last column.
+If you list the columns yourself, include `_filename text`. It is matched by name, so it can be
+anywhere in the list. Only for CSV files whose path has a wildcard or `key=value` in a directory
+name, list it after the columns of the file and before any partition columns.
 
 ### Hive-style partitions
 
@@ -123,6 +125,9 @@ OPTIONS (path 's3://mybucket/hive/**/*.parquet');
 ```
 
 Filters on these columns skip the directories that do not match.
+
+If you list the columns yourself, the partition columns come after all columns of the file, so
+do not leave out any of the file's columns.
 
 ## Writable tables
 

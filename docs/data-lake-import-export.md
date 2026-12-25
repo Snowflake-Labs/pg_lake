@@ -85,8 +85,8 @@ Because `orders` is created with `LIKE`, it also gets the `_filename` column, so
 tell which file a row came from. To leave it out, list the columns in the pipeline command.
 
 The columns of `orders_files` are inferred once, from the files that exist when you create it.
-For a pipeline that will run for a long time, consider listing the columns explicitly, with
-`_filename text` as the last one, so that a malformed file cannot change the inferred types.
+For a pipeline that will run for a long time, consider listing the columns explicitly, including
+`_filename text`, so that a malformed file cannot change the inferred types.
 
 Second, the pipeline. pg_incremental lists the files that match `file_pattern` with
 `lake_file.list`, and runs the command with `$1` set to the files it has not processed yet.

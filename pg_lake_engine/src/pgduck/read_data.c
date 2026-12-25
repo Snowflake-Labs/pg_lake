@@ -52,6 +52,15 @@
 #define NESTED_FIELDS_TYPE \
 	"STRUCT(parent_id INTEGER, field_id INTEGER, name VARCHAR, names VARCHAR[])[]"
 
+/* where TupleDescToAliasList puts the _filename column */
+typedef enum FilenameAlias
+{
+	FILENAME_ALIAS_IN_ORDER,
+	FILENAME_ALIAS_FIRST,
+	FILENAME_ALIAS_NONE
+}			FilenameAlias;
+
+
 static char *ReadDataSourceFunction(List *sourcePaths,
 									uint64 sourceRowCount,
 									CopyDataFormat sourceFormat,
@@ -77,7 +86,14 @@ static char *ReadEmptyDataSource(TupleDesc tupleDesc, CopyDataFormat format,
 								 ReadRowLocationMode emitRowLocation,
 								 DataFileSchema * scanNameSchema);
 static char *TupleDescToDuckDBColumnsArray(TupleDesc tupleDesc, bool skipFilename);
-static char *TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema);
+static char *TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema,
+								  FilenameAlias filenameAlias);
+static bool HasFilenameColumn(TupleDesc tupleDesc);
+static bool HasDroppedColumn(TupleDesc tupleDesc);
+static bool ScanReturnsFileColumns(CopyDataFormat sourceFormat, List *formatOptions,
+								   DataFileSchema * schema);
+static bool MayHavePartitionDirectories(List *sourcePaths);
+static List *OptionsWithoutFilename(List *formatOptions);
 static char *JsonKeyPath(const char *key);
 static void AppendJsonKeyProjection(StringInfo command, TupleDesc expectedDesc,
 									DataFileSchema * scanNameSchema, bool preferVarchar,
@@ -234,9 +250,82 @@ ReadDataSourceQuery(List *sourcePaths,
 														  emitRowId);
 
 	if (equalityDeleteScans != NIL)
-		appendStringInfo(&command, "FROM (%s)",
-						 ApplyEqualityDeleteFilter(readFunctionCall, schema,
-												   equalityDeleteScans));
+		readFunctionCall = psprintf("(%s)",
+									ApplyEqualityDeleteFilter(readFunctionCall, schema,
+															  equalityDeleteScans));
+
+	bool		scanReturnsFileColumns =
+		ScanReturnsFileColumns(sourceFormat, formatOptions, schema);
+
+	/*
+	 * When the scan returns whichever columns are in the file, a dropped
+	 * column puts the ones after it out of step.
+	 */
+	bool		matchByPosition = expectedDesc != NULL &&
+		!(scanReturnsFileColumns && HasDroppedColumn(expectedDesc));
+
+	/*
+	 * The scan returns the filename column after the columns of the file and
+	 * before any partition columns. We move it to the front, where the alias
+	 * list can name it without knowing how many columns the file has.
+	 */
+	bool		filenameFirst = sourcePaths != NIL && matchByPosition &&
+		GetBoolOption(formatOptions, "filename", false) &&
+		HasFilenameColumn(expectedDesc);
+
+	if (filenameFirst && readRowLocationMode != NO_ROW_LOCATION)
+		/* the scan returns the file name only under the internal name */
+		appendStringInfo(&command,
+						 "FROM (SELECT " INTERNAL_FILENAME_COLUMN_NAME " AS _filename, * FROM %s)",
+						 readFunctionCall);
+	else if (filenameFirst)
+	{
+		appendStringInfo(&command,
+						 "FROM (SELECT _filename, * EXCLUDE (_filename) FROM %s",
+						 readFunctionCall);
+
+		/*
+		 * Partition columns are the last columns of the scan, so a table that
+		 * has them but leaves out columns of the file does not match by
+		 * position. A table function gives an error for the repeated name in
+		 * that case, but a subquery does not. We add a scan with the same
+		 * alias list for the error only, it is never executed.
+		 */
+		if (scanReturnsFileColumns && MayHavePartitionDirectories(sourcePaths))
+		{
+			char	   *checkFunctionCall =
+				ReadDataSourceFunction(sourcePaths,
+									   sourceRowCount,
+									   sourceFormat,
+									   sourceCompression,
+									   expectedDesc,
+									   OptionsWithoutFilename(formatOptions),
+									   schema,
+									   scanNameSchema,
+									   fileConstants,
+									   preferVarchar,
+									   readRowLocationMode,
+									   emitRowId);
+
+			appendStringInfo(&command,
+							 " WHERE NOT EXISTS (SELECT 1 FROM %s res %s WHERE false)",
+							 checkFunctionCall,
+							 TupleDescToAliasList(expectedDesc, outputNameSchema,
+												  FILENAME_ALIAS_NONE));
+		}
+
+		appendStringInfoChar(&command, ')');
+	}
+	else if ((flags & READ_DATA_LEADING_COLUMNS) != 0 && matchByPosition &&
+			 (schema != NULL || !MayHavePartitionDirectories(sourcePaths)))
+
+		/*
+		 * Columns after the ones in the alias list keep their own names. A
+		 * table function does not allow those to repeat a name in the list,
+		 * while a subquery does. We need the error when there can be
+		 * partition columns, for the same reason as above.
+		 */
+		appendStringInfo(&command, "FROM (SELECT * FROM %s)", readFunctionCall);
 	else
 		appendStringInfo(&command, "FROM %s", readFunctionCall);
 
@@ -246,7 +335,9 @@ ReadDataSourceQuery(List *sourcePaths,
 		 * The alias list is positional, so it uses the same names as the
 		 * SELECT outputs.
 		 */
-		char	   *aliasList = TupleDescToAliasList(expectedDesc, outputNameSchema);
+		char	   *aliasList = TupleDescToAliasList(expectedDesc, outputNameSchema,
+													 filenameFirst ? FILENAME_ALIAS_FIRST :
+													 FILENAME_ALIAS_IN_ORDER);
 
 		appendStringInfo(&command, " res %s", aliasList);
 	}
@@ -544,8 +635,12 @@ ReadDataSourceFunction(List *sourcePaths,
 					/*
 					 * if read_json_auto emits a filename, skip it in the
 					 * columns map
+					 *
+					 * Partition columns can be in the map, since DuckDB takes
+					 * their values from the path in any case.
 					 */
 					bool		skipFilename = emitFilename;
+					bool		stopAtFilename = false;
 
 					/*
 					 * We prefer DuckDB to interpret all fields in JSON as
@@ -560,6 +655,7 @@ ReadDataSourceFunction(List *sourcePaths,
 																		 sourceFormat,
 																		 preferVarchar,
 																		 skipFilename,
+																		 stopAtFilename,
 																		 NULL);
 
 					appendStringInfo(&command, ", columns=%s", columnsMap);
@@ -636,13 +732,19 @@ ReadDataSourceFunction(List *sourcePaths,
 						/*
 						 * if read_csv emits a filename, skip it in the
 						 * columns map
+						 *
+						 * The map has to match the columns in the file, so it
+						 * cannot have the partition columns that may come
+						 * after _filename.
 						 */
 						bool		skipFilename = emitFilename;
+						bool		stopAtFilename = MayHavePartitionDirectories(sourcePaths);
 
 						char	   *columnsMap = TupleDescToDuckDBColumnsMap(expectedDesc,
 																			 sourceFormat,
 																			 preferVarchar,
 																			 skipFilename,
+																			 stopAtFilename,
 																			 scanNameSchema);
 
 						appendStringInfo(&command, ", columns=%s", columnsMap);
@@ -1239,10 +1341,14 @@ ReadEmptyDataSource(TupleDesc tupleDesc, CopyDataFormat sourceFormat, bool prefe
 /*
  * TupleDescToColumnMap converts a PostgreSQL tuple descriptor to
  * a DuckDB columns map in string form.
+ *
+ * With skipFilename, the _filename column is left out. With stopAtFilename,
+ * the columns after it are left out as well.
  */
 char *
 TupleDescToDuckDBColumnsMap(TupleDesc tupleDesc, CopyDataFormat sourceFormat, bool preferVarchar,
-							bool skipFilename, DataFileSchema * nameSchema)
+							bool skipFilename, bool stopAtFilename,
+							DataFileSchema * nameSchema)
 {
 	StringInfoData map;
 
@@ -1266,6 +1372,9 @@ TupleDescToDuckDBColumnsMap(TupleDesc tupleDesc, CopyDataFormat sourceFormat, bo
 
 		if (skipFilename && strcmp(realName, "_filename") == 0)
 		{
+			if (!stopAtFilename)
+				continue;
+
 			/*
 			 * We exit the loop because the only columns we expect after
 			 * _filename are hive partitioning columns and those should not
@@ -1353,9 +1462,13 @@ TupleDescToDuckDBColumnsArray(TupleDesc tupleDesc, bool skipFilename)
 /*
  * TupleDescToAliasList converts a PostgreSQL tuple descriptor to
  * an alias list in string form.
+ *
+ * The columns are in the order of the tuple descriptor, except for _filename,
+ * which goes where filenameAlias says.
  */
 static char *
-TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema)
+TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema,
+					 FilenameAlias filenameAlias)
 {
 	StringInfoData alias;
 
@@ -1364,11 +1477,24 @@ TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema)
 	bool		hasColumns = false;
 	bool		hasCollision = DataFileSchemaHasCaseCollision(nameSchema);
 
+	if (filenameAlias == FILENAME_ALIAS_FIRST)
+	{
+		appendStringInfo(&alias, "(%s",
+						 duckdb_quote_identifier(DuckDBNameForColumn(nameSchema,
+																	 "_filename",
+																	 hasCollision)));
+		hasColumns = true;
+	}
+
 	for (int attnum = 1; attnum <= tupleDesc->natts; attnum++)
 	{
 		Form_pg_attribute column = TupleDescAttr(tupleDesc, attnum - 1);
 
 		if (column->attisdropped)
+			continue;
+
+		if (filenameAlias != FILENAME_ALIAS_IN_ORDER &&
+			strcmp(NameStr(column->attname), "_filename") == 0)
 			continue;
 
 		char	   *columnName = DuckDBNameForColumn(nameSchema,
@@ -1386,6 +1512,99 @@ TupleDescToAliasList(TupleDesc tupleDesc, DataFileSchema * nameSchema)
 		appendStringInfoString(&alias, ")");
 
 	return alias.data;
+}
+
+
+/*
+ * HasFilenameColumn returns whether the tuple descriptor has a _filename
+ * column.
+ */
+static bool
+HasFilenameColumn(TupleDesc tupleDesc)
+{
+	for (int attnum = 1; attnum <= tupleDesc->natts; attnum++)
+	{
+		Form_pg_attribute column = TupleDescAttr(tupleDesc, attnum - 1);
+
+		if (!column->attisdropped && strcmp(NameStr(column->attname), "_filename") == 0)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*
+ * HasDroppedColumn returns whether the tuple descriptor has a dropped column.
+ */
+static bool
+HasDroppedColumn(TupleDesc tupleDesc)
+{
+	for (int attnum = 1; attnum <= tupleDesc->natts; attnum++)
+	{
+		if (TupleDescAttr(tupleDesc, attnum - 1)->attisdropped)
+			return true;
+	}
+
+	return false;
+}
+
+
+/*
+ * ScanReturnsFileColumns returns whether the read function returns whichever
+ * columns are in the file, rather than the ones we pass to it.
+ */
+static bool
+ScanReturnsFileColumns(CopyDataFormat sourceFormat, List *formatOptions,
+					   DataFileSchema * schema)
+{
+	if (schema != NULL)
+		return false;
+
+	return sourceFormat == DATA_FORMAT_PARQUET ||
+		sourceFormat == DATA_FORMAT_DELTA ||
+		sourceFormat == DATA_FORMAT_GDAL ||
+		(sourceFormat == DATA_FORMAT_CSV && HasAutoDetect(formatOptions));
+}
+
+
+/*
+ * OptionsWithoutFilename returns the options other than filename.
+ */
+static List *
+OptionsWithoutFilename(List *formatOptions)
+{
+	List	   *otherOptions = NIL;
+
+	foreach_node(DefElem, option, formatOptions)
+	{
+		if (strcmp(option->defname, "filename") != 0)
+			otherOptions = lappend(otherOptions, option);
+	}
+
+	return otherOptions;
+}
+
+
+/*
+ * MayHavePartitionDirectories returns whether the paths can have Hive-style
+ * partition directories (key=value), for which DuckDB adds columns to the
+ * scan. We do not know which directories a wildcard matches, so any wildcard
+ * in a directory name counts.
+ */
+static bool
+MayHavePartitionDirectories(List *sourcePaths)
+{
+	foreach_ptr(char, sourcePath, sourcePaths)
+	{
+		char	   *path = StripFromChar(sourcePath, '?');
+		char	   *fileName = strrchr(path, '/');
+
+		if (fileName != NULL && strcspn(path, "=*[") < (size_t) (fileName - path))
+			return true;
+	}
+
+	return false;
 }
 
 

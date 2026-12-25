@@ -31,6 +31,9 @@
 #define READ_DATA_EMIT_ROW_LOCATION (READ_DATA_EMIT_FILENAME | READ_DATA_EMIT_ROW_NUMBER)
 #define READ_DATA_EMIT_ROW_ID (1 << 6)
 
+/* the source may have more columns after the ones in expectedDesc */
+#define READ_DATA_LEADING_COLUMNS (1 << 7)
+
 /* can be passed instead of ReadDataStats */
 #define NO_STATISTICS ((ReadDataStats *) NULL)
 
@@ -110,6 +113,7 @@ extern PGDLLEXPORT char *TupleDescToDuckDBColumnsMap(TupleDesc tupleDesc,
 													 CopyDataFormat sourceFormat,
 													 bool preferVarchar,
 													 bool skipFilename,
+													 bool stopAtFilename,
 													 DataFileSchema * nameSchema);
 
 extern PGDLLEXPORT char *CopyOptionsToReadCSVParams(List *copyOptions);

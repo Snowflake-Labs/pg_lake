@@ -111,6 +111,154 @@ def test_create_table_with_filename_hive_partitioning(s3, pg_conn, extension):
         pg_conn.rollback()
 
 
+@pytest.mark.parametrize("file_format", ["parquet", "csv", "json", "gdal"])
+@pytest.mark.parametrize(
+    "columns",
+    [
+        "_filename text, a text, b text, c text",
+        "a text, _filename text, b text, c text",
+        "a text, b text, c text, _filename text",
+    ],
+)
+def test_filename_column_position(s3, pg_conn, extension, file_format, columns):
+    """_filename can be listed anywhere, the other columns match by position."""
+    extension_name = file_format
+
+    if file_format == "gdal":
+        # GDAL can read the CSV file, and adds a row number as the first column
+        extension_name = "csv"
+        columns = columns.replace("a text", "ogc_fid bigint, a text")
+
+    url = f"s3://{TEST_BUCKET}/test_filename_column_position/data.{extension_name}"
+    header = ", header 'true'" if file_format == "csv" else ""
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c) TO '{url}'
+        {"WITH (header)" if extension_name == "csv" else ""};
+        CREATE FOREIGN TABLE filename_position ({columns}) SERVER pg_lake
+        OPTIONS (path '{url}', format '{file_format}', filename 'true'{header});
+    """,
+        pg_conn,
+    )
+
+    res = run_query("SELECT a, b, c, _filename FROM filename_position", pg_conn)
+    assert res == [["a1", "b1", "c1", url]]
+
+    res = run_query(
+        f"SELECT b FROM filename_position WHERE _filename = '{url}' AND a = 'a1'",
+        pg_conn,
+    )
+    assert res == [["b1"]]
+
+    pg_conn.rollback()
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "json"])
+@pytest.mark.parametrize(
+    "columns",
+    [
+        "_filename text, a text, b text, region text",
+        "a text, _filename text, b text, region text",
+        "a text, b text, _filename text, region text",
+        "a text, b text, region text, _filename text",
+    ],
+)
+def test_filename_column_position_hive_partitioning(
+    s3, pg_conn, extension, file_format, columns
+):
+    """DuckDB returns the partition columns after the filename column."""
+    url = f"s3://{TEST_BUCKET}/test_filename_column_position_hive"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b) TO '{url}/region=eu/data.{file_format}';
+        COPY (SELECT 'a2' AS a, 'b2' AS b) TO '{url}/region=us/data.{file_format}';
+        CREATE FOREIGN TABLE filename_position ({columns}) SERVER pg_lake
+        OPTIONS (path '{url}/**/*.{file_format}', filename 'true');
+    """,
+        pg_conn,
+    )
+
+    res = run_query(
+        "SELECT a, b, region, _filename FROM filename_position ORDER BY a", pg_conn
+    )
+    assert res == [
+        ["a1", "b1", "eu", f"{url}/region=eu/data.{file_format}"],
+        ["a2", "b2", "us", f"{url}/region=us/data.{file_format}"],
+    ]
+
+    res = run_query("SELECT a FROM filename_position WHERE region = 'us'", pg_conn)
+    assert res == [["a2"]]
+
+    pg_conn.rollback()
+
+
+def test_filename_with_position_deletes(s3, pg_conn, extension, with_default_location):
+    """Position deletes need the file name as well, under an internal name."""
+    run_command(
+        """
+        CREATE TABLE filename_deletes (id int, a text) USING iceberg;
+        INSERT INTO filename_deletes SELECT s, 'a' || s FROM generate_series(1,100) s;
+    """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    run_command("DELETE FROM filename_deletes WHERE id = 2", pg_conn)
+    pg_conn.commit()
+
+    metadata_location, data_file = run_query(
+        """
+        SELECT metadata_location,
+               (SELECT path FROM lake_table.files
+                WHERE table_name = 'filename_deletes'::regclass
+                  AND content = 0)
+        FROM iceberg_tables WHERE table_name = 'filename_deletes'
+    """,
+        pg_conn,
+    )[0]
+
+    for columns in ["", "_filename text, id int, a text"]:
+        run_command(
+            f"""
+            CREATE FOREIGN TABLE filename_deletes_read ({columns}) SERVER pg_lake
+            OPTIONS (path '{metadata_location}', filename 'true');
+        """,
+            pg_conn,
+        )
+
+        query = "SELECT id, a, _filename FROM filename_deletes_read WHERE id < 4 ORDER BY id"
+        explain = run_query(f"EXPLAIN (verbose, format json) {query}", pg_conn)
+        assert fetch_delete_files_used(explain) == "1"
+
+        res = run_query(query, pg_conn)
+        assert res == [[1, "a1", data_file], [3, "a3", data_file]]
+
+        pg_conn.rollback()
+
+    run_command("DROP TABLE filename_deletes", pg_conn)
+    pg_conn.commit()
+
+
+def test_copy_with_filename_first(s3, pg_conn, extension):
+    url = f"s3://{TEST_BUCKET}/test_copy_with_filename_first/data.parquet"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b) TO '{url}';
+        CREATE TABLE copy_filename_first (_filename text, a text, b text);
+        COPY copy_filename_first FROM '{url}' WITH (filename 'true');
+    """,
+        pg_conn,
+    )
+
+    res = run_query("SELECT _filename, a, b FROM copy_filename_first", pg_conn)
+    assert res == [[url, "a1", "b1"]]
+
+    pg_conn.rollback()
+
+
 def test_create_table_with_explicit_fields(s3, pg_conn, extension):
     url = f"s3://{TEST_BUCKET}/test_create_table_with_explicit_fields/data.json"
 

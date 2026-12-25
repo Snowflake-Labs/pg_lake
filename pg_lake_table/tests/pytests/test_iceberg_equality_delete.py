@@ -722,6 +722,25 @@ def test_position_and_equality_deletes_same_commit(
     pg_conn.rollback()
 
 
+@pytest.mark.parametrize("position_delete", [True, False])
+def test_filename_column(s3, pg_conn, extension, delete_table, position_delete):
+    path = delete_table.add([(1, "a", "x", 1), (2, "b", "y", 2), (3, "c", "z", 3)])
+    delete_table.add([(1,)], content=2, sequence=2, equality_ids=[1])
+    if position_delete:
+        delete_table.add([(str(path), 1)], content=1, sequence=2)
+    metadata = attach(pg_conn, delete_table)
+
+    run_command(
+        f"CREATE FOREIGN TABLE equality_filename () SERVER pg_lake OPTIONS (path '{metadata}', format 'iceberg', filename 'true')",
+        pg_conn,
+    )
+    rows = run_query("SELECT * FROM equality_filename ORDER BY 1", pg_conn)
+    expected = [[3, "c", "z", 3, delete_table.file_url(path)]]
+    if not position_delete:
+        expected.insert(0, [2, "b", "y", 2, delete_table.file_url(path)])
+    assert rows == expected
+
+
 def test_copy_partition_scoped_equality_delete(s3, pg_conn, extension, tmp_path):
     table = DeleteTable(
         tmp_path,

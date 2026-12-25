@@ -336,7 +336,7 @@ def test_column_mismatch(pg_conn, s3, extension):
         # we don't expect to get here
         assert False
     except psycopg2.errors.FeatureNotSupported as e:
-        assert 'Binder Error: Referenced column "d" not found in FROM clause!' in str(e)
+        assert "has 3 columns available but 4 columns specified" in str(e)
         pg_conn.rollback()
 
     # casting into wrong types should also fail
@@ -370,6 +370,66 @@ def test_column_mismatch(pg_conn, s3, extension):
     cur = pg_conn.cursor()
     cur.execute("DROP SCHEMA test_column_mismatch CASCADE;")
     pg_conn.commit()
+
+
+def test_fewer_columns_than_file(pg_conn, s3, extension):
+    """
+    Columns match by position, so a table can leave out the trailing columns of
+    the file and use their names for the columns it does have.
+    """
+    url = f"s3://{TEST_BUCKET}/test_fewer_columns_than_file"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c) TO '{url}/data.parquet';
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c) TO '{url}/region=eu/data.parquet';
+
+        CREATE FOREIGN TABLE fewer_columns (c text, a text) SERVER pg_lake
+        OPTIONS (path '{url}/data.parquet');
+        CREATE FOREIGN TABLE fewer_columns_filename (c text, _filename text) SERVER pg_lake
+        OPTIONS (path '{url}/data.parquet', filename 'true');
+        CREATE FOREIGN TABLE fewer_columns_hive (a text, region text) SERVER pg_lake
+        OPTIONS (path '{url}/region=*/data.parquet');
+    """,
+        pg_conn,
+    )
+
+    res = run_query("SELECT * FROM fewer_columns", pg_conn)
+    assert res == [["a1", "b1"]]
+
+    res = run_query("SELECT a FROM fewer_columns WHERE c = 'a1'", pg_conn)
+    assert res == [["b1"]]
+
+    res = run_query("SELECT * FROM fewer_columns_filename", pg_conn)
+    assert res == [["a1", f"{url}/data.parquet"]]
+
+    # The remaining tables leave out columns that are not the last ones, since
+    # partition columns come after all columns of the file. The error keeps the
+    # columns after those from getting the values of other columns.
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE fewer_columns_hive_filename (a text, region text, _filename text)
+        SERVER pg_lake
+        OPTIONS (path '{url}/region=*/data.parquet', filename 'true');
+
+        CREATE FOREIGN TABLE dropped_column (a text, b text, c text, _filename text)
+        SERVER pg_lake OPTIONS (path '{url}/data.parquet', filename 'true');
+        ALTER FOREIGN TABLE dropped_column DROP COLUMN a;
+        SAVEPOINT before_error;
+    """,
+        pg_conn,
+    )
+
+    for table, column in [
+        ("fewer_columns_hive", "region"),
+        ("fewer_columns_hive_filename", "region"),
+        ("dropped_column", "_filename"),
+    ]:
+        error = run_query(f"SELECT * FROM {table}", pg_conn, raise_error=False)
+        assert f'duplicate column name "{column}"' in str(error), table
+        run_command("ROLLBACK TO before_error", pg_conn)
+
+    pg_conn.rollback()
 
 
 def test_alter_table_set_access_method_default(pg_conn, s3, extension):

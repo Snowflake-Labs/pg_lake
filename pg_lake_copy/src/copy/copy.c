@@ -611,7 +611,7 @@ ProcessPgLakeCopyFrom(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 	 * Construct the pgduck query to read the source path and send it to
 	 * pgduck.
 	 */
-	int			readFlags = 0;
+	int			readFlags = READ_DATA_LEADING_COLUMNS;
 
 	/*
 	 * For regular COPY we add TRANSMIT to get streaming results that CopyFrom
