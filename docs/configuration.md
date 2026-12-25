@@ -57,7 +57,7 @@ pgduck_server is configured on its command line:
 | `--extensions_dir <path>` | DuckDB default | Directory for DuckDB extensions. |
 | `--no_extension_install` | off | Do not install DuckDB extensions at start-up; use this when they are preinstalled. |
 | `--continue_on_oom` | off | Keep running after an out-of-memory error. |
-| `--pidfile <path>` | none | Write the process ID to this file. |
+| `--pidfile <path>` | none | Write the process ID to this file. An existing file is overwritten unless a running pgduck_server uses it. |
 | `--ca_cert_file <path>` | `/etc/pki/ca-trust/extracted/openssl/ca-bundle.trust.crt` if present, otherwise DuckDB's default | CA certificates used to verify TLS connections to object storage and other HTTPS endpoints. Pass an empty string to use DuckDB's default locations. |
 | `--debug`, `--verbose` | off | More logging; `--debug` includes full query text. |
 
