@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "postgres.h"
@@ -33,28 +34,22 @@ static char pidfile_path[MAXPGPATH];
 
 /**
  * @brief Creates and locks a PID file.
+ *
+ * Only the lock tells whether another instance is running. An instance that was
+ * killed leaves its file behind, and the next one takes that file over.
  */
 static int
 create_pid_file(const char *path)
 {
-	/* Open the file with flags that ensure atomic creation. */
-	/* O_WRONLY: Open for writing only. */
-	/* O_CREAT: Create the file if it does not exist. */
-	/* O_EXCL: When used with O_CREAT, fail if the file already exists. */
-	/* This combination prevents race conditions where two processes check for */
-	/* the file's existence and then try to create it simultaneously. */
-	/* The permissions 0644 mean read/write for the owner and read-only for */
-	/* group and others. */
-	int			fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0644);
+	/*
+	 * O_NOFOLLOW because we overwrite the file, and O_CLOEXEC so that a child
+	 * process cannot keep the lock after we are gone.
+	 */
+	int			fd = open(path, O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0644);
 
 	if (fd == -1)
 	{
-		perror("Failed to create PID file");
-
-		/*
-		 * EEXIST is a common error here, indicating another instance is
-		 * running.
-		 */
+		perror("Failed to open PID file");
 		return -1;
 	}
 
@@ -66,10 +61,23 @@ create_pid_file(const char *path)
 	{
 		perror("Failed to lock PID file (another instance may be running)");
 		close(fd);
-		/* Clean up the created file descriptor */
-		unlink(path);
-		/* Delete the file we just created */
 		/* EWOULDBLOCK indicates that the lock is held by another process. */
+		return -1;
+	}
+
+	/* An instance that was exiting may have removed the file we just locked. */
+	struct stat pid_file_stat;
+
+	if (fstat(fd, &pid_file_stat) == 0 && pid_file_stat.st_nlink == 0)
+	{
+		close(fd);
+		return create_pid_file(path);
+	}
+
+	if (ftruncate(fd, 0) == -1)
+	{
+		perror("Failed to truncate PID file");
+		close(fd);
 		return -1;
 	}
 
@@ -85,10 +93,10 @@ create_pid_file(const char *path)
 	{
 		perror("Failed to write to PID file");
 		/* If we can't write, perform cleanup. */
+		unlink(path);
 		flock(fd, LOCK_UN);
 		/* Release the lock */
 		close(fd);
-		unlink(path);
 		return -1;
 	}
 
@@ -108,6 +116,15 @@ remove_pid_file(int fd, const char *path)
 		return;
 	}
 
+	/*
+	 * Delete the file while we hold the lock. After that it can belong to the
+	 * next instance.
+	 */
+	if (unlink(path) == -1)
+	{
+		perror("Failed to remove PID file");
+	}
+
 	/* Release the lock. */
 	if (flock(fd, LOCK_UN) == -1)
 	{
@@ -118,12 +135,6 @@ remove_pid_file(int fd, const char *path)
 	if (close(fd) == -1)
 	{
 		perror("Failed to close PID file");
-	}
-
-	/* Delete the file from the filesystem. */
-	if (unlink(path) == -1)
-	{
-		perror("Failed to remove PID file");
 	}
 }
 

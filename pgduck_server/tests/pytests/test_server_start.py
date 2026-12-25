@@ -346,6 +346,61 @@ def test_server_pidfile_signal(send_signal):
     assert not os.path.exists(pidfile_path)
 
 
+# a killed server leaves its pidfile behind, and the next one takes it over
+def test_server_takes_over_pidfile_of_killed_server():
+    pidfile_path = f"/tmp/pgduck_server_test_{os.getpid()}.pid"
+
+    killed_server = PgDuckServer(port=PGDUCK_PORT, pidfile=pidfile_path)
+    assert is_server_listening(killed_server.socket_path)
+    killed_server.process.kill()
+    killed_server.process.wait(timeout=10)
+    assert os.path.exists(pidfile_path)
+
+    # make the old content longer than a pid, so that a partial overwrite shows
+    with open(pidfile_path, "a") as f:
+        f.write("left behind\n")
+
+    server = PgDuckServer(port=PGDUCK_PORT, pidfile=pidfile_path)
+    assert is_server_listening(server.socket_path)
+
+    with open(pidfile_path, "r") as f:
+        assert f.read() == f"{server.process.pid}\n"
+
+    server.process.terminate()
+    server.process.wait(timeout=60)
+
+    # pidfile cleaned up
+    assert not os.path.exists(pidfile_path)
+
+
+# a second server must not write to or remove the pidfile of a running one
+def test_server_leaves_pidfile_of_running_server():
+    pidfile_path = f"/tmp/pgduck_server_test_{os.getpid()}.pid"
+
+    server = PgDuckServer(port=PGDUCK_PORT, pidfile=pidfile_path)
+    assert is_server_listening(server.socket_path)
+
+    second_server = PgDuckServer(port=PGDUCK_PORT + 1, pidfile=pidfile_path)
+    assert is_server_listening(second_server.socket_path)
+    second_server.process.terminate()
+    second_server.process.wait(timeout=60)
+
+    with open(pidfile_path, "r") as f:
+        assert f.read() == f"{server.process.pid}\n"
+
+
+def test_server_does_not_follow_pidfile_symlink(tmp_path):
+    target = tmp_path / "target"
+    target.write_text("not a pidfile\n")
+    pidfile_path = tmp_path / "pgduck_server.pid"
+    pidfile_path.symlink_to(target)
+
+    server = PgDuckServer(port=PGDUCK_PORT, pidfile=str(pidfile_path))
+    assert is_server_listening(server.socket_path)
+
+    assert target.read_text() == "not a pidfile\n"
+
+
 @pytest.mark.parametrize("num_clients", [3, 5])
 @pytest.mark.parametrize("send_signal", [signal.SIGINT, signal.SIGTERM])
 def test_graceful_shutdown_with_active_clients(send_signal, num_clients):
