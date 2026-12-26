@@ -58,6 +58,7 @@
 #include "utils/typcache.h"
 
 
+#include "pg_lake/pgduck/collation.h"
 #include "pg_lake/extensions/pg_map.h"
 #include "pg_lake/extensions/pg_lake_spatial.h"
 #include "pg_lake/fdw/pg_lake_table.h"
@@ -677,6 +678,15 @@ is_builtin(Oid objectId)
 bool
 is_shippable(Oid objectId, Oid classId, Node *expr)
 {
+	/*
+	 * DuckDB's initcap_pg implements PostgreSQL's C ctype semantics.
+	 * Non-C and indeterminate collations must be evaluated locally.
+	 */
+	if (classId == ProcedureRelationId && objectId == F_INITCAP &&
+		(expr == NULL || !IsA(expr, FuncExpr) ||
+		 !IsCCtypeCollation(((FuncExpr *) expr)->inputcollid)))
+		return false;
+
 	/*
 	 * pgduck_server run DuckDB underneath, so we cannot even ship builtin
 	 * objects before checking if that exists and behaves exactly the same on

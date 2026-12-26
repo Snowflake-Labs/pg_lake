@@ -28,6 +28,7 @@
 #include "catalog/pg_operator_d.h"
 #include "catalog/pg_proc.h"
 #include "common/hashfn.h"
+#include "pg_lake/pgduck/collation.h"
 #include "pg_lake/extensions/pg_lake_spatial.h"
 #include "pg_lake/extensions/postgis.h"
 #include "pg_lake/parsetree/const.h"
@@ -192,7 +193,7 @@ static Node *RewriteFuncExprTrigonometry(Node *node, void *context);
 static Node *RewriteFuncExprInverseTrigonometry(Node *node, void *context);
 static Node *RewriteFuncExprHyperbolic(Node *node, void *context);
 static Node *RewriteFuncExprUuid(Node *node, void *context);
-static Node *RewriteFuncExprInitcap(Node *node, void *context);
+static Node *RewriteFuncExprCaseConversion(Node *node, void *context);
 static Node *RewriteFuncExprRegexpReplace(Node *node, void *context);
 static Node *RewriteFuncExprJsonbArrayLength(Node *node, void *context);
 static Node *RewriteFuncExprEncode(Node *node, void *context);
@@ -341,7 +342,13 @@ static FunctionCallRewriteRuleByName BuiltinFunctionCallRewriteRulesByName[] =
 
 	/* text functions */
 	{
-		"pg_catalog", "initcap", RewriteFuncExprInitcap, 0
+		"pg_catalog", "initcap", RewriteFuncExprCaseConversion, 0
+	},
+	{
+		"pg_catalog", "upper", RewriteFuncExprCaseConversion, 0
+	},
+	{
+		"pg_catalog", "lower", RewriteFuncExprCaseConversion, 0
 	},
 	{
 		"pg_catalog", "regexp_replace", RewriteFuncExprRegexpReplace, 0
@@ -3171,13 +3178,13 @@ RewriteFuncExprUuid(Node *node, void *context)
 
 
 /*
- * RewriteFuncExprInitcap rewrites initcap(..) function calls
- * into initcap_pg(..) function calls.
+ * RewriteFuncExprCaseConversion rewrites initcap(), upper() and lower()
+ * to their PostgreSQL-compatible DuckDB implementations.
  *
- * Only rewrites when the collation is C_COLLATION_OID.
+ * Only rewrites when the input collation has C ctype.
  */
 static Node *
-RewriteFuncExprInitcap(Node *node, void *context)
+RewriteFuncExprCaseConversion(Node *node, void *context)
 {
 	FuncExpr   *funcExpr = castNode(FuncExpr, node);
 
@@ -3187,12 +3194,28 @@ RewriteFuncExprInitcap(Node *node, void *context)
 
 	Oid			collation = funcExpr->inputcollid;
 
-	if (collation != InvalidOid &&
-		!(collation == DEFAULT_COLLATION_OID || collation == C_COLLATION_OID))
+	if (!IsCCtypeCollation(collation))
 		return node;
 
+	const char *functionName;
+
+	switch (funcExpr->funcid)
+	{
+		case F_INITCAP:
+			functionName = "initcap_pg";
+			break;
+		case F_UPPER_TEXT:
+			functionName = "upper_pg";
+			break;
+		case F_LOWER_TEXT:
+			functionName = "lower_pg";
+			break;
+		default:
+			return node;
+	}
+
 	List	   *funcName = list_make2(makeString(PG_LAKE_INTERNAL_NSP),
-									  makeString("initcap_pg"));
+									  makeString(pstrdup(functionName)));
 	Oid			argTypes[] = {TEXTOID};
 	int			argCount = 1;
 

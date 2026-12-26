@@ -838,7 +838,7 @@ def test_aggregates_and_joins_pushed_down_whole(pg_conn, engine_server):
     assert result == [["user 1", 5, 225.0], ["user 10", 5, 217.5], ["user 2", 5, 157.5]]
 
     # functions that pg_lake rewrites into its DuckDB functions run on the engine
-    query = "SELECT initcap(label) FROM ext_engine.events WHERE id = 1"
+    query = 'SELECT initcap(label COLLATE "C") FROM ext_engine.events WHERE id = 1'
     assert_query_pushdownable(query, pg_conn)
     assert run_query(query, pg_conn) == [["Event 1"]]
 
@@ -2002,7 +2002,9 @@ def test_view_uses_owner_user_mapping(superuser_conn, pg_conn, pg_engine, app_us
 def test_engine_errors_name_the_server(pg_conn, pg_engine):
     # PostgreSQL lacks the DuckDB functions that pg_lake pushes down
     error = run_command(
-        "SELECT initcap(name) FROM ext_engine.whoami", pg_conn, raise_error=False
+        'SELECT initcap(name COLLATE "C") FROM ext_engine.whoami',
+        pg_conn,
+        raise_error=False,
     )
     assert "function initcap_pg(" in error and "does not exist" in error
     assert 'remote query on server "ext_engine_pg"' in error
