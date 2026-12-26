@@ -1,5 +1,7 @@
 import pytest
 import subprocess
+import shutil
+import psycopg
 import os
 import re
 import signal
@@ -735,3 +737,145 @@ def test_temp_directory_via_init_file_sets_spill_location():
             cur = conn.cursor()
             cur.execute("SELECT current_setting('temp_directory')")
             assert cur.fetchone()[0] == spill_dir
+
+
+@pytest.fixture(scope="module")
+def exit_observer(tmp_path_factory):
+    # LD_PRELOAD lets us observe process teardown without changing server code.
+    if platform.system() != "Linux":
+        pytest.skip("Destructor observer requires Linux LD_PRELOAD")
+
+    compiler = shutil.which("cc")
+    if compiler is None:
+        pytest.skip("Destructor observer requires a C compiler")
+
+    directory = tmp_path_factory.mktemp("exit-observer")
+    source = directory / "observer.c"
+    library = directory / "observer.so"
+
+    source.write_text(
+        """
+#include <stdlib.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+__attribute__((destructor))
+static void observe_exit(void)
+{
+    const char *path = getenv("PGDUCK_EXIT_MARKER");
+
+    if (path != NULL)
+    {
+        int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd >= 0)
+            close(fd);
+    }
+}
+"""
+    )
+
+    subprocess.run(
+        [compiler, "-shared", "-fPIC", str(source), "-o", str(library)],
+        check=True,
+    )
+
+    return library
+
+
+@pytest.mark.parametrize(
+    "protocol, continue_on_oom",
+    [
+        ("simple", False),
+        ("extended", False),
+        ("simple", True),
+    ],
+    ids=["simple-fatal", "extended-fatal", "simple-nonfatal"],
+)
+def test_oom_exit_destructors(
+    protocol, continue_on_oom, exit_observer, tmp_path, monkeypatch
+):
+    marker = tmp_path / "destructor.marker"
+    pidfile = tmp_path / "pgduck.pid"
+    query = (
+        "SELECT count(*) FROM " "(SELECT DISTINCT i FROM range(1000000) AS r(i)) AS d"
+    )
+
+    extra_args = ["--memory_limit=1MB"]
+    if continue_on_oom:
+        extra_args.append("--continue_on_oom")
+
+    # Only the new server process needs the observer.
+    with monkeypatch.context() as env:
+        preload = os.environ.get("LD_PRELOAD", "")
+        env.setenv("LD_PRELOAD", f"{preload} {exit_observer}".strip())
+        env.setenv("PGDUCK_EXIT_MARKER", str(marker))
+
+        server = PgDuckServer(
+            port=PGDUCK_PORT,
+            pidfile=str(pidfile),
+            duckdb_database_file_path=str(tmp_path / "duck.db"),
+            need_output=True,
+            extra_args=extra_args,
+        )
+
+    try:
+        assert is_server_listening(server.socket_path)
+        assert pidfile.exists()
+        assert not marker.exists()
+
+        if protocol == "extended":
+            # Server-side parameter binding uses the unnamed
+            # extended protocol without creating a named statement.
+            with psycopg.connect(
+                host=PGDUCK_UNIX_DOMAIN_PATH,
+                port=PGDUCK_PORT,
+                autocommit=True,
+                prepare_threshold=None,
+            ) as conn:
+                with pytest.raises(psycopg.Error) as error:
+                    conn.execute(
+                        query + " WHERE %t::text = 'x'",
+                        ("x",),
+                        prepare=False,
+                    )
+        else:
+            conn = _spill_connection()
+            try:
+                with conn.cursor() as cur:
+                    with pytest.raises(psycopg2.Error) as error:
+                        cur.execute(query)
+
+                    if continue_on_oom:
+                        assert "Out of Memory Error" in str(error.value)
+                        cur.execute("SELECT 1")
+                        assert cur.fetchone() == (1,)
+            finally:
+                conn.close()
+
+        if continue_on_oom:
+            _assert_server_alive(server)
+            assert pidfile.exists()
+            assert not marker.exists()
+
+            # Normal shutdown should still execute destructors and
+            # remove the PID file, proving our observer is functional.
+            server.process.terminate()
+            server.process.wait(timeout=60)
+
+            assert marker.exists()
+            assert not pidfile.exists()
+        else:
+            assert _wait_for_exit(server, timeout=30)
+            assert server.process.returncode == 1
+            assert not pidfile.exists()
+            assert (
+                not marker.exists()
+            ), "Fatal termination executed a shared-library destructor"
+
+        if not continue_on_oom:
+            server_output = get_server_output(server.output_queue)
+            assert "Out of Memory Error" in server_output
+
+    finally:
+        if server.process.poll() is None:
+            server.cleanup()
