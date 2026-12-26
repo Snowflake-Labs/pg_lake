@@ -701,3 +701,67 @@ def test_geometric_field_inside_composite(
     run_command("DROP SCHEMA IF EXISTS geom_composite CASCADE;", pg_conn)
     run_command("RESET search_path;", pg_conn)
     pg_conn.commit()
+
+
+@pytest.mark.parametrize(
+    "keys, values, message",
+    [
+        ([1, 2], [10], "different number of keys and values"),
+        ([1], [10, 20], "different number of keys and values"),
+        ([None], [10], "null key"),
+    ],
+    ids=["few_values", "few_keys", "null_key"],
+)
+def test_map_default_length_mismatch(
+    pg_conn, superuser_conn, extension, s3, with_default_location, keys, values, message
+):
+    """A map initial-default whose keys and values differ in length errors out."""
+    run_command("SELECT map_type.create('int', 'int')", superuser_conn)
+    superuser_conn.commit()
+
+    try:
+        run_command(
+            """
+            CREATE SCHEMA map_default_mismatch;
+            CREATE TABLE map_default_mismatch.maps (id int) USING iceberg;
+            INSERT INTO map_default_mismatch.maps VALUES (1);
+            ALTER TABLE map_default_mismatch.maps ADD COLUMN m map_type.key_int_val_int
+                DEFAULT ARRAY[(1, 10), (2, 20)]::map_type.key_int_val_int;
+            """,
+            pg_conn,
+        )
+        pg_conn.commit()
+
+        metadata_location = run_query(
+            "SELECT metadata_location FROM lake_iceberg.tables"
+            " WHERE table_name = 'maps' AND table_namespace = 'map_default_mismatch'",
+            pg_conn,
+        )[0][0]
+
+        metadata = json.loads(read_s3_operations(s3, metadata_location))
+        for schema in metadata["schemas"]:
+            for field in schema["fields"]:
+                if field["name"] == "m":
+                    assert field["initial-default"] == {
+                        "keys": [1, 2],
+                        "values": [10, 20],
+                    }
+                    field["initial-default"] = {"keys": keys, "values": values}
+
+        bad_location = metadata_location.replace(".metadata.json", ".bad.metadata.json")
+        bucket, key = parse_s3_path(bad_location)
+        s3.put_object(Bucket=bucket, Key=key, Body=json.dumps(metadata).encode())
+
+        error = run_command(
+            f"""
+            CREATE FOREIGN TABLE map_default_mismatch.ft () SERVER pg_lake OPTIONS (path '{bad_location}');
+            SELECT * FROM map_default_mismatch.ft;
+            """,
+            pg_conn,
+            raise_error=False,
+        )
+        assert message in str(error)
+    finally:
+        pg_conn.rollback()
+        run_command("DROP SCHEMA IF EXISTS map_default_mismatch CASCADE", pg_conn)
+        pg_conn.commit()
