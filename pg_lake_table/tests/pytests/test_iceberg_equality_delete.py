@@ -72,6 +72,7 @@ AVRO_IDS = {
     "upper_bounds": 128,
     "nan_value_counts": 137,
     "null_value_counts": 110,
+    "split_offsets": 132,
 }
 # Key and value IDs of the metric maps.
 MAP_IDS = {"upper_bound": (129, 130), "nan_count": (138, 139), "null_count": (121, 122)}
@@ -200,12 +201,14 @@ class DeleteTable:
         upper_bounds=None,
         nan_value_counts=None,
         null_value_counts=None,
+        split_offsets=None,
     ):
         """
         lower_bound is the int lower bound of field 1. lower_bounds and
         upper_bounds map field IDs to serialized bound bytes, and
         nan_value_counts and null_value_counts map field IDs to their counts,
-        for entries that mimic what another writer records.
+        for entries that mimic what another writer records. split_offsets has
+        the offset of each row group.
         """
         index = len(self.files)
         path = self.directory / f"file-{index}.parquet"
@@ -285,6 +288,10 @@ class DeleteTable:
                 ("upper_bounds", ["null", map_schema("upper_bound", "bytes")]),
                 ("nan_value_counts", ["null", map_schema("nan_count", "long")]),
                 ("null_value_counts", ["null", map_schema("null_count", "long")]),
+                (
+                    "split_offsets",
+                    ["null", {"type": "array", "items": "long", "element-id": 133}],
+                ),
             ],
         )
         entry_schema = avro_record(
@@ -323,6 +330,7 @@ class DeleteTable:
             upper_bounds=map_entries(upper_bounds),
             nan_value_counts=map_entries(nan_value_counts),
             null_value_counts=map_entries(null_value_counts),
+            split_offsets=split_offsets,
         )
         manifest_path = self.directory / f"manifest-{index}.avro"
         with manifest_path.open("wb") as output:

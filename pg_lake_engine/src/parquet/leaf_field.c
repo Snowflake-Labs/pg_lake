@@ -80,3 +80,19 @@ LeafFieldIsFloatingPoint(LeafField * leafField)
 	return typeName != NULL &&
 		(strcmp(typeName, "float") == 0 || strcmp(typeName, "double") == 0);
 }
+
+
+/*
+ * LeafFieldIsUUID returns whether the leaf field is stored as an Iceberg uuid,
+ * which includes a domain over uuid.
+ */
+bool
+LeafFieldIsUUID(LeafField * leafField)
+{
+	if (leafField->field == NULL || leafField->field->type != FIELD_TYPE_SCALAR)
+		return false;
+
+	const char *typeName = leafField->field->field.scalar.typeName;
+
+	return typeName != NULL && strcmp(typeName, "uuid") == 0;
+}

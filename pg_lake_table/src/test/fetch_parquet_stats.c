@@ -283,11 +283,16 @@ PrepareRowGroupStatsMinMaxQuery(List *rowGroupStatList)
 		{
 			char	   *reserializedArray = SerializeTextArrayTypeToPgDuck(rowGroupStats->minMaxArray);
 
-			appendStringInfo(query, " %d, list_aggregate(CAST(%s AS %s[]), 'min') as field_%d_min, "
-							 "list_aggregate(CAST(%s AS %s[]), 'max')  as field_%d_min, ",
+			/* bytea input does not accept every blob text, so return hex */
+			const char *toText =
+				getBaseType(leafField->pgType.postgresTypeOid) == BYTEAOID ?
+				"'\\x' || hex" : "";
+
+			appendStringInfo(query, " %d, %s(list_aggregate(CAST(%s AS %s[]), 'min')) as field_%d_min, "
+							 "%s(list_aggregate(CAST(%s AS %s[]), 'max'))  as field_%d_min, ",
 							 fieldId,
-							 quote_literal_cstr(reserializedArray), leafField->duckTypeName, fieldId,
-							 quote_literal_cstr(reserializedArray), leafField->duckTypeName, fieldId);
+							 toText, quote_literal_cstr(reserializedArray), leafField->duckTypeName, fieldId,
+							 toText, quote_literal_cstr(reserializedArray), leafField->duckTypeName, fieldId);
 		}
 		else
 		{

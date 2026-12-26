@@ -88,8 +88,30 @@ pruning_data = [
             ("0002-06-15 12:30:00+00", "0002-06-15 12:30:00+00"),
         ],
     ),
-    # we currently do not store statistics for UUID, once we do, uncomment
-    # (True, "uuid", "prune_uuid", [('550e8400-e29b-41d4-a716-446655440000', '550e8400-e29b-41d4-a716-446655440000'), ('550e8400-e29b-41d4-a716-446655440000', '123e4567-e89b-12d3-a456-426614174000'), ('123e4567-e89b-12d3-a456-426614174000', '550e8400-e29b-41d4-a716-446655440000'), ('123e4567-e89b-12d3-a456-426614174000', '123e4567-e89b-12d3-a456-426614174000')]),
+    (
+        True,
+        "uuid",
+        "prune_uuid",
+        [
+            (
+                "550e8400-e29b-41d4-a716-446655440000",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+            (
+                "550e8400-e29b-41d4-a716-446655440000",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ),
+            (
+                "123e4567-e89b-12d3-a456-426614174000",
+                "550e8400-e29b-41d4-a716-446655440000",
+            ),
+            (
+                "123e4567-e89b-12d3-a456-426614174000",
+                "123e4567-e89b-12d3-a456-426614174000",
+            ),
+        ],
+    ),
+    (True, "bytea", "prune_bytea", [("a", "a"), ("a", "b"), ("b", "a"), ("b", "b")]),
 ]
 
 
@@ -201,6 +223,23 @@ def test_simple_data_pruning_for_data_types(
                 f"{table_name}_rest_read_only",
             ]
         )
+
+    # pg_lake does not write split_offsets, so tables that are read through their
+    # manifests are not pruned on these types
+    if column_type in ("uuid", "bytea"):
+        for tbl_name in table_list:
+            if tbl_name.endswith(("_external", "_read_only")):
+                results = run_query(
+                    f"{explain_prefix} SELECT * FROM test_data_file_pruning.{tbl_name} WHERE col1 = '{rows[0][0]}'",
+                    pg_conn,
+                )
+                assert fetch_data_files_used(results) == "4"
+
+        table_list = [
+            name
+            for name in table_list
+            if not name.endswith(("_external", "_read_only"))
+        ]
 
     # this should hit two files, prune two files
     value = f"'{rows[0][0]}'" if needs_quote else f"{rows[0][0]}"
@@ -1667,8 +1706,6 @@ def test_pruning_for_coercions(
         "SELECT * FROM cast_test WHERE date_col = '2024-01-01 00:00:00';",
         "SELECT * FROM cast_test WHERE timestamp_col = '2024-01-01'::DATE;",
         "SELECT * FROM cast_test WHERE date_col >= '2024-01-01'::TIMESTAMP;",
-        # "SELECT * FROM cast_test WHERE uuid_col = '550e8400-e29b-41d4-a716-446655440000';",  # Explicit UUID → text
-        # "SELECT * FROM cast_test WHERE uuid_col = '550e8400-e29b-41d4-a716-446655440000'::TEXT;",  # Explicit UUID → text
     ]
 
     for stmt in select_statements:
@@ -1685,6 +1722,16 @@ def test_pruning_for_coercions(
             pg_conn,
         )
         assert int(fetch_data_files_used(results)) == 1
+
+    # pg_lake does not write uuid bounds to the manifest, so only the managed
+    # table is pruned on them
+    for value in ("", "::uuid", "::text::uuid"):
+        where = f"uuid_col = '550e8400-e29b-41d4-a716-446655440000'{value}"
+        for table, expected in (("cast_test", 1), ("cast_test_external", 12)):
+            results = run_query(
+                f"{explain_prefix} SELECT * FROM {table} WHERE {where}", pg_conn
+            )
+            assert int(fetch_data_files_used(results)) == expected
 
     run_command("DROP SCHEMA test_pruning_for_coercions CASCADE", pg_conn)
     pg_conn.commit()
@@ -1907,7 +1954,7 @@ def test_pruning_with_full_stats_mode(s3, pg_conn, extension, with_default_locat
         pg_conn,
     )
 
-    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_used(results)) == 0
 
     results = run_query(
         f"{explain_prefix}  SELECT * FROM pruning_stats_mode_test WHERE a = 'bbbbb'",
@@ -1921,7 +1968,7 @@ def test_pruning_with_full_stats_mode(s3, pg_conn, extension, with_default_locat
         pg_conn,
     )
 
-    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_used(results)) == 1
 
     pg_conn.rollback()
 
@@ -1961,7 +2008,7 @@ def test_pruning_with_truncate_stats_mode(
         pg_conn,
     )
 
-    assert int(fetch_data_files_used(results)) == 2
+    assert int(fetch_data_files_used(results)) == 1
 
     pg_conn.rollback()
 

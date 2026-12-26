@@ -1545,6 +1545,18 @@ CreateDataFileColumnStats(int fieldId, PGType pgType, char *lowerBoundText, char
 {
 	DataFileColumnStats *columnStats = palloc0(sizeof(DataFileColumnStats));
 
+	/*
+	 * The catalog can hold bounds of a domain over bytea as hex without the
+	 * \x prefix. The bytea input function reads those as text, so do not use
+	 * them.
+	 */
+	if (getBaseType(pgType.postgresTypeOid) == BYTEAOID &&
+		lowerBoundText != NULL && strncmp(lowerBoundText, "\\x", 2) != 0)
+	{
+		lowerBoundText = NULL;
+		upperBoundText = NULL;
+	}
+
 	columnStats->leafField.fieldId = fieldId;
 	columnStats->lowerBoundText = lowerBoundText;
 	columnStats->upperBoundText = upperBoundText;

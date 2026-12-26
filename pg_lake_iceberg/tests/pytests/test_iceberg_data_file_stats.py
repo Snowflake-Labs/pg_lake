@@ -698,7 +698,7 @@ def test_pg_lake_iceberg_table_uuid_column(
         pg_conn,
     )
 
-    # duckdb query returns null stats for uuid type
+    # other engines may order uuids differently, so the manifest has no bounds
     assert stats == [
         [
             1,
@@ -731,15 +731,7 @@ def test_pg_lake_iceberg_table_bytea_column(
         pg_conn,
     )
 
-    # we do not store stats for "bytea" when we use duckdb to fetch the column stats
-    # see issue Old repo: issues/957
-    assert stats == [
-        [
-            1,
-            {},
-            {},
-        ]
-    ]
+    assert stats == [[1, {"1": value}, {"1": value}]]
 
     run_command(f"DROP TABLE {table_name}", pg_conn)
     pg_conn.commit()
