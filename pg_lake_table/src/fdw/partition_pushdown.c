@@ -114,9 +114,7 @@ PartitionTransformToDuckDBExpression(IcebergPartitionTransform * transform,
 				 * Only push down identity partitions for types whose DuckDB
 				 * VARCHAR representation can be parsed by PG's type input
 				 * function. Types like bytea are excluded because DuckDB's
-				 * BLOB-to-VARCHAR cast uses a format PG cannot parse (same
-				 * issue as column_statistics, which skips bytea via
-				 * ShouldSkipStatistics).
+				 * BLOB-to-VARCHAR cast uses a format PG cannot parse.
 				 *
 				 * No UTC conversion is needed for timestamptz/timetz here
 				 * because identity passes the value as-is (no temporal

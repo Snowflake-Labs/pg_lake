@@ -230,6 +230,39 @@ def test_columns_without_bounds_in_the_manifest(
     assert fetch_data_files_used(results) == "1"
 
 
+def test_uuid_and_bytea_bounds_from_the_footer(
+    pg_conn, pgduck_conn, add_files_procedure, with_default_location
+):
+    """
+    The bounds of a blob in the footer have quotes, a backslash and bytes that
+    are not text.
+    """
+    create_external_table(
+        pg_conn,
+        pgduck_conn,
+        "uuid_and_bytea",
+        "u uuid, b bytea",
+        "SELECT printf('%d0000000-0000-4000-8000-000000000000', i)::UUID AS u, "
+        "CASE WHEN i = 1 THEN '\\x5C\\x27\\x22\\x0A'::BLOB ELSE '\\xFF'::BLOB END AS b "
+        "FROM range(1, 10) t(i)",
+        "'u': 1, 'b': 2",
+    )
+    for where, rows, files in [
+        ("u = '90000000-0000-4000-8000-000000000000'", 1, "1"),
+        ("u = 'a0000000-0000-4000-8000-000000000000'", 0, "0"),
+        ("b = '\\x5c27220a'", 1, "1"),
+        ("b < '\\x5c27220a'", 0, "0"),
+        ("b > '\\xff'", 0, "0"),
+    ]:
+        # the file has no split_offsets, so the external table always reads it
+        for table, expected in (("_internal", files), ("", "1")):
+            query = f"SELECT * FROM {SCHEMA}.uuid_and_bytea{table} WHERE {where}"
+            assert len(run_query(query, pg_conn)) == rows
+            assert (
+                fetch_data_files_used(run_query(EXPLAIN + query, pg_conn)) == expected
+            )
+
+
 def create_external_table(pg_conn, pgduck_conn, name, columns, file_query, field_ids):
     """
     Write file_query to a Parquet file with the given field ids, add it to an

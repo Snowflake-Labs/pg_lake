@@ -52,8 +52,7 @@ static char *TruncateStatsMinForText(char *lowerBound, size_t truncateLen);
 static char *TruncateStatsMaxForText(char *upperBound, size_t truncateLen);
 static bytea *TruncateStatsMinForBinary(bytea *lowerBound, size_t truncateLen);
 static bytea *TruncateStatsMaxForBinary(bytea *upperBound, size_t truncateLen);
-static Datum ColumnStatsTextToDatum(char *text, PGType pgType);
-static char *DatumToColumnStatsText(Datum datum, PGType pgType, bool isNull);
+static char *ByteaToColumnStatsText(bytea *value);
 
 
 
@@ -468,8 +467,18 @@ GetDataFileColumnStatsList(List *names, List *mins, List *maxs, List *nullCounts
 		DataFileColumnStats *colStats = palloc0(sizeof(DataFileColumnStats));
 
 		colStats->leafField = *leafField;
-		colStats->lowerBoundText = pstrdup(minStr);
-		colStats->upperBoundText = pstrdup(maxStr);
+
+		if (getBaseType(leafField->pgType.postgresTypeOid) == BYTEAOID)
+		{
+			/* DuckDB returns the bounds of a blob as hex without a prefix */
+			colStats->lowerBoundText = psprintf("\\x%s", minStr);
+			colStats->upperBoundText = psprintf("\\x%s", maxStr);
+		}
+		else
+		{
+			colStats->lowerBoundText = pstrdup(minStr);
+			colStats->upperBoundText = pstrdup(maxStr);
+		}
 
 		if (nullCountStr != NULL)
 		{
@@ -525,24 +534,6 @@ ShouldSkipStatistics(LeafField * leafField)
 			 */
 			return true;
 		}
-	}
-	else if (pgTypeOid == BYTEAOID)
-	{
-		/*
-		 * parquet_metadata function sometimes returns a varchar repr of blob,
-		 * which cannot be properly deserialized by Postgres. (when there is
-		 * "\" or nonprintable chars in the blob ) See issue Old repo:
-		 * issues/957
-		 */
-		return true;
-	}
-	else if (pgTypeOid == UUIDOID)
-	{
-		/*
-		 * DuckDB does not keep statistics for UUID type. We should skip
-		 * statistics for UUID type.
-		 */
-		return true;
 	}
 	else if (pgTypeOid == INTERVALOID)
 	{
@@ -718,14 +709,16 @@ ApplyColumnStatsModeForType(ColumnStatsConfig columnStatsConfig,
 			/* could be null if overflow occurred */
 			*upperBoundText = TruncateStatsMaxForText(*upperBoundText, truncateLen);
 		}
-		else if (pgType.postgresTypeOid == BYTEAOID)
+		else if (getBaseType(pgType.postgresTypeOid) == BYTEAOID)
 		{
 			/*
 			 * convert from text repr (e.g. '\x0102ef') to bytea to apply
 			 * truncate
 			 */
-			Datum		lowerBoundDatum = ColumnStatsTextToDatum(*lowerBoundText, pgType);
-			Datum		upperBoundDatum = ColumnStatsTextToDatum(*upperBoundText, pgType);
+			Datum		lowerBoundDatum = DirectFunctionCall1(byteain,
+															  CStringGetDatum(*lowerBoundText));
+			Datum		upperBoundDatum = DirectFunctionCall1(byteain,
+															  CStringGetDatum(*upperBoundText));
 
 			/* truncate bytea */
 			bytea	   *truncatedLowerBoundBinary = TruncateStatsMinForBinary(DatumGetByteaP(lowerBoundDatum),
@@ -735,12 +728,11 @@ ApplyColumnStatsModeForType(ColumnStatsConfig columnStatsConfig,
 
 			/* convert bytea back to text representation */
 			Assert(truncatedLowerBoundBinary != NULL);
-			*lowerBoundText = DatumToColumnStatsText(PointerGetDatum(truncatedLowerBoundBinary),
-													 pgType, false);
+			*lowerBoundText = ByteaToColumnStatsText(truncatedLowerBoundBinary);
 
 			/* could be null if overflow occurred */
-			*upperBoundText = DatumToColumnStatsText(PointerGetDatum(truncatedUpperBoundBinary),
-													 pgType, truncatedUpperBoundBinary == NULL);
+			*upperBoundText = truncatedUpperBoundBinary == NULL ? NULL :
+				ByteaToColumnStatsText(truncatedUpperBoundBinary);
 		}
 	}
 	else if (columnStatsConfig.mode == COLUMN_STATS_MODE_NONE)
@@ -863,35 +855,19 @@ TruncateStatsMaxForBinary(bytea *upperBound, size_t truncateLen)
 
 
 /*
- * ColumnStatsTextToDatum converts the given text to Datum for the given pgType.
- */
-static Datum
-ColumnStatsTextToDatum(char *text, PGType pgType)
-{
-	Oid			typoinput;
-	Oid			typioparam;
-
-	getTypeInputInfo(pgType.postgresTypeOid, &typoinput, &typioparam);
-
-	return OidInputFunctionCall(typoinput, text, typioparam, -1);
-}
-
-
-/*
- * DatumToColumnStatsText converts the given datum to text for the given pgType.
+ * ByteaToColumnStatsText converts the given value to text in hex format,
+ * whatever bytea_output is set to. Bounds without the \x prefix are not used
+ * when they are read from the catalog (see CreateDataFileColumnStats).
  */
 static char *
-DatumToColumnStatsText(Datum datum, PGType pgType, bool isNull)
+ByteaToColumnStatsText(bytea *value)
 {
-	if (isNull)
-	{
-		return NULL;
-	}
+	size_t		length = VARSIZE_ANY_EXHDR(value);
+	char	   *text = palloc(length * 2 + 3);
 
-	Oid			typoutput;
-	bool		typIsVarlena;
+	text[0] = '\\';
+	text[1] = 'x';
+	text[2 + hex_encode(VARDATA_ANY(value), length, text + 2)] = '\0';
 
-	getTypeOutputInfo(pgType.postgresTypeOid, &typoutput, &typIsVarlena);
-
-	return OidOutputFunctionCall(typoutput, datum);
+	return text;
 }

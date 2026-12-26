@@ -174,12 +174,12 @@ def test_spark_written_null_counts(spark_table):
     nested = field_ids(spark_table, "st.a", "st.z", "arr.element", "m.key", "m.value")
 
     # Spark writes counts for every field, pg_lake keeps only the ones it can
-    # use: no binary, nested or all-NULL fields, and no double with a NaN
+    # use: no nested or all-NULL fields, and no double with a NaN
     for path, counts in parsed.items():
         null_counts, nan_counts, _ = spark[path]
         assert allnull in null_counts and nested[0] in null_counts
-        assert set(counts) & {b, allnull, *nested} == set()
-        assert {id_, i, amount, ts} <= set(counts)
+        assert set(counts) & {allnull, *nested} == set()
+        assert {id_, i, amount, ts, b} <= set(counts)
         # s has no bounds in the file where it is all NULL
         assert (s in counts) == (s in spark[path][2])
 
@@ -215,7 +215,7 @@ def test_spark_written_null_counts(spark_table):
                 "write.metadata.metrics.column.i": "none",
                 "write.metadata.metrics.column.s": "counts",
             },
-            {"id", "d", "amount", "ts"},
+            {"id", "d", "amount", "ts", "b"},
         ),
     ],
     ids=["counts", "none", "counts_and_truncate", "full_without_some"],

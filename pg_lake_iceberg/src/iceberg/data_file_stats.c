@@ -25,6 +25,7 @@
 #include "pg_lake/iceberg/iceberg_type_binary_serde.h"
 #include "pg_lake/iceberg/iceberg_type_numeric_binary_serde.h"
 #include "pg_lake/parquet/leaf_field.h"
+#include "pg_lake/pgduck/map.h"
 
 #include <math.h>
 
@@ -32,6 +33,7 @@
 #include "utils/date.h"
 #include "utils/lsyscache.h"
 #include "utils/timestamp.h"
+#include "utils/uuid.h"
 
 static void SetColumnBoundsFromDataFileStats(const DataFileStats * dataFileStats,
 											 ColumnBound * *lowerBounds,
@@ -46,6 +48,7 @@ static ColumnBound * CreateColumnBoundForLeafField(LeafField * leafField, char *
 static ColumnBound * FindColumnBound(ColumnBound * bounds, size_t boundCount, int fieldId);
 static bool DataFileHasNoNaN(DataFile * dataFile, int fieldId);
 static ColumnStat * FindColumnStat(ColumnStat * stats, size_t statCount, int fieldId);
+static bool BoundsNeedOneRowGroup(LeafField * leafField);
 static char *ColumnBoundText(ColumnBound * bound, LeafField * leafField);
 
 /*
@@ -84,7 +87,7 @@ SetIcebergDataFileStats(const DataFileStats * dataFileStats,
  * that count to trust its bounds, since Iceberg bounds leave out NaN.
  *
  * A column also gets a null count when we know it, independently of whether
- * its bounds serialize, since the count does not depend on them.
+ * its bounds are written, since the count does not depend on them.
  */
 static void
 SetColumnBoundsFromDataFileStats(const DataFileStats * dataFileStats,
@@ -133,6 +136,9 @@ SetColumnBoundsFromDataFileStats(const DataFileStats * dataFileStats,
 			nullCounts[totalNullCounts].value = columnStat->nullCount;
 			totalNullCounts++;
 		}
+
+		if (!ShouldWriteColumnBounds(leafField))
+			continue;
 
 		if (lowerBoundText != NULL)
 			lowerBound = CreateColumnBoundForLeafField(leafField, lowerBoundText);
@@ -260,7 +266,27 @@ CanSerializeColumnBound(char *boundText, Field * field)
 
 
 /*
+ * ShouldWriteColumnBounds returns whether the bounds of the given field go
+ * into the manifest.
+ *
+ * Bounds of a uuid only go into our catalog. Postgres and DuckDB compare uuids
+ * by their bytes, but Iceberg Java, which Spark uses, compares both halves as
+ * signed numbers. With our bounds it could skip a file that has matching rows,
+ * or delete a file that has other rows. The bounds do not show whether the two
+ * orders agree on all values in the file.
+ */
+bool
+ShouldWriteColumnBounds(LeafField * leafField)
+{
+	return !LeafFieldIsUUID(leafField);
+}
+
+
+/*
  * ColumnBoundDatum converts the given column bound text representation to Datum.
+ *
+ * A bound of a domain is converted as its base type, since a truncated bound
+ * may not pass the checks of the domain.
  */
 Datum
 ColumnBoundDatum(char *columnBoundText, PGType pgType)
@@ -268,6 +294,9 @@ ColumnBoundDatum(char *columnBoundText, PGType pgType)
 	/* datumize bound value from its text representation */
 	Oid			typoinput;
 	Oid			typioparam;
+
+	pgType.postgresTypeOid = ResolveDomainBaseTypeAndTypmod(pgType.postgresTypeOid,
+															&pgType.postgresTypeMod);
 
 	getTypeInputInfo(pgType.postgresTypeOid, &typoinput, &typioparam);
 
@@ -292,7 +321,7 @@ ColumnBoundDatum(char *columnBoundText, PGType pgType)
  *
  * The manifest may come from any writer, and pruning is only an optimization,
  * so a bound we cannot use safely is dropped rather than raising an error; see
- * ColumnBoundText.
+ * ColumnBoundText and BoundsNeedOneRowGroup.
  */
 List *
 GetIcebergDataFileColumnStats(DataFile * dataFile, List *leafFields)
@@ -326,10 +355,22 @@ GetIcebergDataFileColumnStats(DataFile * dataFile, List *leafFields)
 			!DataFileHasNoNaN(dataFile, leafField->fieldId))
 			continue;
 
+		/* writers that set split_offsets record one offset per row group */
+		if (BoundsNeedOneRowGroup(leafField) && dataFile->split_offsets_length != 1)
+			continue;
+
 		char	   *lowerBoundText = ColumnBoundText(lowerBound, leafField);
 		char	   *upperBoundText = ColumnBoundText(upperBound, leafField);
 
 		if (lowerBoundText == NULL || upperBoundText == NULL)
+			continue;
+
+		/*
+		 * A lower bound above the upper bound comes from another order.
+		 * ColumnBoundText checked that both have the length of a uuid.
+		 */
+		if (LeafFieldIsUUID(leafField) &&
+			memcmp(lowerBound->value, upperBound->value, UUID_LEN) > 0)
 			continue;
 
 		DataFileColumnStats *columnStats = palloc0(sizeof(DataFileColumnStats));
@@ -403,6 +444,28 @@ DataFileHasNoNaN(DataFile * dataFile, int fieldId)
 	}
 
 	return false;
+}
+
+
+/*
+ * BoundsNeedOneRowGroup returns whether the bounds of the given field can only
+ * be trusted when the data file has a single row group. Writers merge the
+ * bounds of several row groups, and the result may not hold for all of them:
+ *
+ * - uuid: Iceberg Java merges in its own order (see ShouldWriteColumnBounds),
+ *   so [1.., 9..] and [2.., 3..] become [1.., 3..].
+ *
+ * - binary: some writers leave out a row group whose maximum is missing or
+ *   cannot be truncated, and keep the maximum of the others. Iceberg Java 1.8
+ *   does so for a value that starts with 16 ff bytes.
+ *
+ * Neither can be seen from the merged bounds.
+ */
+static bool
+BoundsNeedOneRowGroup(LeafField * leafField)
+{
+	return LeafFieldIsUUID(leafField) ||
+		getBaseType(leafField->pgType.postgresTypeOid) == BYTEAOID;
 }
 
 

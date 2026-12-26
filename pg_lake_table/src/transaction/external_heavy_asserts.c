@@ -410,8 +410,8 @@ AssertInternalAndExternalIcebergStatsMatchForAllDataFiles(Oid relationId, bool d
 		 * Filter out internal column stats whose bounds were not written to
 		 * the Iceberg metadata.  The write path
 		 * (SetColumnBoundsFromDataFileStats) only emits a column's bounds
-		 * when BOTH lower and upper serialize successfully, so we must apply
-		 * the same predicate here.
+		 * when ShouldWriteColumnBounds allows it and BOTH lower and upper
+		 * serialize successfully, so we must apply the same predicates here.
 		 */
 		List	   *internalColumnStatsList = NIL;
 		ListCell   *statsCell;
@@ -422,6 +422,9 @@ AssertInternalAndExternalIcebergStatsMatchForAllDataFiles(Oid relationId, bool d
 
 			if (colStats->lowerBoundText == NULL)
 				Assert(colStats->upperBoundText == NULL);
+
+			if (!ShouldWriteColumnBounds(&colStats->leafField))
+				continue;
 
 			if (!CanSerializeColumnBound(colStats->lowerBoundText,
 										 colStats->leafField.field))

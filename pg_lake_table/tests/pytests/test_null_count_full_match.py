@@ -201,6 +201,7 @@ FILTERS = [
     ("bo IS NOT NULL", False),
     ("ch >= '000'", False),
     ("big > 0", True),
+    ("u >= '00000000-0000-0000-0000-000000000000'", True),
     # nested and unsupported types never have stats
     ("(c).x > 0", False),
     ("c IS NOT NULL", False),

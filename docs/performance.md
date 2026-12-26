@@ -161,9 +161,17 @@ two ways, both visible as `Data Files Scanned` and `Data Files Skipped` in `EXPL
   '1 day'` then skips files that only contain older data, even without partitioning.
 
 Data file pruning works best when rows that are queried together are written together, which is
-naturally the case for time-ordered data. For string columns, pg_lake keeps the first 16 bytes
-of the bounds by default; the `column_stats_mode` [table option](table-options.md) changes this.
-Pruning does not apply to arrays, composite types, maps or geometry.
+naturally the case for time-ordered data. A filter on a `uuid` column skips files when the values
+grow over time, as with UUIDv7, but not when they are random. For string and `bytea` columns,
+pg_lake keeps the first 16 bytes of the bounds by default; the `column_stats_mode`
+[table option](table-options.md) changes this. Pruning does not apply to arrays, composite types,
+maps or geometry.
+
+For Iceberg tables that pg_lake does not manage, `uuid` and `bytea` columns are pruned only on
+files that the Iceberg metadata shows to have a single Parquet row group. pg_lake does not record
+the row groups of the files it writes, so a pg_lake table that is read through its Iceberg metadata
+is not pruned on these columns. pg_lake also leaves the bounds of `uuid` columns out of the Iceberg
+metadata, because Iceberg Java orders uuids differently.
 
 String bounds are ordered by their bytes, so string columns are pruned only when they compare
 the same way: with the `C` collation, or with a database default collation that sorts by code

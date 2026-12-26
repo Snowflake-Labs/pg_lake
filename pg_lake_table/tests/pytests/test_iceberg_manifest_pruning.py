@@ -10,6 +10,7 @@ A file wrongly skipped loses rows, so every case asserts on the rows returned as
 well as on the files scanned.
 """
 
+import random
 import struct
 import uuid
 from datetime import date, datetime, time as daytime, timezone
@@ -71,13 +72,25 @@ def scanned_files(pg_conn, where, table="equality_test"):
     return results.pop()
 
 
-def one_column_table(tmp_path, s3, iceberg_type, rows, lower, upper, nan_count=None):
+def one_column_table(
+    tmp_path,
+    s3,
+    iceberg_type,
+    rows,
+    lower,
+    upper,
+    nan_count=None,
+    split_offsets=None,
+    null_count=None,
+):
     table = DeleteTable(tmp_path, s3, fields=[(1, "id", "int"), (2, "v", iceberg_type)])
     table.add(
         rows,
         lower_bounds={2: lower},
         upper_bounds={2: upper},
         nan_value_counts=None if nan_count is None else {2: nan_count},
+        null_value_counts=None if null_count is None else {2: null_count},
+        split_offsets=split_offsets,
     )
     return table
 
@@ -170,7 +183,14 @@ def test_wrong_bound_length_per_type(
     }
     bad = b"\x01" * length
     table = one_column_table(
-        tmp_path, s3, iceberg_type, [(1, values[iceberg_type])], bad, bad, 0
+        tmp_path,
+        s3,
+        iceberg_type,
+        [(1, values[iceberg_type])],
+        bad,
+        bad,
+        nan_count=0,
+        split_offsets=[4],
     )
     attach(pg_conn, table)
     assert scanned_files(pg_conn, "v IS NOT NULL") == ("1", 1)
@@ -475,26 +495,208 @@ def test_string_bound_with_nul_byte(tmp_path, s3, pg_conn, extension):
     assert scanned_files(pg_conn, "v = 'b'") == ("1", 1)
 
 
+def uuid_bytes(digits):
+    """The bytes of a uuid that starts with the given hex digits."""
+    return bytes.fromhex(digits.ljust(32, "0"))
+
+
+def java_order(value):
+    """java.util.UUID compares both halves as signed numbers."""
+    return struct.unpack(">qq", value)
+
+
+def rows_with_uuid(pg_conn, value):
+    return run_query(
+        f"SELECT count(*) FROM equality_test WHERE v = '{uuid.UUID(bytes=value)}'",
+        pg_conn,
+    )[0][0]
+
+
+# offsets of one row group, and of two
+ONE, TWO = [4], [4, 999]
+
+
 @pytest.mark.parametrize(
-    "iceberg_type,value,lower,upper,where",
+    "values,lower,upper,split_offsets,outside,expected",
     [
+        # The bounds of one row group are the ones Parquet has.
+        (["1", "3"], "1", "3", ONE, "4", "0"),
+        (["9", "b"], "9", "b", ONE, "1", "0"),
+        (["2", "9"], "2", "9", ONE, "1", "0"),
+        (["2"], "2", "2", ONE, "3", "0"),
+        # Java merges the bounds of several row groups in its own order, and a
+        # file without split_offsets can have several
+        (["1", "3"], "1", "3", TWO, "4", "1"),
+        (["1", "3"], "1", "3", None, "4", "1"),
+        (["1", "3"], "1", "3", [], "4", "1"),
+        (["2", "9"], "2", "9", TWO, "1", "1"),
+        # [1, 9] and [2, 3] merge into [1, 3], [1, 9] and [1, 1] into [1, 1]
+        (["1", "9", "2", "3"], "1", "3", TWO, "4", "1"),
+        (["1", "9"], "1", "1", TWO, "4", "1"),
+        # [1, 9] and [2, 3] merge into [1, 3] in the second half as well
         (
-            "uuid",
-            uuid.UUID(int=5).bytes,
-            uuid.UUID(int=5).bytes,
-            uuid.UUID(int=5).bytes,
-            "v > '00000000-0000-0000-0000-000000000009'",
+            [f"0000000000000000{digit}" for digit in "1923"],
+            "00000000000000001",
+            "00000000000000003",
+            TWO,
+            "00000000000000004",
+            "1",
         ),
-        ("binary", b"\x05", b"\x05", b"\x05", "v > '\\x09'::bytea"),
+        # not a range
+        (["1", "9"], "9", "1", ONE, "4", "1"),
     ],
 )
-def test_uuid_and_bytea_are_never_pruned(
-    tmp_path, s3, pg_conn, extension, iceberg_type, value, lower, upper, where
+def test_uuid_bounds(
+    tmp_path,
+    s3,
+    pg_conn,
+    extension,
+    values,
+    lower,
+    upper,
+    split_offsets,
+    outside,
+    expected,
 ):
-    """Pruning on these types is not enabled; their bounds must be ignored."""
-    table = one_column_table(tmp_path, s3, iceberg_type, [(1, value)], lower, upper)
+    """uuid bounds are used only when the file has exactly one row group."""
+    table = one_column_table(
+        tmp_path,
+        s3,
+        "uuid",
+        [(i, uuid_bytes(v)) for i, v in enumerate(values)],
+        uuid_bytes(lower),
+        uuid_bytes(upper),
+        split_offsets=split_offsets,
+    )
     attach(pg_conn, table)
-    assert scanned_files(pg_conn, where) == ("1", 0)
+    for value in values:
+        assert rows_with_uuid(pg_conn, uuid_bytes(value)) == 1
+    where = f"v = '{uuid.UUID(bytes=uuid_bytes(outside))}'"
+    assert scanned_files(pg_conn, where) == (expected, 0)
+
+
+def test_uuid_bounds_merged_by_java(tmp_path, s3, pg_conn, extension):
+    """No value is lost when the bounds of random row groups are merged by Java."""
+    rng = random.Random(809)
+    # few different halves, so that row groups share them
+    halves = [bytes([rng.randrange(256)]) + bytes(7) for _ in range(4)]
+    table = DeleteTable(tmp_path, s3, fields=[(1, "id", "int"), (2, "v", "uuid")])
+    values = []
+    for _ in range(8):
+        groups = [
+            [rng.choice(halves) + rng.choice(halves) for _ in range(3)]
+            for _ in range(rng.randint(1, 3))
+        ]
+        rows = sum(groups, [])
+        table.add(
+            [(len(values) + i, v) for i, v in enumerate(rows)],
+            lower_bounds={2: min((min(g) for g in groups), key=java_order)},
+            upper_bounds={2: max((max(g) for g in groups), key=java_order)},
+            split_offsets=[4 + i for i in range(len(groups))],
+        )
+        values += rows
+    attach(pg_conn, table)
+    for value in sorted(set(values)):
+        assert rows_with_uuid(pg_conn, value) == values.count(value)
+
+
+@pytest.mark.parametrize(
+    "values,lower,upper,split_offsets,outside,expected",
+    [
+        ([b"\x05"], b"\x05", b"\x05", ONE, "v > '\\x05'", "0"),
+        ([b"", b"\x05"], b"", b"\x05", ONE, "v = '\\x06'", "0"),
+        # cut to two bytes, with the last one of the upper bound raised
+        (
+            [b"\x01\x02\xff", b"\x01\x02\xff\xff"],
+            b"\x01\x02",
+            b"\x01\x03",
+            ONE,
+            "v > '\\x0103'",
+            "0",
+        ),
+        # some writers leave out a maximum they cannot raise after cutting it
+        ([b"\x05", b"\xff" * 20], b"\x05", b"\x05", TWO, "v = '\\x06'", "1"),
+        ([b"\x05"], b"\x05", b"\x05", None, "v = '\\x06'", "1"),
+        ([b"\x05"], b"\x05", b"\x05", [], "v = '\\x06'", "1"),
+        ([b"\x05"], b"\x05", None, ONE, "v = '\\x06'", "1"),
+        ([b"\x05"], None, b"\x05", ONE, "v = '\\x06'", "1"),
+    ],
+)
+def test_binary_bounds(
+    tmp_path,
+    s3,
+    pg_conn,
+    extension,
+    values,
+    lower,
+    upper,
+    split_offsets,
+    outside,
+    expected,
+):
+    """binary bounds are used only when the file has exactly one row group."""
+    table = DeleteTable(tmp_path, s3, fields=[(1, "id", "int"), (2, "v", "binary")])
+    table.add(
+        list(enumerate(values)),
+        lower_bounds=None if lower is None else {2: lower},
+        upper_bounds=None if upper is None else {2: upper},
+        split_offsets=split_offsets,
+    )
+    attach(pg_conn, table)
+    for value in values:
+        assert scanned_files(pg_conn, f"v = '\\x{value.hex()}'") == ("1", 1)
+    for output in ("hex", "escape"):
+        run_command(f"SET LOCAL bytea_output TO {output}", pg_conn)
+        assert scanned_files(pg_conn, outside) == (expected, 0)
+
+
+@pytest.mark.parametrize("column_type", ["uuid", "bytea"])
+def test_uuid_and_bytea_of_pg_lake_table_metadata(
+    pg_conn, extension, with_default_location, column_type
+):
+    """
+    pg_lake does not record the row groups of its own files, so a table that
+    reads them through their Iceberg metadata reads every file.
+    """
+    low, high = [
+        "'"
+        + (
+            str(uuid.UUID(bytes=uuid_bytes(d)))
+            if column_type == "uuid"
+            else f"\\x{d}{d}"
+        )
+        + "'"
+        for d in "19"
+    ]
+    schema = f"{column_type}_metadata"
+    run_command(
+        f"""
+        CREATE SCHEMA {schema};
+        CREATE TABLE {schema}.t (id int, v {column_type}) USING iceberg
+        WITH (autovacuum_enabled = 'false');
+        INSERT INTO {schema}.t VALUES (1, {low});
+        INSERT INTO {schema}.t VALUES (2, {high});
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+    try:
+        metadata = run_query(
+            f"SELECT metadata_location FROM iceberg_tables "
+            f"WHERE table_namespace = '{schema}' AND table_name = 't'",
+            pg_conn,
+        )[0][0]
+        run_command(
+            f"CREATE FOREIGN TABLE {schema}.t_external () SERVER pg_lake "
+            f"OPTIONS (path '{metadata}', format 'iceberg')",
+            pg_conn,
+        )
+        assert scanned_files(pg_conn, f"v = {high}", f"{schema}.t") == ("1", 1)
+        assert scanned_files(pg_conn, f"v = {high}", f"{schema}.t_external") == ("2", 1)
+    finally:
+        pg_conn.rollback()
+        run_command(f"DROP SCHEMA {schema} CASCADE", pg_conn)
+        pg_conn.commit()
 
 
 def test_int_to_long_promotion(tmp_path, s3, pg_conn, extension):

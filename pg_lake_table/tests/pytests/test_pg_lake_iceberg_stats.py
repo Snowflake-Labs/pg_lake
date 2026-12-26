@@ -68,11 +68,11 @@ def test_create_iceberg_table_full_stats(
     assert result == [
         [1, "1", "1"],
         [2, "aaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaa"],
-        # [
-        #     3,
-        #     "\\x0101010101010101010101010101010101",
-        #     "\\x0101010101010101010101010101010101",
-        # ],
+        [
+            3,
+            "\\x0101010101010101010101010101010101",
+            "\\x0101010101010101010101010101010101",
+        ],
         [
             4,
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -112,18 +112,18 @@ def test_create_iceberg_table_truncated_stats(
     assert result == [
         [1, "1", "1"],
         [2, "aaaa", "aaab"],
-        # [
-        #     3,
-        #     "\\x01010101",
-        #     "\\x01010102",
-        # ],
+        [
+            3,
+            "\\x01010101",
+            "\\x01010102",
+        ],
     ]
 
     assert (
         len(result[1][1]) == 4
         and len(result[1][2]) == 4
-        # and len(bytes.fromhex(result[2][1].strip("\\x"))) == 4
-        # and len(bytes.fromhex(result[2][2].strip("\\x"))) == 4
+        and len(bytes.fromhex(result[2][1].strip("\\x"))) == 4
+        and len(bytes.fromhex(result[2][2].strip("\\x"))) == 4
     )
 
     # insert data with lower bound less than truncate length
@@ -142,8 +142,8 @@ def test_create_iceberg_table_truncated_stats(
         [1, "1", "1"],
         [2, "a", "aaab"],
         [2, "aaaa", "aaab"],
-        # [3, "\\x01", "\\x01010102"],
-        # [3, "\\x01010101", "\\x01010102"],
+        [3, "\\x01", "\\x01010102"],
+        [3, "\\x01010101", "\\x01010102"],
     ]
 
     # insert data with upper bound less than truncate length
@@ -164,9 +164,9 @@ def test_create_iceberg_table_truncated_stats(
         [2, "a", "aaab"],
         [2, "aaaa", "aaab"],
         [2, "aaaa", "b"],
-        # [3, "\\x01", "\\x01010102"],
-        # [3, "\\x01010101", "\\x01010102"],
-        # [3, "\\x01010101", "\\x02"],
+        [3, "\\x01", "\\x01010102"],
+        [3, "\\x01010101", "\\x01010102"],
+        [3, "\\x01010101", "\\x02"],
     ]
 
     pg_conn.rollback()
@@ -201,18 +201,18 @@ def test_create_iceberg_table_default_stats_mode(
     assert result == [
         [1, "1", "1"],
         [2, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaab"],
-        # [
-        #     3,
-        #     "\\x01010101010101010101010101010101",
-        #     "\\x01010101010101010101010101010102",
-        # ],
+        [
+            3,
+            "\\x01010101010101010101010101010101",
+            "\\x01010101010101010101010101010102",
+        ],
     ]
 
     assert (
         len(result[1][1]) == 16
         and len(result[1][2]) == 16
-        # and len(bytes.fromhex(result[2][1].strip("\\x"))) == 16
-        # and len(bytes.fromhex(result[2][2].strip("\\x"))) == 16
+        and len(bytes.fromhex(result[2][1].strip("\\x"))) == 16
+        and len(bytes.fromhex(result[2][2].strip("\\x"))) == 16
     )
 
     pg_conn.rollback()
@@ -385,16 +385,9 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
         "SELECT field_id, lower_bound, upper_bound FROM lake_table.data_file_column_stats where table_name = 'test_create_iceberg_table_truncated_stats_with_overflow'::regclass order by field_id",
         pg_conn,
     )
-    assert result == [
-        [1, "\x7f\x7f\x7f", None],
-        # [2, "\\xffffff", None]
-    ]
+    assert result == [[1, "\x7f\x7f\x7f", None], [2, "\\xffffff", None]]
 
-    assert (
-        len(result[0][1])
-        == 3
-        # and len(bytes.fromhex(result[1][1].strip("\\x"))) == 3
-    )
+    assert len(result[0][1]) == 3 and len(bytes.fromhex(result[1][1].strip("\\x"))) == 3
 
     run_command(
         "TRUNCATE test_create_iceberg_table_truncated_stats_with_overflow;", pg_conn
@@ -417,14 +410,14 @@ def test_create_iceberg_table_truncated_stats_with_overflow(
     )
     assert result == [
         [1, "~~\x7f", "~\x7f\x7f"],
-        # [2, "\\xfefeff", "\\xfeffff"],
+        [2, "\\xfefeff", "\\xfeffff"],
     ]
 
     assert (
         len(result[0][1]) == 3
         and len(result[0][2]) == 3
-        # and len(bytes.fromhex(result[1][1].strip("\\x"))) == 3
-        # and len(bytes.fromhex(result[1][2].strip("\\x"))) == 3
+        and len(bytes.fromhex(result[1][1].strip("\\x"))) == 3
+        and len(bytes.fromhex(result[1][2].strip("\\x"))) == 3
     )
 
     pg_conn.rollback()
@@ -534,18 +527,18 @@ def test_create_iceberg_table_alter_stats_mode(
     assert result == [
         [1, "1", "1"],
         [2, "aaaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaaa"],
-        # [
-        #     3,
-        #     "\\x0101010101010101010101010101010101",
-        #     "\\x0101010101010101010101010101010101",
-        # ],
+        [
+            3,
+            "\\x0101010101010101010101010101010101",
+            "\\x0101010101010101010101010101010101",
+        ],
     ]
 
     assert (
         len(result[1][1]) == 17
         and len(result[1][2]) == 17
-        # and len(bytes.fromhex(result[2][1].strip("\\x"))) == 17
-        # and len(bytes.fromhex(result[2][2].strip("\\x"))) == 17
+        and len(bytes.fromhex(result[2][1].strip("\\x"))) == 17
+        and len(bytes.fromhex(result[2][2].strip("\\x"))) == 17
     )
 
     run_command("truncate test_create_iceberg_table_default_stats_mode;", pg_conn)
@@ -570,18 +563,18 @@ def test_create_iceberg_table_alter_stats_mode(
     assert result == [
         [1, "1", "1"],
         [2, "aaaa", "aaab"],
-        # [
-        #     3,
-        #     "\\x01010101",
-        #     "\\x01010102",
-        # ],
+        [
+            3,
+            "\\x01010101",
+            "\\x01010102",
+        ],
     ]
 
     assert (
         len(result[1][1]) == 4
         and len(result[1][2]) == 4
-        # and len(bytes.fromhex(result[2][1].strip("\\x"))) == 4
-        # and len(bytes.fromhex(result[2][2].strip("\\x"))) == 4
+        and len(bytes.fromhex(result[2][1].strip("\\x"))) == 4
+        and len(bytes.fromhex(result[2][2].strip("\\x"))) == 4
     )
 
     run_command("truncate test_create_iceberg_table_default_stats_mode;", pg_conn)
@@ -606,18 +599,18 @@ def test_create_iceberg_table_alter_stats_mode(
     assert result == [
         [1, "1", "1"],
         [2, "aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaab"],
-        # [
-        #     3,
-        #     "\\x01010101010101010101010101010101",
-        #     "\\x01010101010101010101010101010102",
-        # ],
+        [
+            3,
+            "\\x01010101010101010101010101010101",
+            "\\x01010101010101010101010101010102",
+        ],
     ]
 
     assert (
         len(result[1][1]) == 16
         and len(result[1][2]) == 16
-        # and len(bytes.fromhex(result[2][1].strip("\\x"))) == 16
-        # and len(bytes.fromhex(result[2][2].strip("\\x"))) == 16
+        and len(bytes.fromhex(result[2][1].strip("\\x"))) == 16
+        and len(bytes.fromhex(result[2][2].strip("\\x"))) == 16
     )
 
     pg_conn.rollback()

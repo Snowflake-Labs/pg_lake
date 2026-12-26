@@ -1445,6 +1445,34 @@ AppendRewriteExpression(StringInfo buf, const char *expr,
 
 
 /*
+ * StorageTypeForBounds returns the DuckDB type to cast a uuid or bytea column
+ * to before it is written, or NULL for other columns.
+ *
+ * DuckDB writes a column with the type it has in the query. That is VARCHAR for
+ * a bytea column read from CSV or JSON, and for a foreign table that declares a
+ * text column of a Parquet file as uuid or bytea. The bounds DuckDB returns are
+ * then the bounds of the text. When the column has the type already, the cast
+ * does nothing.
+ */
+static const char *
+StorageTypeForBounds(Field * storageField, Oid typeOid)
+{
+	if (storageField == NULL || storageField->type != FIELD_TYPE_SCALAR)
+		return NULL;
+
+	Oid			baseTypeOid = getBaseType(typeOid);
+
+	if (baseTypeOid == UUIDOID)
+		return GetDuckDBTypeName(DUCKDB_TYPE_UUID);
+
+	if (baseTypeOid == BYTEAOID)
+		return GetDuckDBTypeName(DUCKDB_TYPE_BLOB);
+
+	return NULL;
+}
+
+
+/*
  * IcebergWrapQueryWithRewrites wraps query in an outer SELECT that applies every
  * rewrite in rewriteKinds to each column in a single pass, aliasing every
  * rewritten column back to its original name and passing untouched columns
@@ -1501,6 +1529,18 @@ IcebergWrapQueryWithRewrites(char *query, TupleDesc tupleDesc,
 														attr->atttypmod, 0,
 														rewriteKinds,
 														colStorage);
+
+		if (!rewritten)
+		{
+			const char *storageType = StorageTypeForBounds(colStorage,
+														   attr->atttypid);
+
+			if (storageType != NULL)
+			{
+				appendStringInfo(&exprBuf, "CAST(%s AS %s)", quotedName, storageType);
+				rewritten = true;
+			}
+		}
 
 		if (rewritten)
 		{
