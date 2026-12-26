@@ -140,3 +140,48 @@ def cities_table(iceberg_catalog):
     iceberg_table.append(data)
 
     return iceberg_table
+
+
+@pytest.mark.parametrize("explicit_columns", [False, True])
+def test_positional_iceberg_copy(superuser_conn, cities_table, explicit_columns):
+    metadata = cities_table.metadata_location
+
+    if explicit_columns:
+        definition = (
+            "city double precision, " "unused text DEFAULT 'unchanged', long text"
+        )
+        columns = "(long, city)"
+    else:
+        definition = "long text, city double precision"
+        columns = ""
+
+    run_command(
+        f"""
+        CREATE TABLE positional_iceberg_target ({definition});
+
+        COPY positional_iceberg_target {columns}
+        FROM '{metadata}' WITH (format 'iceberg');
+        """,
+        superuser_conn,
+    )
+
+    result = run_query(
+        "SELECT long, city FROM positional_iceberg_target ORDER BY long",
+        superuser_conn,
+    )
+
+    assert result == [
+        ["Amsterdam", 52.371807],
+        ["Drachten", 53.11254],
+        ["Paris", 48.864716],
+        ["San Francisco", 37.773972],
+    ]
+
+    if explicit_columns:
+        result = run_query(
+            "SELECT DISTINCT unused FROM positional_iceberg_target",
+            superuser_conn,
+        )
+        assert result == [["unchanged"]]
+
+    superuser_conn.rollback()
