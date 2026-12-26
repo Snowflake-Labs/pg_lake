@@ -204,7 +204,7 @@ def test_too_few_columns(pg_conn, duckdb_conn, tmp_path):
     # Try to copy into all columns
     copy_command = "COPY test_2cols FROM STDIN WITH (format 'parquet')"
     error = copy_from_file(copy_command, parquet_path, pg_conn, raise_error=False)
-    assert 'Referenced column "y" not found in FROM' in error
+    assert "Positional reference 2 out of range (total 1 columns)" in error
 
     pg_conn.rollback()
 
@@ -1615,5 +1615,92 @@ def test_copy_include_generated_columns_guc(pg_conn, duckdb_conn, tmp_path):
     )
     rows = duckdb_conn.fetchall()
     assert rows == [(10, 30), (20, 60)]
+
+    pg_conn.rollback()
+
+
+@pytest.mark.parametrize(
+    "definition, columns, expected",
+    [
+        ("c text, a text", "", ["a1", "b1"]),
+        ("x text, y text", "", ["a1", "b1"]),
+        ("c text, a text, b text", "", ["a1", "b1", "c1"]),
+        (
+            "a text, unused text DEFAULT 'unchanged', c text",
+            "(c, a)",
+            ["b1", "unchanged", "a1"],
+        ),
+    ],
+    ids=["collision", "control", "full_width", "explicit_columns"],
+)
+def test_positional_parquet_copy(pg_conn, tmp_path, definition, columns, expected):
+    # Trailing source columns must not collide with target aliases.
+    parquet_path = tmp_path / "positional_mapping.parquet"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c)
+        TO '{parquet_path}' WITH (format 'parquet');
+
+        CREATE TABLE positional_copy_target ({definition});
+
+        COPY positional_copy_target {columns}
+        FROM '{parquet_path}' WITH (format 'parquet');
+        """,
+        pg_conn,
+    )
+
+    result = run_query("SELECT * FROM positional_copy_target", pg_conn)
+    assert result == [expected]
+
+    pg_conn.rollback()
+
+
+def test_positional_parquet_copy_dropped_column(pg_conn, tmp_path):
+    parquet_path = tmp_path / "positional_dropped.parquet"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c)
+        TO '{parquet_path}' WITH (format 'parquet');
+
+        CREATE TABLE positional_dropped (c text, removed text, a text);
+        ALTER TABLE positional_dropped DROP COLUMN removed;
+
+        COPY positional_dropped
+        FROM '{parquet_path}' WITH (format 'parquet');
+        """,
+        pg_conn,
+    )
+
+    result = run_query("SELECT * FROM positional_dropped", pg_conn)
+    assert result == [["a1", "b1"]]
+
+    pg_conn.rollback()
+
+
+def test_positional_parquet_foreign_table(pg_conn, s3, extension):
+    parquet_url = f"s3://{TEST_BUCKET}/positional_mapping/abc.parquet"
+
+    run_command(
+        f"""
+        COPY (SELECT 'a1' AS a, 'b1' AS b, 'c1' AS c)
+        TO '{parquet_url}' WITH (format 'parquet');
+        """,
+        pg_conn,
+    )
+    pg_conn.commit()
+
+    run_command(
+        f"""
+        CREATE FOREIGN TABLE positional_foreign (c text, a text)
+        SERVER pg_lake
+        OPTIONS (format 'parquet', path '{parquet_url}');
+        """,
+        pg_conn,
+    )
+
+    result = run_query("SELECT * FROM positional_foreign", pg_conn)
+    assert result == [["a1", "b1"]]
 
     pg_conn.rollback()

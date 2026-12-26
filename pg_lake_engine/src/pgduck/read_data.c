@@ -234,11 +234,54 @@ ReadDataSourceQuery(List *sourcePaths,
 														  emitRowId);
 
 	if (equalityDeleteScans != NIL)
-		appendStringInfo(&command, "FROM (%s)",
-						 ApplyEqualityDeleteFilter(readFunctionCall, schema,
-												   equalityDeleteScans));
-	else
-		appendStringInfo(&command, "FROM %s", readFunctionCall);
+		readFunctionCall = psprintf("(%s)",
+									ApplyEqualityDeleteFilter(readFunctionCall, schema,
+															  equalityDeleteScans));
+
+	/*
+	 * Limit positional reads to the requested columns before assigning
+	 * aliases. Otherwise trailing source columns keep their original names
+	 * and may collide with a target alias. Preserve columns needed for
+	 * row identity and position deletes. Filename-enabled scans have
+	 * separate column-position semantics and are left unchanged.
+	 */
+	if (expectedDesc != NULL && sourcePaths != NIL &&
+		(sourceFormat == DATA_FORMAT_PARQUET ||
+		 sourceFormat == DATA_FORMAT_ICEBERG) &&
+		!GetBoolOption(formatOptions, "filename", false))
+	{
+		int			columnCount = 0;
+
+		for (int attnum = 1; attnum <= expectedDesc->natts; attnum++)
+		{
+			if (!TupleDescAttr(expectedDesc, attnum - 1)->attisdropped)
+				columnCount++;
+		}
+
+		if (columnCount > 0)
+		{
+			StringInfoData projected;
+
+			initStringInfo(&projected);
+			appendStringInfoString(&projected, "(SELECT ");
+
+			for (int columnIndex = 1; columnIndex <= columnCount; columnIndex++)
+				appendStringInfo(&projected, "%s#%d",
+								 columnIndex > 1 ? ", " : "", columnIndex);
+
+			if (emitRowId)
+				appendStringInfoString(&projected, ", _row_id");
+
+			if (readRowLocationMode != NO_ROW_LOCATION)
+				appendStringInfoString(&projected,
+									   ", " INTERNAL_FILENAME_COLUMN_NAME ", file_row_number");
+
+			appendStringInfo(&projected, " FROM %s)", readFunctionCall);
+			readFunctionCall = projected.data;
+		}
+	}
+
+	appendStringInfo(&command, "FROM %s", readFunctionCall);
 
 	if (expectedDesc != NULL)
 	{
