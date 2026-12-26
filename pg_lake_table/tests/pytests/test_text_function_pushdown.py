@@ -177,8 +177,18 @@ test_cases = [
     ("starts_with", "WHERE starts_with(col_text, 'mo')", "starts_with", True),
     ("strpos", "WHERE strpos(col_text, 'a') IS NULL", "strpos", True),
     # initcap
-    ("initcap_text", "WHERE initcap(col_text) = 'Test'", "initcap_pg", True),
-    ("initcap_varchar", "WHERE initcap(col_varchar) = 'Test'", "initcap_pg", True),
+    (
+        "initcap_text",
+        "WHERE initcap(col_text COLLATE \"C\") = 'Test'",
+        "initcap_pg",
+        True,
+    ),
+    (
+        "initcap_varchar",
+        "WHERE initcap(col_varchar COLLATE \"C\") = 'Test'",
+        "initcap_pg",
+        True,
+    ),
     # translate
     (
         "translate_text",
@@ -704,3 +714,158 @@ def test_internal_stub_function_errors_when_not_pushed_down(pg_conn):
     )
     assert "can only be executed by the query engine" in error
     pg_conn.rollback()
+
+
+@pytest.fixture(params=["C", "C.utf8", "icu"])
+def case_conversion_database(request, installcheck, superuser_conn, s3, extension):
+    if installcheck:
+        pytest.skip("creates a database")
+
+    locale = request.param
+    database = "case_conversion_" + locale.replace(".", "_").lower()
+
+    if locale == "icu":
+        options = "LOCALE_PROVIDER icu ICU_LOCALE 'en-US' LOCALE 'C'"
+    else:
+        options = f"LOCALE_PROVIDER libc LOCALE '{locale}'"
+
+    superuser_conn.autocommit = True
+    try:
+        error = run_command(
+            f"CREATE DATABASE {database} TEMPLATE template0 "
+            f"ENCODING 'UTF8' {options}",
+            superuser_conn,
+            raise_error=False,
+        )
+    finally:
+        superuser_conn.autocommit = False
+
+    if error:
+        if locale != "C":
+            pytest.skip(f"Locale unavailable: {error}")
+        pytest.fail(error)
+
+    conn = None
+    try:
+        conn = open_pg_conn_to_db(database)
+        run_command("CREATE EXTENSION pg_lake CASCADE", conn)
+        conn.commit()
+
+        url = f"s3://{TEST_BUCKET}/case_conversion/{database}.parquet"
+
+        run_command(
+            f"""
+            CREATE TABLE case_heap (id int, val text);
+
+            INSERT INTO case_heap VALUES
+                (1, 'élan vital'),
+                (2, 'ÜÉLAN'),
+                (3, 'négatif ünïcödé'),
+                (4, 'ascii TEXT'),
+                (5, ''),
+                (6, NULL),
+                (7, 'über-ÉLAN'),
+                (8, 'Straße');
+
+            COPY case_heap TO '{url}' WITH (FORMAT 'parquet');
+
+            CREATE FOREIGN TABLE case_lake (id int, val text)
+            SERVER pg_lake OPTIONS (format 'parquet', path '{url}');
+            """,
+            conn,
+        )
+        conn.commit()
+
+        yield conn, locale
+    finally:
+        if conn is not None:
+            conn.close()
+
+        superuser_conn.autocommit = True
+        try:
+            run_command(
+                f"DROP DATABASE {database} WITH (FORCE)",
+                superuser_conn,
+            )
+        finally:
+            superuser_conn.autocommit = False
+
+
+def test_case_conversion_collations(case_conversion_database):
+    conn, locale = case_conversion_database
+
+    def compare(query):
+        actual = run_query(query.format(table="case_lake"), conn)
+        expected = run_query(query.format(table="case_heap"), conn)
+        assert actual == expected
+
+    def query_plan(query):
+        rows = run_query(f"EXPLAIN (VERBOSE, COSTS OFF) {query}", conn)
+        return "\\n".join(row[0] for row in rows)
+
+    for full_pushdown in (True, False):
+        mode = "on" if full_pushdown else "off"
+        run_command(
+            f"SET pg_lake_table.enable_full_query_pushdown = {mode}",
+            conn,
+        )
+
+        # Explicit C collation must match PostgreSQL under every
+        # database default locale.
+        compare(
+            'SELECT id, upper(val COLLATE "C"), '
+            'lower(val COLLATE "C"), initcap(val COLLATE "C") '
+            "FROM {table} ORDER BY id"
+        )
+
+        compare(
+            "SELECT id FROM {table} "
+            "WHERE upper(val COLLATE \"C\") = 'éLAN VITAL' "
+            "ORDER BY id"
+        )
+
+        if locale == "C":
+            # Preserve ASCII case conversion in a C-ctype database.
+            compare(
+                "SELECT id, upper(val), lower(val), initcap(val) "
+                "FROM {table} ORDER BY id"
+            )
+
+            predicates = [
+                ("upper", "éLAN VITAL"),
+                ("lower", "ÜÉlan"),
+                ("initcap", "éLan Vital"),
+            ]
+
+            for function, expected in predicates:
+                query = (
+                    f"SELECT id FROM {{table}} "
+                    f"WHERE {function}(val) = '{expected}' "
+                    "ORDER BY id"
+                )
+
+                compare(query)
+
+                plan = query_plan(query.format(table="case_lake"))
+                assert f"{function}_pg" in plan
+
+            if full_pushdown:
+                plan = query_plan(
+                    "SELECT upper(val), lower(val), initcap(val) " "FROM case_lake"
+                )
+
+                for function in ("upper_pg", "lower_pg", "initcap_pg"):
+                    assert function in plan
+        else:
+            # Non-C initcap must use PostgreSQL's locale-aware semantics.
+            compare("SELECT id, initcap(val) FROM {table} ORDER BY id")
+            compare(
+                "SELECT id FROM {table} "
+                "WHERE initcap(val) = 'Élan Vital' ORDER BY id"
+            )
+
+            plan = query_plan(
+                "SELECT id FROM case_lake " "WHERE initcap(val) = 'Élan Vital'"
+            )
+
+            assert "initcap_pg" not in plan

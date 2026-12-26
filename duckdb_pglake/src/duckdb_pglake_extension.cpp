@@ -151,6 +151,41 @@ inline void InitcapPG(DataChunk &args, ExpressionState &state, Vector &result)
 }
 
 
+/*
+ * Implement PostgreSQL upper() and lower() for C ctype collations.
+ * Only ASCII letters change case; non-ASCII bytes are preserved.
+ */
+template <bool TO_UPPER>
+inline void AsciiCasePG(DataChunk &args, ExpressionState &state, Vector &result)
+{
+	auto &input_vector = args.data[0];
+
+	UnaryExecutor::Execute<string_t, string_t>(
+		input_vector, result, args.size(),
+		[&](string_t input) {
+			auto input_data = input.GetData();
+			auto input_size = input.GetSize();
+
+			auto result_str = StringVector::EmptyString(result, input_size);
+			auto result_data = result_str.GetDataWriteable();
+
+			for (idx_t i = 0; i < input_size; i++) {
+				unsigned char c = input_data[i];
+
+				if (TO_UPPER && c >= 'a' && c <= 'z')
+					c -= 'a' - 'A';
+				else if (!TO_UPPER && c >= 'A' && c <= 'Z')
+					c += 'a' - 'A';
+
+				result_data[i] = c;
+			}
+
+			result_str.Finalize();
+			return result_str;
+		});
+}
+
+
 static const char PgBase64Chars[] =
 	"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
@@ -1015,6 +1050,12 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	auto initcap_function = ScalarFunction("initcap_pg", {LogicalType::VARCHAR}, LogicalType::VARCHAR, InitcapPG);
 	loader.RegisterFunction(initcap_function);
+
+	auto upper_function = ScalarFunction("upper_pg", {LogicalType::VARCHAR}, LogicalType::VARCHAR, AsciiCasePG<true>);
+	loader.RegisterFunction(upper_function);
+
+	auto lower_function = ScalarFunction("lower_pg", {LogicalType::VARCHAR}, LogicalType::VARCHAR, AsciiCasePG<false>);
+	loader.RegisterFunction(lower_function);
 
 	auto base64_encode_function = ScalarFunction("base64_encode_pg", {LogicalType::BLOB}, LogicalType::VARCHAR, Base64EncodePG);
 	loader.RegisterFunction(base64_encode_function);
