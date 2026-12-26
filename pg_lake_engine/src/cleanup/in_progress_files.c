@@ -209,12 +209,6 @@ RemoveInProgressFiles(char *location, bool isFull, bool isVerbose,
 	{
 		InProgressFiles *entry = lfirst(fileCell);
 
-		if (!TryLockTransactionOperationId(entry->operationId))
-		{
-			/* if we can't lock the operation id, it's still in progress */
-			continue;
-		}
-
 		if (!FileInProgressRecordExists(entry->path))
 		{
 			/*
@@ -319,7 +313,11 @@ RemoveInProgressFiles(char *location, bool isFull, bool isVerbose,
 
 /*
  * GetInProgressFileRecords gets a list of paths that are eligible for
- * deletion from the IN_PROGRESS_FILES_TABLE.
+ * deletion from the IN_PROGRESS_FILES_TABLE, and locks their operation ids.
+ *
+ * It returns whether there may be more of them, which is never the case for an
+ * empty list: the caller goes on until there are no more, and without a path
+ * to remove the next pass would find the same records.
  */
 static bool
 GetInProgressFileRecords(char *location, bool isFull, List **fileRecords)
@@ -340,49 +338,69 @@ GetInProgressFileRecords(char *location, bool isFull, List **fileRecords)
 	appendStringInfo(query,
 					 "    SELECT path, operation_id, is_prefix "
 					 "    FROM " PG_LAKE_ENGINE_NSP "." IN_PROGRESS_FILES_TABLE " "
-					 "    WHERE path ILIKE $1");
-
-	DECLARE_SPI_ARGS(1);
-	SPI_ARG_VALUE(1, TEXTOID, locationFilter->data, false);
+					 "    WHERE path ILIKE $1 "
+					 "    AND operation_id OPERATOR(pg_catalog.>) $2");
 
 	if (!isFull)
 	{
 		appendStringInfo(query,
+						 "    ORDER BY operation_id"
 						 "    LIMIT " PG_LAKE_TOSTRING(PER_LOOP_IN_PROGRESS_FILE_CLEANUP_LIMIT));
 	}
 
-	/* switch to schema owner, we assume callers checked permissions */
-	SPI_START_EXTENSION_OWNER(PgLakeEngine);
+	/*
+	 * All files of a transaction have the same operation id, and there can be
+	 * many more of them than the limit. Reading the records in the order of
+	 * the operation id lets us skip a transaction that is still in progress
+	 * with all its files.
+	 */
+	int64		lastLockedOperationId = PG_INT64_MIN;
 
-	bool		readOnly = false;
-
-	SPI_EXECUTE(query->data, readOnly);
-
-	for (int rowIndex = 0; rowIndex < SPI_processed; rowIndex++)
+	do
 	{
-		bool		isNull;
-		MemoryContext spiContext = MemoryContextSwitchTo(callerContext);
+		CHECK_FOR_INTERRUPTS();
 
-		InProgressFiles *entry = palloc0(sizeof(InProgressFiles));
+		DECLARE_SPI_ARGS(2);
+		SPI_ARG_VALUE(1, TEXTOID, locationFilter->data, false);
+		SPI_ARG_VALUE(2, INT8OID, lastLockedOperationId, false);
 
-		entry->path = GET_SPI_VALUE(TEXTOID, rowIndex, Anum_in_progress_path, &isNull);
-		entry->operationId = GET_SPI_VALUE(INT8OID, rowIndex, Anum_in_progress_operation_id, &isNull);
-		entry->isPrefix = GET_SPI_VALUE(BOOLOID, rowIndex, Anum_in_progress_is_prefix, &isNull);
+		/* switch to schema owner, we assume callers checked permissions */
+		SPI_START_EXTENSION_OWNER(PgLakeEngine);
 
-		*fileRecords = lappend(*fileRecords, entry);
-		MemoryContextSwitchTo(spiContext);
+		bool		readOnly = false;
+
+		SPI_EXECUTE(query->data, readOnly);
+
+		for (int rowIndex = 0; rowIndex < SPI_processed; rowIndex++)
+		{
+			bool		isNull;
+			int64		operationId = GET_SPI_VALUE(INT8OID, rowIndex, Anum_in_progress_operation_id, &isNull);
+
+			if (!TryLockTransactionOperationId(operationId))
+			{
+				/* if we can't lock the operation id, it's still in progress */
+				lastLockedOperationId = operationId;
+				continue;
+			}
+
+			MemoryContext spiContext = MemoryContextSwitchTo(callerContext);
+
+			InProgressFiles *entry = palloc0(sizeof(InProgressFiles));
+
+			entry->path = GET_SPI_VALUE(TEXTOID, rowIndex, Anum_in_progress_path, &isNull);
+			entry->operationId = operationId;
+			entry->isPrefix = GET_SPI_VALUE(BOOLOID, rowIndex, Anum_in_progress_is_prefix, &isNull);
+
+			*fileRecords = lappend(*fileRecords, entry);
+			MemoryContextSwitchTo(spiContext);
+		}
+
+		hasRemainingFiles = !isFull &&
+			SPI_processed >= PER_LOOP_IN_PROGRESS_FILE_CLEANUP_LIMIT;
+
+		SPI_END();
 	}
-
-	SPI_END();
-
-	if (isFull)
-	{
-		hasRemainingFiles = false;
-	}
-	else
-	{
-		hasRemainingFiles = list_length(*fileRecords) >= PER_LOOP_IN_PROGRESS_FILE_CLEANUP_LIMIT;
-	}
+	while (hasRemainingFiles && *fileRecords == NIL);
 
 	return hasRemainingFiles;
 }
