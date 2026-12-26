@@ -735,6 +735,133 @@ def test_flush_requeues_the_files_it_could_not_remove(s3, superuser_conn, extens
         superuser_conn.commit()
 
 
+# more than the 50 records that one pass of VACUUM looks at
+FILES_PER_LOAD = 60
+
+
+def in_progress_paths(table_name, conn):
+    rows = run_query(
+        f"SELECT path FROM lake_engine.in_progress_files "
+        f"WHERE path LIKE '%/{table_name}/%'",
+        conn,
+    )
+    conn.commit()
+    return {row["path"] for row in rows}
+
+
+def assert_files_exist(s3, paths, expected):
+    for path in paths:
+        bucket, key = parse_s3_path(path)
+        found = "Contents" in s3.list_objects_v2(Bucket=bucket, Prefix=key)
+        assert found == expected, path
+
+
+def assert_loaded(table_name, conn, expected_count):
+    rows = run_query(
+        f"SELECT id FROM {TEST_TABLE_NAMESPACE}.{table_name} ORDER BY id", conn
+    )
+    conn.commit()
+    assert [row["id"] for row in rows] == list(range(1, expected_count + 1))
+
+
+def vacuum_with_open_loads(command, isolation_level="read committed"):
+    """Run VACUUM the way autovacuum does, without waiting for a load to end.
+
+    A VACUUM that repeats the same pass runs into the statement timeout.
+    """
+    run_command_outside_tx(
+        [
+            f"SET default_transaction_isolation TO '{isolation_level}'",
+            "SET lock_timeout TO '1s'",
+            "SET statement_timeout TO '20s'",
+            command,
+        ]
+    )
+
+
+@pytest.mark.parametrize(
+    "loads",
+    [
+        ["open"],
+        ["open", "failed"],
+        ["failed", "open"],
+        ["open", "failed", "open", "failed"],
+    ],
+    ids="-".join,
+)
+def test_vacuum_skips_the_files_of_open_loads(
+    s3, pg_conn, extension, create_partitioned_tables, start_load, loads
+):
+    tables = create_partitioned_tables(len(loads))
+    conns = [start_load(table) for table in tables]
+    paths = [in_progress_paths(table, pg_conn) for table in tables]
+    assert all(len(load_paths) >= FILES_PER_LOAD for load_paths in paths)
+
+    for load, conn in zip(loads, conns):
+        if load == "failed":
+            conn.rollback()
+
+    vacuum_with_open_loads("VACUUM (ICEBERG)")
+
+    for load, table, load_paths in zip(loads, tables, paths):
+        still_open = load == "open"
+        remaining = load_paths if still_open else set()
+        assert in_progress_paths(table, pg_conn) == remaining
+        assert_files_exist(s3, load_paths, expected=still_open)
+
+    for load, conn in zip(loads, conns):
+        if load == "open":
+            conn.commit()
+
+    for load, table in zip(loads, tables):
+        assert in_progress_paths(table, pg_conn) == set()
+        assert_loaded(table, pg_conn, FILES_PER_LOAD if load == "open" else 0)
+
+
+@pytest.mark.parametrize("isolation_level", transaction_isolation)
+def test_vacuum_of_a_table_with_an_open_load(
+    s3, pg_conn, extension, create_partitioned_tables, start_load, isolation_level
+):
+    (table,) = create_partitioned_tables(1)
+
+    start_load(table).rollback()
+    failed_paths = in_progress_paths(table, pg_conn)
+
+    open_load = start_load(table)
+    open_paths = in_progress_paths(table, pg_conn) - failed_paths
+
+    vacuum_with_open_loads(f"VACUUM {TEST_TABLE_NAMESPACE}.{table}", isolation_level)
+
+    assert in_progress_paths(table, pg_conn) == open_paths
+    assert_files_exist(s3, failed_paths, expected=False)
+
+    open_load.commit()
+    assert_loaded(table, pg_conn, FILES_PER_LOAD)
+
+
+def test_flush_skips_the_files_of_open_loads(
+    s3, pg_conn, extension, create_partitioned_tables, start_load
+):
+    open_table, failed_table = create_partitioned_tables(2)
+
+    open_load = start_load(open_table)
+    open_paths = in_progress_paths(open_table, pg_conn)
+
+    start_load(failed_table).rollback()
+    failed_paths = in_progress_paths(failed_table, pg_conn)
+
+    flushed = run_query("SELECT * FROM lake_engine.flush_in_progress_queue()", pg_conn)
+    pg_conn.commit()
+
+    flushed_paths = {row[0] for row in flushed}
+    assert failed_paths <= flushed_paths
+    assert not open_paths & flushed_paths
+    assert in_progress_paths(open_table, pg_conn) == open_paths
+
+    open_load.commit()
+    assert_loaded(open_table, pg_conn, FILES_PER_LOAD)
+
+
 # Sequence number to generate unique table names
 table_counter = 0
 
@@ -774,6 +901,54 @@ def create_iceberg_table(pg_conn, s3, with_default_location, generate_table_name
     pg_conn.rollback()
     run_command(f"DROP SCHEMA {TEST_TABLE_NAMESPACE} CASCADE", pg_conn)
     pg_conn.commit()
+
+
+@pytest.fixture
+def create_partitioned_tables(pg_conn, s3, with_default_location, generate_table_name):
+    """Create tables that get one file per row."""
+    run_command(f"CREATE SCHEMA {TEST_TABLE_NAMESPACE}", pg_conn)
+    pg_conn.commit()
+
+    def create_tables(count):
+        tables = [f"{generate_table_name}_{i}" for i in range(count)]
+        for table in tables:
+            run_command(
+                f"CREATE TABLE {TEST_TABLE_NAMESPACE}.{table} (id int) "
+                f"USING pg_lake_iceberg "
+                f"WITH (partition_by = 'id', autovacuum_enabled = false, "
+                f"location = 's3://{TEST_BUCKET}/{table}/')",
+                pg_conn,
+            )
+        pg_conn.commit()
+        return tables
+
+    yield create_tables
+
+    pg_conn.rollback()
+    run_command(f"DROP SCHEMA {TEST_TABLE_NAMESPACE} CASCADE", pg_conn)
+    pg_conn.commit()
+
+
+# depends on the tables so that its connections are closed before the DROP SCHEMA
+@pytest.fixture
+def start_load(create_partitioned_tables):
+    """Write FILES_PER_LOAD files in a transaction that is left open."""
+    conns = []
+
+    def start(table_name):
+        conn = open_pg_conn()
+        conns.append(conn)
+        run_command(
+            f"INSERT INTO {TEST_TABLE_NAMESPACE}.{table_name} "
+            f"SELECT i FROM generate_series(1,{FILES_PER_LOAD})i",
+            conn,
+        )
+        return conn
+
+    yield start
+
+    for conn in conns:
+        conn.close()
 
 
 @pytest.fixture(scope="module")
