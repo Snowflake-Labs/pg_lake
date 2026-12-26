@@ -269,4 +269,57 @@ FileUtils::IsOwnedByCurrentUser(const string &path)
 }
 
 
+/*
+ * URLForLog returns a URL, or a cache path built from one, with its query
+ * string replaced by "?<redacted>".  Presigned URLs carry their signature
+ * in the query string, and DuckDB accepts S3 credentials there as well.
+ */
+string
+FileUtils::URLForLog(const string &url)
+{
+	auto queryPos = url.find('?');
+
+	if (queryPos == string::npos)
+		return url;
+
+	return url.substr(0, queryPos) + "?<redacted>";
+}
+
+
+/*
+ * RedactURLQueries returns a message, typically an error message that
+ * quotes the URL it failed on, with the query string of every URL in it
+ * replaced by "?<redacted>".
+ */
+string
+FileUtils::RedactURLQueries(const string &message)
+{
+	string result;
+	idx_t pos = 0;
+
+	while (true)
+	{
+		auto schemePos = message.find("://", pos);
+		if (schemePos == string::npos)
+			break;
+
+		auto urlEnd = message.find_first_of(" \t\r\n\"'<>", schemePos);
+		if (urlEnd == string::npos)
+			urlEnd = message.size();
+
+		auto queryPos = message.find('?', schemePos);
+		if (queryPos < urlEnd)
+			result += message.substr(pos, queryPos - pos) + "?<redacted>";
+		else
+			result += message.substr(pos, urlEnd - pos);
+
+		pos = urlEnd;
+	}
+
+	result += message.substr(pos);
+
+	return result;
+}
+
+
 } // namespace duckdb

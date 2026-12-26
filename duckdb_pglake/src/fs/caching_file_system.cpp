@@ -131,7 +131,7 @@ PGLakeCachingFileSystem::OpenFile(const string &fullUrl,
 			/* create a handle for the file in cache */
 			wrappedHandle = localfs.OpenFile(cacheFilePath, localFlags);
 
-			PGDUCK_SERVER_DEBUG("using local cache for %s", cacheFilePath.c_str());
+			PGDUCK_SERVER_DEBUG("using local cache for %s", FileUtils::URLForLog(cacheFilePath).c_str());
 		}
 		catch (IOException &ex)
 		{
@@ -146,7 +146,8 @@ PGLakeCachingFileSystem::OpenFile(const string &fullUrl,
 
 			PGDUCK_SERVER_DEBUG("cannot use local cache for %s, reading from "
 								"the remote file instead: %s",
-								cacheFilePath.c_str(), error.Message().c_str());
+								FileUtils::URLForLog(cacheFilePath).c_str(),
+								FileUtils::RedactURLQueries(error.Message()).c_str());
 		}
 	}
 
@@ -161,7 +162,7 @@ PGLakeCachingFileSystem::OpenFile(const string &fullUrl,
 		{
 			ErrorData error(ex);
 			if (error.Type() == ExceptionType::HTTP)
-				PGDUCK_SERVER_WARN("%.500s", error.Message().c_str());
+				PGDUCK_SERVER_WARN("%.500s", FileUtils::RedactURLQueries(error.Message()).c_str());
 			throw;
 		}
 
@@ -240,14 +241,16 @@ PGLakeCachingFileSystem::OpenFile(const string &fullUrl,
 						ErrorData error(ex);
 
 						PGDUCK_SERVER_DEBUG("cannot use local cache for %s because the file "
-											"cannot be opened for write: %s", cacheFilePath.c_str(), error.Message().c_str());
+											"cannot be opened for write: %s",
+											FileUtils::URLForLog(cacheFilePath).c_str(),
+											FileUtils::RedactURLQueries(error.Message()).c_str());
 						cacheOnWriteHandle = nullptr;
 					}
 				}
 				else
 				{
 					PGDUCK_SERVER_DEBUG("cannot use local cache for %s because the cache directory cannot "
-										"be created", cacheFilePath.c_str());
+										"be created", FileUtils::URLForLog(cacheFilePath).c_str());
 				}
 			}
 		}
