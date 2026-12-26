@@ -55,6 +55,7 @@
 #include "pgsession/pqformat.h"
 #include "utils/pgduck_log_utils.h"
 #include "utils/pg_log_utils.h"
+#include "utils/pidfile.h"
 
 /*
  * When queries are prefixed with transmit, we simulate what PostgreSQL does
@@ -94,6 +95,24 @@
 #define IS_FATAL_DUCKDB_STATUS(status) \
 	((status) == DUCKDB_FATAL_ERROR || \
 	 (oom_is_fatal && (status) == DUCKDB_OUT_OF_MEMORY_ERROR))
+
+/*
+ * Terminate on fatal DuckDB errors without running exit handlers or
+ * static destructors while other session threads may still be active.
+ */
+static void
+pgsession_fatal_exit(void)
+{
+	static pthread_mutex_t fatal_exit_lock = PTHREAD_MUTEX_INITIALIZER;
+
+	/*
+	 * Only one session should clean up the PID file. Keep the lock
+	 * held until _exit() terminates the process.
+	 */
+	pthread_mutex_lock(&fatal_exit_lock);
+	cleanup_my_pidfile();
+	_exit(EXIT_FAILURE);
+}
 
 /* The main functions that implement PG protocol */
 static int	pgsession_send_auth_ok(PGSession * pgSession);
@@ -439,7 +458,7 @@ process_query_message(PGSession * pgSession, StringInfo inputMessage)
 
 		/* we report the error above, but need to terminate afterwards */
 		if (IS_FATAL_DUCKDB_STATUS(status))
-			exit(EXIT_FAILURE);
+			pgsession_fatal_exit();
 
 		/* a statement before the one that failed may have changed it */
 		if (IsOK(sentErrorMsg) && !IsOK(pgsession_report_timezone(pgSession)))
@@ -608,7 +627,7 @@ process_parse_message(PGSession * pgSession, StringInfo inputMessage)
 		 * simple-query path) so a wedged DuckDB gets restarted clean.
 		 */
 		if (IS_FATAL_DUCKDB_STATUS(status))
-			exit(EXIT_FAILURE);
+			pgsession_fatal_exit();
 
 		return sentErrorMsg;
 	}
@@ -768,7 +787,7 @@ process_bind_message(PGSession * pgSession, StringInfo inputMessage)
 			 * the simple-query path) so a wedged DuckDB gets restarted clean.
 			 */
 			if (IS_FATAL_DUCKDB_STATUS(bindResult))
-				exit(EXIT_FAILURE);
+				pgsession_fatal_exit();
 
 			return sentResult;
 		}
@@ -894,7 +913,7 @@ process_execute_message(PGSession * pgSession, StringInfo inputMessage)
 		 * simple-query path) so a wedged DuckDB gets restarted clean.
 		 */
 		if (IS_FATAL_DUCKDB_STATUS(status))
-			exit(EXIT_FAILURE);
+			pgsession_fatal_exit();
 
 		return sentErrorMsg;
 	}
