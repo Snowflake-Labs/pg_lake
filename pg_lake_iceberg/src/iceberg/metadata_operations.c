@@ -1279,12 +1279,12 @@ CreateNewManifestsForDeletedEntries(List *allManifestEntries, List *deletedManif
 	 * This is necessary to ensure that the remaining entries are still
 	 * tracked.
 	 */
+	SetExistingStatusForOldSnapshotAddedEntries(remainingManifestEntries, newSnapshot->snapshot_id);
+
 	char	   *remainingManifestPath = GenerateRemoteManifestPath(metadataLocation,
 																   snapshotUUID, (*manifestIndex)++, "");
 	int64_t		remainingManifestSize = UploadIcebergManifestToURI(remainingManifestEntries, remainingManifestPath,
 																   writeContext, partitionSpecId, contentType);
-
-	SetExistingStatusForOldSnapshotAddedEntries(remainingManifestEntries, newSnapshot->snapshot_id);
 
 	IcebergManifest *remainingManifest =
 		CreateNewIcebergManifest(newSnapshot, partitionSpecId, partitionTransforms,
