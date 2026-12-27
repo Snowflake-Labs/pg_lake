@@ -550,6 +550,30 @@ def test_writable_iceberg_table_manifest_entries(
     assert_iceberg_s3_file_consistency(pg_conn, s3, TABLE_NAMESPACE, TABLE_NAME)
 
 
+def test_partial_manifest_removal(
+    pg_conn, s3, extension, create_test_helper_functions, create_iceberg_table
+):
+    table = f"{TABLE_NAMESPACE}.{create_iceberg_table}"
+
+    # Write two files into a single manifest, then remove just one.
+    run_command(f"INSERT INTO {table} VALUES (1, 'a')", pg_conn)
+    run_command(f"INSERT INTO {table} VALUES (2, 'b')", pg_conn)
+    pg_conn.commit()
+
+    run_command(f"DELETE FROM {table} WHERE id = 1", pg_conn)
+    pg_conn.commit()
+
+    metadata_location = run_query(
+        f"SELECT metadata_location FROM iceberg_tables WHERE table_name = '{create_iceberg_table}' AND table_namespace = '{TABLE_NAMESPACE}'",
+        pg_conn,
+    )[0][0]
+    entries = run_query(
+        f"SELECT status FROM lake_iceberg.current_manifest_entries('{metadata_location}') ORDER BY status",
+        pg_conn,
+    )
+    assert entries == [["DELETED"], ["EXISTING"]]
+
+
 def test_writable_iceberg_table_metadata_logs(
     installcheck,
     install_iceberg_to_duckdb,
