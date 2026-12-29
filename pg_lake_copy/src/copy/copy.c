@@ -1219,7 +1219,7 @@ ProcessPgLakeCopyTo(CopyStmt *copyStmt, ParseState *pstate, Relation relation,
 	ConvertCSVFileTo(tempCSVPath, tupleDesc, maximumLineLength,
 					 destinationPath, destinationFormat, destinationCompression,
 					 copyStmt->options, schema, NIL,
-					 false /* createOnly */ );
+					 false /* noOverwrite */ );
 
 	if (IsCopyToStdout(copyStmt))
 	{

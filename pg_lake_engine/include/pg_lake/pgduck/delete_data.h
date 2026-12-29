@@ -32,4 +32,4 @@ extern PGDLLEXPORT StatsCollector * PerformDeleteFromParquet(char *sourceDataFil
 															 DataFileSchema * schema,
 															 ReadDataStats * stats,
 															 List *leafFields,
-															 bool createOnly);
+															 bool noOverwrite);

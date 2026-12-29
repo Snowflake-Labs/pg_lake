@@ -73,7 +73,7 @@ const string MANAGED_STORAGE_KEY_ID_SETTING = "pg_lake_managed_storage_key_id";
  * under it carry If-None-Match: *, so that a late copy of an earlier attempt
  * cannot replace the object once it exists (#1040).
  */
-const string CREATE_ONLY_PREFIX_SETTING = "pg_lake_create_only_prefix";
+const string NO_OVERWRITE_PREFIX_SETTING = "pg_lake_no_overwrite_prefix";
 
 
 
@@ -647,7 +647,7 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 	if (customer_key_id.length() > 0)
 		res["x-amz-server-side-encryption-aws-kms-key-id"] = customer_key_id;
 
-	/* Custom addition: create-only write */
+	/* Custom addition: no-overwrite write (If-None-Match: *) */
 	if (if_none_match)
 		res["If-None-Match"] = "*";
 
@@ -666,7 +666,7 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 	}
 	signed_headers += "host;";
 
-	/* Custom addition: create-only write, sorted between host and x-amz-* */
+	/* Custom addition: no-overwrite write, sorted between host and x-amz-* */
 	if (if_none_match)
 		signed_headers += "if-none-match;";
 
@@ -694,7 +694,7 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 
 	canonical_request += "\nhost:" + host;
 
-	/* Custom addition: create-only write */
+	/* Custom addition: no-overwrite write */
 	if (if_none_match)
 		canonical_request += "\nif-none-match:*";
 
@@ -997,7 +997,7 @@ PgLakeS3FileSystem::PostRequestForCredentialScope(HTTPInput &input, string url,
  * FinalizeOrAbandonUpload finishes the upload. If that fails, the upload is
  * given up for good, by dropping it: ~S3FileHandle would otherwise run Finalize again when the
  * handle is destroyed outside of exception unwinding, sending the PUT once more
- * after the write has already failed. By then pg_lake_create_only_prefix may
+ * after the write has already failed. By then pg_lake_no_overwrite_prefix may
  * have changed, so that PUT could even replace an object it must not (#1040).
  */
 void
@@ -1031,18 +1031,18 @@ PgLakeS3FileSystem::FileSync(FileHandle &handle)
 
 
 /*
- * IsCreateOnlyKey returns whether url is the path named by the
- * pg_lake_create_only_prefix setting, or lies under it.
+ * IsNoOverwriteKey returns whether url is the path named by the
+ * pg_lake_no_overwrite_prefix setting, or lies under it.
  */
 static bool
-IsCreateOnlyKey(optional_ptr<ClientContext> context, const string &url)
+IsNoOverwriteKey(optional_ptr<ClientContext> context, const string &url)
 {
 	if (context == nullptr)
 		return false;
 
 	Value setting;
 
-	if (!context->TryGetCurrentSetting(CREATE_ONLY_PREFIX_SETTING, setting) || setting.IsNull())
+	if (!context->TryGetCurrentSetting(NO_OVERWRITE_PREFIX_SETTING, setting) || setting.IsNull())
 		return false;
 
 	string prefix = setting.ToString();
@@ -1062,7 +1062,7 @@ IsCreateOnlyKey(optional_ptr<ClientContext> context, const string &url)
 
 
 /*
- * IsConditionalWriteConflict returns whether a create-only PutObject was
+ * IsConditionalWriteConflict returns whether a no-overwrite PutObject was
  * refused because the key already exists (412), or because another write to
  * the key was in progress at the same time (409 ConditionalRequestConflict).
  */
@@ -1124,7 +1124,7 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 
 	string encryption = "";
 	string customer_key_id = "";
-	bool  create_only = false;
+	bool  no_overwrite = false;
 
 	/*
 	 * For PutObject operations (no params), use the customer-managed key, if any.
@@ -1132,18 +1132,18 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 	 * Files that pg_lake writes to a fresh path must never be replaced. httpfs
 	 * resends a PUT after a timeout or a 5xx without knowing whether S3 applied
 	 * the first attempt, and a copy of that attempt can still be applied later,
-	 * after the transaction committed. Make those writes create-only.
+	 * after the transaction committed. Never let a PUT replace those objects.
 	 */
 	if (http_params.empty())
 	{
 		SetEncryptionFields(LookupContext(&input), parsed_s3_url, encryption, customer_key_id);
-		create_only = parsed_s3_url.prefix == "s3://" && IsCreateOnlyKey(LookupContext(&input), url);
+		no_overwrite = parsed_s3_url.prefix == "s3://" && IsNoOverwriteKey(LookupContext(&input), url);
 	}
 
 	auto sendRequest = [&]() {
 		auto headers = create_s3_header(parsed_s3_url.path, http_params, parsed_s3_url.host, "s3", "PUT", auth_params, "",
 																		"", payload_hash, content_type, "", encryption, customer_key_id,
-																		create_only);
+																		no_overwrite);
 
 		return HTTPFileSystem::PutRequest(input, http_url, headers, buffer_in, buffer_in_len);
 	};
@@ -1155,7 +1155,7 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 		response = sendRequest();
 
 	/*
-	 * A create-only write finds the key taken when an earlier attempt of this
+	 * A no-overwrite write finds the key taken when an earlier attempt of this
 	 * same upload was applied, typically one that httpfs retried after an error.
 	 * The object is then ours if it holds exactly our bytes, which also holds on
 	 * SSE-KMS buckets where the ETag is not an MD5 of the content. Anything else
@@ -1164,7 +1164,7 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 	 * A 409 means a concurrent write to the key had not finished yet. S3 asks
 	 * for a retry, and the retry then gets a 412 or succeeds.
 	 */
-	for (int attempt = 0; create_only && attempt < 3 && IsConditionalWriteConflict(*response); attempt++)
+	for (int attempt = 0; no_overwrite && attempt < 3 && IsConditionalWriteConflict(*response); attempt++)
 	{
 		auto get_headers = create_s3_header(parsed_s3_url.path, "", parsed_s3_url.host, "s3", "GET", auth_params,
 																				"", "", "", "");

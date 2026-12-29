@@ -299,7 +299,7 @@ PrepareCSVInsertion(Oid relationId, char *insertCSV, int64 rowCount,
 						 options,
 						 schema,
 						 leafFields,
-						 true /* createOnly */ );
+						 true /* noOverwrite */ );
 
 	ApplyColumnStatsModeForAllFileStats(relationId, statsCollector->dataFileStats);
 
@@ -631,7 +631,7 @@ ApplyDeleteFile(Relation rel, char *sourcePath, int64 sourceRowCount, int64 live
 			StatsCollector *statsCollector = PerformDeleteFromParquet(sourcePath, existingPositionDeletes,
 																	  deleteFile, newDataFilePath, compression,
 																	  schema, &stats, leafFields,
-																	  true /* createOnly */ );
+																	  true /* noOverwrite */ );
 
 			ApplyColumnStatsModeForAllFileStats(relationId, statsCollector->dataFileStats);
 
@@ -694,7 +694,7 @@ ApplyDeleteFile(Relation rel, char *sourcePath, int64 sourceRowCount, int64 live
 			StatsCollector *statsCollector =
 				ConvertCSVFileTo(deleteFile, deleteTupleDesc, -1, deletionFilePath,
 								 DATA_FORMAT_PARQUET, compression, copyOptions, schema, leafFields,
-								 true /* createOnly */ );
+								 true /* noOverwrite */ );
 
 			ereport(WriteLogLevel, (errmsg("adding deletion file %s with " INT64_FORMAT " rows ",
 										   deletionFilePath, deletedRowCount)));
@@ -1205,7 +1205,7 @@ PrepareToAddQueryResultToTable(Oid relationId, char *readQuery, TupleDesc queryT
 						   wrapNativeTypes,
 						   partitionByExprs,
 						   useSessionTimeZone,
-						   true /* createOnly */ );
+						   true /* noOverwrite */ );
 
 	/*
 	 * Drop (and queue for deletion) any zero-row files DuckDB produced, so

@@ -56,7 +56,7 @@ PerformDeleteFromParquet(char *sourcePath,
 						 DataFileSchema * schema,
 						 ReadDataStats * stats,
 						 List *leafFields,
-						 bool createOnly)
+						 bool noOverwrite)
 {
 	const char *remainderQuery =
 		DeleteFromParquetQuery(sourcePath, positionDeleteFiles, deletionFilePath, schema, stats);
@@ -104,7 +104,7 @@ PerformDeleteFromParquet(char *sourcePath,
 												  destinationPath,
 												  DATA_FORMAT_PARQUET,
 												  false /* useSessionTimeZone */ ,
-												  createOnly);
+												  noOverwrite);
 }
 
 

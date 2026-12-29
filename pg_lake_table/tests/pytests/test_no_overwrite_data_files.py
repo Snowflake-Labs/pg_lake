@@ -1,7 +1,7 @@
 """
 pg_lake writes every data file to a fresh path, and a committed data file must
-never be replaced. The upload of such a file is create-only (If-None-Match: *),
-so that a delayed copy of an earlier attempt cannot overwrite it after the
+never be replaced. Its upload is sent with If-None-Match: *, so that a delayed
+copy of an earlier attempt cannot overwrite it after the
 transaction committed (#1040).
 
 The proxy applies the first PutObject of each Parquet file but answers it with
@@ -12,7 +12,7 @@ test can deliver that first attempt again after commit.
 import pytest
 from utils_pytest import *
 
-BUCKET = "createonlylake"
+BUCKET = "nooverwritelake"
 
 
 @pytest.fixture
@@ -31,7 +31,7 @@ def lake_proxy(s3, pgduck_conn):
     try:
         run_command(
             f"""
-            CREATE OR REPLACE SECRET create_only_lake (
+            CREATE OR REPLACE SECRET no_overwrite_lake (
                 TYPE S3, KEY_ID 'testing', SECRET 'testing',
                 ENDPOINT '127.0.0.1:{proxy.port}',
                 SCOPE 's3://{BUCKET}', URL_STYLE 'path', USE_SSL false
@@ -43,7 +43,7 @@ def lake_proxy(s3, pgduck_conn):
         yield proxy
     finally:
         proxy.close()
-        run_command("DROP SECRET IF EXISTS create_only_lake", pgduck_conn)
+        run_command("DROP SECRET IF EXISTS no_overwrite_lake", pgduck_conn)
         pgduck_conn.commit()
 
 
@@ -70,7 +70,7 @@ def _proxy_path(path):
 def test_data_files_survive_retry_and_late_replay(
     s3, superuser_conn, extension, lake_proxy
 ):
-    table = "create_only_data_files"
+    table = "no_overwrite_data_files"
     run_command(
         f"""
         CREATE TABLE {table} (id int, label text)
@@ -112,13 +112,13 @@ def test_data_files_survive_retry_and_late_replay(
     superuser_conn.commit()
 
 
-def test_data_files_can_be_replaced_when_create_only_is_off(
+def test_data_files_can_be_replaced_when_no_overwrite_is_off(
     s3, superuser_conn, extension, lake_proxy
 ):
-    """With pg_lake_engine.create_only_data_files off, a late copy of the
+    """With pg_lake_engine.no_overwrite_data_files off, a late copy of the
     first attempt replaces the committed data file, as in #1040."""
-    table = "create_only_data_files_off"
-    run_command("SET pg_lake_engine.create_only_data_files TO off", superuser_conn)
+    table = "no_overwrite_data_files_off"
+    run_command("SET pg_lake_engine.no_overwrite_data_files TO off", superuser_conn)
     try:
         run_command(
             f"""
@@ -139,6 +139,6 @@ def test_data_files_can_be_replaced_when_create_only_is_off(
         assert len(_versions(s3, path)) == versions_at_commit + 1
     finally:
         superuser_conn.rollback()
-        run_command("RESET pg_lake_engine.create_only_data_files", superuser_conn)
+        run_command("RESET pg_lake_engine.no_overwrite_data_files", superuser_conn)
         run_command(f"DROP TABLE IF EXISTS {table}", superuser_conn)
         superuser_conn.commit()

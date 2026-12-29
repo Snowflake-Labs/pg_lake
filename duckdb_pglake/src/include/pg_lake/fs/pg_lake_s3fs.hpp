@@ -30,7 +30,7 @@ namespace duckdb {
 
 extern const string MANAGED_STORAGE_BUCKET_SETTING;
 extern const string MANAGED_STORAGE_KEY_ID_SETTING;
-extern const string CREATE_ONLY_PREFIX_SETTING;
+extern const string NO_OVERWRITE_PREFIX_SETTING;
 
 
 /*

@@ -57,8 +57,8 @@ static char *DatumToColumnStatsText(Datum datum, PGType pgType, bool isNull);
 
 
 
-/* pg_lake_engine.create_only_data_files setting */
-bool		CreateOnlyDataFiles = true;
+/* pg_lake_engine.no_overwrite_data_files setting */
+bool		NoOverwriteDataFiles = true;
 
 
 /*
@@ -67,7 +67,7 @@ bool		CreateOnlyDataFiles = true;
  *
  * Pass useSessionTimeZone=true when the command evaluates user expressions.
  *
- * Pass createOnly=true when destinationPath is a fresh path that pg_lake
+ * Pass noOverwrite=true when destinationPath is a fresh path that pg_lake
  * generated, such as a new data or deletion file, which must never replace an
  * existing object.
  */
@@ -78,7 +78,7 @@ ExecuteCopyToCommandOnPGDuckConnection(char *copyCommand,
 									   char *destinationPath,
 									   CopyDataFormat destinationFormat,
 									   bool useSessionTimeZone,
-									   bool createOnly)
+									   bool noOverwrite)
 {
 	PGDuckConnection *pgDuckConn = useSessionTimeZone ?
 		GetPGDuckConnectionWithSessionTimeZone() : GetPGDuckConnection();
@@ -93,9 +93,9 @@ ExecuteCopyToCommandOnPGDuckConnection(char *copyCommand,
 		 * A prefix left behind by an earlier write names a path that is never
 		 * written again, so it does not need to be reset.
 		 */
-		if (createOnly && CreateOnlyDataFiles)
+		if (noOverwrite && NoOverwriteDataFiles)
 		{
-			char	   *setCommand = psprintf("SET pg_lake_create_only_prefix TO %s",
+			char	   *setCommand = psprintf("SET pg_lake_no_overwrite_prefix TO %s",
 											  quote_literal_cstr(destinationPath));
 
 			result = ExecuteQueryOnPGDuckConnection(pgDuckConn, setCommand);

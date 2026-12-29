@@ -125,14 +125,14 @@ _PG_init(void)
 							 NULL, NULL, NULL);
 
 	DefineCustomBoolVariable(
-							 "pg_lake_engine.create_only_data_files",
+							 "pg_lake_engine.no_overwrite_data_files",
 							 gettext_noop("Writes new data and deletion files to object "
 										  "storage only if they do not exist yet"),
 							 gettext_noop("This stops a delayed copy of an earlier "
 										  "upload attempt from replacing a committed "
 										  "file. Turn it off for S3-compatible stores "
 										  "that do not support conditional writes."),
-							 &CreateOnlyDataFiles,
+							 &NoOverwriteDataFiles,
 							 true,
 							 PGC_SUSET,
 							 0,

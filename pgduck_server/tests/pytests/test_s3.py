@@ -895,7 +895,7 @@ def test_batch_delete_does_not_share_one_secret_across_scopes(
 
 @pytest.fixture
 def applied_but_failed_proxy(s3, pgduck_conn):
-    bucket = "createonlybucket"
+    bucket = "nooverwritebucket"
     if bucket not in [b["Name"] for b in s3.list_buckets()["Buckets"]]:
         s3.create_bucket(
             Bucket=bucket,
@@ -910,7 +910,7 @@ def applied_but_failed_proxy(s3, pgduck_conn):
     try:
         perform_query(
             f"""
-            CREATE OR REPLACE SECRET create_only_proxy (
+            CREATE OR REPLACE SECRET no_overwrite_proxy (
                 TYPE S3, KEY_ID 'testing', SECRET 'testing',
                 ENDPOINT '127.0.0.1:{proxy.port}',
                 SCOPE 's3://{bucket}', URL_STYLE 'path', USE_SSL false
@@ -922,8 +922,8 @@ def applied_but_failed_proxy(s3, pgduck_conn):
         yield proxy
     finally:
         proxy.close()
-        perform_query("DROP SECRET IF EXISTS create_only_proxy", pgduck_conn)
-        perform_query("RESET pg_lake_create_only_prefix", pgduck_conn)
+        perform_query("DROP SECRET IF EXISTS no_overwrite_proxy", pgduck_conn)
+        perform_query("RESET pg_lake_no_overwrite_prefix", pgduck_conn)
         pgduck_conn.commit()
 
 
@@ -932,10 +932,10 @@ def _versions(s3, bucket, key):
     return [v["ETag"] for v in response.get("Versions", []) if v["Key"] == key]
 
 
-def test_create_only_write_survives_retry_and_rejects_late_replay(
+def test_no_overwrite_write_survives_retry_and_rejects_late_replay(
     s3, pgduck_conn, applied_but_failed_proxy
 ):
-    """A file written under pg_lake_create_only_prefix is sent with
+    """A file written under pg_lake_no_overwrite_prefix is sent with
     If-None-Match: *. When the first attempt is applied but answered with a
     503, httpfs's retry finds the key taken, sees that it holds our bytes and
     succeeds. A late copy of the first attempt is then refused, so the
@@ -945,7 +945,7 @@ def test_create_only_write_survives_retry_and_rejects_late_replay(
     key = "fresh/0c8a6e1e/data_0.parquet"
 
     perform_query(
-        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
+        f"SET pg_lake_no_overwrite_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
         pgduck_conn,
     )
     perform_query(
@@ -965,10 +965,10 @@ def test_create_only_write_survives_retry_and_rejects_late_replay(
     assert result[0]["n"] == 100
 
 
-def test_write_outside_create_only_prefix_can_be_replaced(
+def test_write_outside_no_overwrite_prefix_can_be_replaced(
     s3, pgduck_conn, applied_but_failed_proxy
 ):
-    """Writes that are not under pg_lake_create_only_prefix, such as a user's
+    """Writes that are not under pg_lake_no_overwrite_prefix, such as a user's
     COPY ... TO, keep overwriting, which is also what lets a late copy of an
     earlier attempt replace the object."""
     proxy = applied_but_failed_proxy
@@ -976,7 +976,7 @@ def test_write_outside_create_only_prefix_can_be_replaced(
     key = "user/data.parquet"
 
     perform_query(
-        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
+        f"SET pg_lake_no_overwrite_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
         pgduck_conn,
     )
     perform_query(
@@ -991,10 +991,10 @@ def test_write_outside_create_only_prefix_can_be_replaced(
     assert len(_versions(s3, bucket, key)) == versions_before + 1
 
 
-def test_create_only_write_refuses_a_different_object(
+def test_no_overwrite_write_refuses_a_different_object(
     s3, pgduck_conn, applied_but_failed_proxy
 ):
-    """A create-only write to a key that holds some other object fails rather
+    """A no-overwrite write to a key that holds some other object fails rather
     than replacing it."""
     proxy = applied_but_failed_proxy
     bucket = proxy.bucket
@@ -1005,7 +1005,7 @@ def test_create_only_write_refuses_a_different_object(
     proxy.first_puts[f"/{bucket}/{key}"] = None
 
     perform_query(
-        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/7d41b2c9'",
+        f"SET pg_lake_no_overwrite_prefix TO 's3://{bucket}/fresh/7d41b2c9'",
         pgduck_conn,
     )
     error = run_command(

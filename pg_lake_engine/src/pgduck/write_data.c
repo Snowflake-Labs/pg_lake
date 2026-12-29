@@ -74,7 +74,7 @@ ConvertCSVFileTo(char *csvFilePath, TupleDesc csvTupleDesc, int maxLineSize,
 				 List *formatOptions,
 				 DataFileSchema * schema,
 				 List *leafFields,
-				 bool createOnly)
+				 bool noOverwrite)
 {
 	StringInfoData command;
 
@@ -117,7 +117,7 @@ ConvertCSVFileTo(char *csvFilePath, TupleDesc csvTupleDesc, int maxLineSize,
 							  false /* wrapNativeTypes */ ,
 							  NIL /* partitionByExprs */ ,
 							  false /* useSessionTimeZone */ ,
-							  createOnly);
+							  noOverwrite);
 }
 
 
@@ -143,7 +143,7 @@ WriteQueryResultTo(char *query,
 				   bool wrapNativeTypes,
 				   List *partitionByExprs,
 				   bool useSessionTimeZone,
-				   bool createOnly)
+				   bool noOverwrite)
 {
 	ErrorOnNestedCaseCollision(schema);
 
@@ -475,7 +475,7 @@ WriteQueryResultTo(char *query,
 												  destinationPath,
 												  destinationFormat,
 												  useSessionTimeZone,
-												  createOnly);
+												  noOverwrite);
 }
 
 
