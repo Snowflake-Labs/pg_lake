@@ -37,6 +37,9 @@ class ReadyForQueryProxy:
         self.target = None
         self.disconnect = False
         self.cancel_mode = False
+        # queries that contain this never reach the engine
+        self.swallow = None
+        self.swallowed = threading.Event()
         self.ready = threading.Event()
         self.results = queue.Queue()
         self.listener = socket.socket()
@@ -80,6 +83,13 @@ class ReadyForQueryProxy:
                         length = _receive(source, 4)
                         payload = _receive(source, struct.unpack("!I", length)[0] - 4)
                         destination = engine if source is client else client
+                        if (
+                            source is client
+                            and self.swallow
+                            and self.swallow in payload
+                        ):
+                            self.swallowed.set()
+                            continue
                         if source is client and kind == b"P":
                             query = payload.split(b"\0", 2)[1]
                             if (
@@ -285,3 +295,28 @@ def test_limit_can_close_before_ready_for_query(completion_connection):
         assert early_close is True, "LIMIT unnecessarily drained the remaining result"
     finally:
         proxy.target = None
+
+
+def test_background_worker_query_timeout_during_uploads(completion_connection, s3):
+    conn, proxy = completion_connection
+    location = f"s3://{TEST_BUCKET}/test_background_worker_query_timeout"
+
+    # the metadata files are uploaded when the worker commits
+    proxy.swallow = b"pg_lake_copy_file"
+    try:
+        error = run_command(
+            f"""
+            SELECT * FROM extension_base.run_attached($$
+                SET pg_lake_engine.background_worker_query_timeout TO '3s';
+                SET pg_lake_iceberg.default_location_prefix TO '{location}';
+                CREATE TABLE upload_timeout (id int) USING iceberg
+            $$)
+            """,
+            conn,
+            raise_error=False,
+        )
+    finally:
+        proxy.swallow = None
+
+    assert proxy.swallowed.is_set()
+    assert "the query engine sent nothing for 3000 ms" in error
