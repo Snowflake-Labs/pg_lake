@@ -23,6 +23,7 @@
 #include "duckdb/common/local_file_system.hpp"
 
 #include "pg_lake/fs/cache_inode_budget.hpp"
+#include "pg_lake/fs/cache_space_budget.hpp"
 #include "pg_lake/fs/file_cache_manager.hpp"
 #include "pg_lake/fs/file_utils.hpp"
 #include "pg_lake/utils/pgduck_log_utils.h"
@@ -638,6 +639,13 @@ CountCacheActions(const vector<CacheAction> &actions)
  * We only evict for inodes when the cache itself holds enough of them to get
  * back above the target, since the file system is usually shared and we
  * cannot fix somebody else's inode use by emptying our cache.
+ *
+ * The same goes for bytes: maxCacheSize only counts finalized cache files,
+ * while the file system also holds files being staged, the cache directories,
+ * and blocks reserved for root, so it can fill up before the cache reaches
+ * maxCacheSize, at which point writes to the cache fail too. We therefore also
+ * evict when the available space drops below pg_lake_min_free_cache_space,
+ * which is likewise derived from the file system when set to AUTO.
  */
 vector<CacheAction>
 FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
@@ -771,6 +779,37 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 		totalCacheSize += cachedFile.fileSize;
 	}
 
+	/*
+	 * The size the cache can have without taking the file system below the
+	 * free space floor, which is below maxCacheSize when something besides the
+	 * finalized cache files is taking up the space.
+	 */
+	SpaceBudget space = GetSpaceBudget(context, cacheDir);
+	int64_t spaceLimit = GetCacheSpaceLimit(space, totalCacheSize);
+	bool spacePressure = space.floor > 0 && space.Deficit() > 0;
+	bool cacheCannotRelieveSpace = spacePressure &&
+		space.Deficit() > totalCacheSize;
+
+	/*
+	 * Like candidates above maxCacheSize, a candidate above spaceLimit can never
+	 * fit, and keeping it queued would evict the whole cache on its behalf.
+	 * This runs before the inode budget, which reserves inodes for candidates.
+	 */
+	for (CacheItem& cacheFile : cacheFiles)
+	{
+		if (!cacheFile.needsDownload || cacheFile.fileSize <= spaceLimit)
+			continue;
+
+		cacheFile.needsDownload = false;
+		queueSize -= cacheFile.fileSize;
+
+		actions.push_back({
+			.url = cacheFile.url,
+			.fileSize = cacheFile.fileSize,
+			.action = SKIPPED_TOO_LARGE
+		});
+	}
+
 	InodeBudget inodes =
 		GetInodeBudget(context, file_system, cacheDir, cacheFiles);
 
@@ -807,7 +846,8 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 	/* remove items until we have enough space for all candidates */
 	for (CacheItem& cacheFile : cacheFiles)
 	{
-		bool needBytes = totalCacheSize + queueSize >= maxCacheSize;
+		bool needBytes = totalCacheSize + queueSize >= maxCacheSize ||
+			totalCacheSize + queueSize > spaceLimit;
 
 		/*
 		 * How many inodes we still have to free, derived from the queue the way
@@ -1001,6 +1041,25 @@ FileCacheManager::ManageCache(ClientContext &context, int64_t maxCacheSize)
 	}
 
 	wasLowOnInodes = inodePressure;
+
+	/* report free space pressure the same way, at the start, on eviction, and at the end */
+	if (spacePressure && (!wasLowOnSpace || counts.removed > 0))
+	{
+		LogSpacePressure(cacheDir, space, spaceLimit, totalCacheSize,
+						 counts.removed, cacheCannotRelieveSpace);
+	}
+	else if (wasLowOnSpace && !spacePressure)
+	{
+		PGDUCK_SERVER_LOG("cache directory %s is no longer low on space: %"
+						  PRIu64 "/%" PRIu64 " bytes available, keeping %"
+						  PRIu64 " available",
+						  cacheDir.c_str(),
+						  (uint64_t) space.freeBytes,
+						  (uint64_t) space.totalBytes,
+						  (uint64_t) space.floor);
+	}
+
+	wasLowOnSpace = spacePressure;
 
 	return actions;
 }
