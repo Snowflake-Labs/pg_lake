@@ -57,11 +57,19 @@ static char *DatumToColumnStatsText(Datum datum, PGType pgType, bool isNull);
 
 
 
+/* pg_lake_engine.no_overwrite_data_files setting */
+bool		NoOverwriteDataFiles = true;
+
+
 /*
  * ExecuteCopyToCommandOnPGDuckConnection executes the given COPY TO command on
  * a PGDuck connection and returns a StatsCollector.
  *
  * Pass useSessionTimeZone=true when the command evaluates user expressions.
+ *
+ * Pass noOverwrite=true when destinationPath is a fresh path that pg_lake
+ * generated, such as a new data or deletion file, which must never replace an
+ * existing object.
  */
 StatsCollector *
 ExecuteCopyToCommandOnPGDuckConnection(char *copyCommand,
@@ -69,7 +77,8 @@ ExecuteCopyToCommandOnPGDuckConnection(char *copyCommand,
 									   DataFileSchema * schema,
 									   char *destinationPath,
 									   CopyDataFormat destinationFormat,
-									   bool useSessionTimeZone)
+									   bool useSessionTimeZone,
+									   bool noOverwrite)
 {
 	PGDuckConnection *pgDuckConn = useSessionTimeZone ?
 		GetPGDuckConnectionWithSessionTimeZone() : GetPGDuckConnection();
@@ -78,6 +87,23 @@ ExecuteCopyToCommandOnPGDuckConnection(char *copyCommand,
 
 	PG_TRY();
 	{
+		/*
+		 * Files that pg_lake writes to a fresh path must never be replaced,
+		 * so have the query engine write them only if they do not exist yet.
+		 * A prefix left behind by an earlier write names a path that is never
+		 * written again, so it does not need to be reset.
+		 */
+		if (noOverwrite && NoOverwriteDataFiles)
+		{
+			char	   *setCommand = psprintf("SET pg_lake_no_overwrite_prefix TO %s",
+											  quote_literal_cstr(destinationPath));
+
+			result = ExecuteQueryOnPGDuckConnection(pgDuckConn, setCommand);
+			ThrowIfPGDuckResultHasError(pgDuckConn, result);
+			PQclear(result);
+			result = NULL;
+		}
+
 		result = ExecuteQueryOnPGDuckConnection(pgDuckConn, copyCommand);
 
 		/*

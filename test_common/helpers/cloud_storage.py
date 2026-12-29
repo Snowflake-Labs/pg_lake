@@ -1,11 +1,14 @@
 """S3, GCS, and Azure mock-storage helpers, constants, and fixtures."""
 
 import atexit
+import http.client
 import json
 import os
+import re
 import shutil
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -47,6 +50,7 @@ AZURITE_CONNECTION_STRING = "DefaultEndpointsProtocol=http;AccountName=devstorea
 # ---------------------------------------------------------------------------
 # DuckDB in-memory connection (with cloud secrets)
 # ---------------------------------------------------------------------------
+
 
 def create_duckdb_conn():
     """Create an in-memory DuckDB connection pre-configured with S3/GCS/Azure secrets."""
@@ -92,6 +96,7 @@ def create_duckdb_conn():
 # ---------------------------------------------------------------------------
 # Mock-storage creation helpers
 # ---------------------------------------------------------------------------
+
 
 def start_azurite():
     azurite_tmp_dir = Path("/tmp/pgl_tests_azurite")
@@ -440,6 +445,7 @@ def azure():
 # S3 path / upload / read helpers
 # ---------------------------------------------------------------------------
 
+
 # Function to parse the S3 path and return the bucket name and key
 def parse_s3_path(s3_path):
     parsed_url = urlparse(s3_path)
@@ -476,3 +482,97 @@ def read_s3_operations(s3, spath, is_text=True):
 # Need subprocess for start_azurite — import at module level after other
 # imports so the rest of the file is readable.
 import subprocess  # noqa: E402
+
+
+class AppliedButFailedS3Proxy:
+    """A proxy in front of moto that answers the first PutObject of each key
+    with 503 SlowDown after forwarding it, so the object is written but the
+    client believes the attempt failed and retries. That first request is kept,
+    so the test can deliver it again later, standing in for an abandoned
+    attempt that S3 applies late (#1040).
+
+    Only keys matching fail_key, a regular expression, get the injected
+    failure; every request is still forwarded.
+
+    Point a secret at it with ENDPOINT '127.0.0.1:<port>', URL_STYLE 'path'
+    and USE_SSL false."""
+
+    def __init__(self, fail_key=None):
+        self.fail_key = re.compile(fail_key) if fail_key else None
+        self.first_puts = {}
+        self.put_headers = []
+        proxy = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def _handle(self):
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length) if length else b""
+                headers = {
+                    k: v
+                    for k, v in self.headers.items()
+                    if k.lower() not in ("connection", "expect")
+                }
+                is_put_object = self.command == "PUT" and "?" not in self.path
+
+                status, resp_headers, data = proxy.forward(
+                    self.command, self.path, headers, body
+                )
+
+                if is_put_object:
+                    proxy.put_headers.append(headers)
+
+                    if self.path not in proxy.first_puts and (
+                        proxy.fail_key is None or proxy.fail_key.search(self.path)
+                    ):
+                        proxy.first_puts[self.path] = (headers, body)
+                        status, resp_headers = 503, [
+                            ("Content-Type", "application/xml")
+                        ]
+                        data = (
+                            b'<?xml version="1.0" encoding="UTF-8"?><Error>'
+                            b"<Code>SlowDown</Code><Message>Please reduce your "
+                            b"request rate.</Message></Error>"
+                        )
+
+                self.send_response(status)
+                for k, v in resp_headers:
+                    if k.lower() not in (
+                        "connection",
+                        "content-length",
+                        "transfer-encoding",
+                    ):
+                        self.send_header(k, v)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if self.command != "HEAD":
+                    self.wfile.write(data)
+
+            do_GET = do_PUT = do_POST = do_HEAD = do_DELETE = _handle
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_port
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def forward(self, method, path, headers, body):
+        conn = http.client.HTTPConnection("localhost", MOTO_PORT, timeout=60)
+        try:
+            conn.request(method, path, body=body or None, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.getheaders(), resp.read()
+        finally:
+            conn.close()
+
+    def replay_first_put(self, path):
+        headers, body = self.first_puts[path]
+        return self.forward("PUT", path, headers, body)[0]
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=10)

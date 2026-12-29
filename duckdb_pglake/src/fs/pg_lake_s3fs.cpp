@@ -15,7 +15,9 @@
  * limitations under the License.
  */
 
+#include <chrono>
 #include <regex>
+#include <thread>
 
 #include "crypto.hpp"
 #include "duckdb.hpp"
@@ -64,6 +66,14 @@ const string MANAGED_STORAGE_BUCKET_SETTING = "pg_lake_managed_storage_bucket";
  * the managed storage bucket.
  */
 const string MANAGED_STORAGE_KEY_ID_SETTING = "pg_lake_managed_storage_key_id";
+
+/*
+ * Name of the setting that names the path of a file that pg_lake writes to a
+ * fresh path, or the prefix of such a split write. PutObject requests for keys
+ * under it carry If-None-Match: *, so that a late copy of an earlier attempt
+ * cannot replace the object once it exists (#1040).
+ */
+const string NO_OVERWRITE_PREFIX_SETTING = "pg_lake_no_overwrite_prefix";
 
 
 
@@ -603,7 +613,8 @@ PgLakeS3FileSystem::RemoveFilesFromS3(const string &resolvedFirstPath,
 static HTTPHeaders create_s3_header(string url, string query, string host, string service, string method,
                                   const S3AuthParams &auth_params, string date_now = "", string datetime_now = "",
                                   string payload_hash = "", string content_type = "", string content_md5 = "",
-								  string encryption = "", string customer_key_id = "") {
+								  string encryption = "", string customer_key_id = "",
+								  bool if_none_match = false) {
 
 	HTTPHeaders res;
 	res["Host"] = host;
@@ -636,6 +647,10 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 	if (customer_key_id.length() > 0)
 		res["x-amz-server-side-encryption-aws-kms-key-id"] = customer_key_id;
 
+	/* Custom addition: no-overwrite write (If-None-Match: *) */
+	if (if_none_match)
+		res["If-None-Match"] = "*";
+
 	string signed_headers = "";
 	hash_bytes canonical_request_hash;
 	hash_str canonical_request_hash_str;
@@ -649,7 +664,13 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 	if (content_type.length() > 0) {
 		signed_headers += "content-type;";
 	}
-	signed_headers += "host;x-amz-content-sha256;x-amz-date";
+	signed_headers += "host;";
+
+	/* Custom addition: no-overwrite write, sorted between host and x-amz-* */
+	if (if_none_match)
+		signed_headers += "if-none-match;";
+
+	signed_headers += "x-amz-content-sha256;x-amz-date";
 	if (auth_params.session_token.length() > 0) {
 		signed_headers += ";x-amz-security-token";
 	}
@@ -671,7 +692,13 @@ static HTTPHeaders create_s3_header(string url, string query, string host, strin
 		canonical_request += "\ncontent-type:" + content_type;
 	}
 
-	canonical_request += "\nhost:" + host + "\nx-amz-content-sha256:" + payload_hash + "\nx-amz-date:" + datetime_now;
+	canonical_request += "\nhost:" + host;
+
+	/* Custom addition: no-overwrite write */
+	if (if_none_match)
+		canonical_request += "\nif-none-match:*";
+
+	canonical_request += "\nx-amz-content-sha256:" + payload_hash + "\nx-amz-date:" + datetime_now;
 	if (auth_params.session_token.length() > 0) {
 		canonical_request += "\nx-amz-security-token:" + auth_params.session_token;
 	}
@@ -966,6 +993,124 @@ PgLakeS3FileSystem::PostRequestForCredentialScope(HTTPInput &input, string url,
 	return response;
 }
 
+/*
+ * FinalizeOrAbandonUpload finishes the upload. If that fails, the upload is
+ * given up for good, by dropping it: ~S3FileHandle would otherwise run Finalize again when the
+ * handle is destroyed outside of exception unwinding, sending the PUT once more
+ * after the write has already failed. By then pg_lake_no_overwrite_prefix may
+ * have changed, so that PUT could even replace an object it must not (#1040).
+ */
+void
+PgLakeS3FileHandle::FinalizeOrAbandonUpload()
+{
+	if (upload_abandoned)
+		return;
+
+	try {
+		FinalizeUpload();
+	} catch (...) {
+		upload_abandoned = true;
+		multi_part_upload.reset();
+		throw;
+	}
+}
+
+
+void
+PgLakeS3FileHandle::Close()
+{
+	FinalizeOrAbandonUpload();
+}
+
+
+void
+PgLakeS3FileSystem::FileSync(FileHandle &handle)
+{
+	handle.Cast<PgLakeS3FileHandle>().FinalizeOrAbandonUpload();
+}
+
+
+/*
+ * IsNoOverwriteKey returns whether url is the path named by the
+ * pg_lake_no_overwrite_prefix setting, or lies under it.
+ */
+static bool
+IsNoOverwriteKey(optional_ptr<ClientContext> context, const string &url)
+{
+	if (context == nullptr)
+		return false;
+
+	Value setting;
+
+	if (!context->TryGetCurrentSetting(NO_OVERWRITE_PREFIX_SETTING, setting) || setting.IsNull())
+		return false;
+
+	string prefix = setting.ToString();
+
+	/* we ignore empty string and "NULL", the latter is used in case of reset */
+	if (prefix.empty() || prefix == "NULL")
+		return false;
+
+	if (prefix.back() == '/')
+		prefix.pop_back();
+
+	if (!StringUtil::StartsWith(url, prefix))
+		return false;
+
+	return url.size() == prefix.size() || url[prefix.size()] == '/';
+}
+
+
+/*
+ * IsConditionalWriteConflict returns whether a no-overwrite PutObject was
+ * refused because the key already exists (412), or because another write to
+ * the key was in progress at the same time (409 ConditionalRequestConflict).
+ */
+static bool
+IsConditionalWriteConflict(const HTTPResponse &response)
+{
+	return response.status == HTTPStatusCode::PreconditionFailed_412 ||
+			 response.status == HTTPStatusCode::Conflict_409;
+}
+
+
+/*
+ * ReadBackObject reads the object at http_url into a response whose body
+ * holds at most max_len bytes, and returns whether the object is exactly
+ * expected. The response is returned in read_back, so that the caller can pass
+ * the ETag on.
+ */
+static bool
+ReadBackObject(HTTPInput &input, const string &http_url, HTTPHeaders headers,
+				 const char *expected, idx_t expected_len, unique_ptr<HTTPResponse> &read_back)
+{
+	string body;
+	bool  too_long = false;
+
+	GetRequestInfo get_request(
+								 http_url, headers, input.http_params,
+								 [&](const HTTPResponse &response) {
+									 return true;
+								 },
+								 [&](const_data_ptr_t data, idx_t data_length) {
+									 if (body.size() + data_length > expected_len) {
+										 too_long = true;
+										 return false;
+									 }
+
+									 body.append(const_char_ptr_cast(data), data_length);
+									 return true;
+								 });
+
+	read_back = input.http_params.http_util.Request(get_request);
+
+	if (!read_back || read_back->HasRequestError() || read_back->status != HTTPStatusCode::OK_200 || too_long)
+		return false;
+
+	return body.size() == expected_len && memcmp(body.data(), expected, expected_len) == 0;
+}
+
+
 unique_ptr<HTTPResponse>
 PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_map,
 								char *buffer_in, idx_t buffer_in_len, string http_params)
@@ -979,16 +1124,26 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 
 	string encryption = "";
 	string customer_key_id = "";
+	bool  no_overwrite = false;
 
 	/*
 	 * For PutObject operations (no params), use the customer-managed key, if any.
+	 *
+	 * Files that pg_lake writes to a fresh path must never be replaced. httpfs
+	 * resends a PUT after a timeout or a 5xx without knowing whether S3 applied
+	 * the first attempt, and a copy of that attempt can still be applied later,
+	 * after the transaction committed. Never let a PUT replace those objects.
 	 */
 	if (http_params.empty())
+	{
 		SetEncryptionFields(LookupContext(&input), parsed_s3_url, encryption, customer_key_id);
+		no_overwrite = parsed_s3_url.prefix == "s3://" && IsNoOverwriteKey(LookupContext(&input), url);
+	}
 
 	auto sendRequest = [&]() {
 		auto headers = create_s3_header(parsed_s3_url.path, http_params, parsed_s3_url.host, "s3", "PUT", auth_params, "",
-		                                "", payload_hash, content_type, "", encryption, customer_key_id);
+																		"", payload_hash, content_type, "", encryption, customer_key_id,
+																		no_overwrite);
 
 		return HTTPFileSystem::PutRequest(input, http_url, headers, buffer_in, buffer_in_len);
 	};
@@ -998,6 +1153,40 @@ PgLakeS3FileSystem::PutRequest(HTTPInput &input, string url, HTTPHeaders header_
 	/* credentials can expire in the middle of a multi-part upload */
 	if (IsAuthError(*response) && TryRefreshAuthParams(LookupContext(&input), url, auth_params))
 		response = sendRequest();
+
+	/*
+	 * A no-overwrite write finds the key taken when an earlier attempt of this
+	 * same upload was applied, typically one that httpfs retried after an error.
+	 * The object is then ours if it holds exactly our bytes, which also holds on
+	 * SSE-KMS buckets where the ETag is not an MD5 of the content. Anything else
+	 * is a different object, and the write fails.
+	 *
+	 * A 409 means a concurrent write to the key had not finished yet. S3 asks
+	 * for a retry, and the retry then gets a 412 or succeeds.
+	 */
+	for (int attempt = 0; no_overwrite && attempt < 3 && IsConditionalWriteConflict(*response); attempt++)
+	{
+		auto get_headers = create_s3_header(parsed_s3_url.path, "", parsed_s3_url.host, "s3", "GET", auth_params,
+																				"", "", "", "");
+		unique_ptr<HTTPResponse> read_back;
+
+		if (ReadBackObject(input, http_url, get_headers, buffer_in, buffer_in_len, read_back))
+		{
+			PGDUCK_SERVER_LOG("%s already holds the object being written, accepting it after HTTP %d",
+								url.c_str(), static_cast<int>(response->status));
+			return read_back;
+		}
+
+		if (response->status == HTTPStatusCode::PreconditionFailed_412)
+		{
+			PGDUCK_SERVER_WARN("refusing to replace %s, which holds a different object than the one being written",
+								 url.c_str());
+			break;
+		}
+
+		std::this_thread::sleep_for(std::chrono::milliseconds(100 << attempt));
+		response = sendRequest();
+	}
 
 	return response;
 }

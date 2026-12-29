@@ -32,6 +32,7 @@ The query engine itself, pgduck_server, is configured with command-line options;
 | `pg_lake_engine.max_cache_size`<span class="pglake-meta">Default `20GB`, set by superuser</span> | Size limit for the file cache. |
 | `pg_lake_engine.cache_manager_interval`<span class="pglake-meta">Default `10s`, set by superuser</span> | Delay between cache manager runs. |
 | `pg_lake_engine.max_parallel_file_uploads`<span class="pglake-meta">Default `12`, set by user</span> | Maximum number of concurrent file uploads to object storage per write. |
+| `pg_lake_engine.no_overwrite_data_files`<span class="pglake-meta">Default `on`, set by superuser</span> | Upload new data and deletion files to S3 with `If-None-Match: *`, so a delayed copy of an earlier upload attempt cannot replace a committed file. Turn it off for S3-compatible stores that do not support conditional writes. |
 | `pg_lake_engine.log_engine_errors`<span class="pglake-meta">Default `on`, set by user</span> | Log a short classification of query engine errors in the PostgreSQL log. |
 
 ## Iceberg tables

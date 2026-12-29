@@ -26,6 +26,7 @@
 
 #include "pg_lake/cleanup/deletion_queue.h"
 #include "pg_lake/copy/copy_format.h"
+#include "pg_lake/data_file/data_file_stats.h"
 #include "pg_lake/ddl/utility_hook.h"
 #include "pg_lake/extensions/btree_gist.h"
 #include "pg_lake/extensions/pg_lake_benchmark.h"
@@ -118,6 +119,20 @@ _PG_init(void)
 										  "cache"),
 							 NULL,
 							 &EnableCacheManager,
+							 true,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	DefineCustomBoolVariable(
+							 "pg_lake_engine.no_overwrite_data_files",
+							 gettext_noop("Writes new data and deletion files to object "
+										  "storage only if they do not exist yet"),
+							 gettext_noop("This stops a delayed copy of an earlier "
+										  "upload attempt from replacing a committed "
+										  "file. Turn it off for S3-compatible stores "
+										  "that do not support conditional writes."),
+							 &NoOverwriteDataFiles,
 							 true,
 							 PGC_SUSET,
 							 0,

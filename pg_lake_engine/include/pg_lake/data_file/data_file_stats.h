@@ -115,6 +115,9 @@ typedef struct StatsCollector
 	List	   *dataFileStats;
 }			StatsCollector;
 
+/* pg_lake_engine.no_overwrite_data_files setting */
+extern PGDLLEXPORT bool NoOverwriteDataFiles;
+
 extern PGDLLEXPORT DataFileStats * DeepCopyDataFileStats(const DataFileStats * stats);
 extern PGDLLEXPORT StatsCollector * GetDataFileStatsListFromPGResult(PGresult *result,
 																	 List *leafFields,
@@ -124,7 +127,8 @@ extern PGDLLEXPORT StatsCollector * ExecuteCopyToCommandOnPGDuckConnection(char 
 																		   DataFileSchema * schema,
 																		   char *destinationPath,
 																		   CopyDataFormat destinationFormat,
-																		   bool useSessionTimeZone);
+																		   bool useSessionTimeZone,
+																		   bool noOverwrite);
 extern PGDLLEXPORT bool ShouldSkipStatistics(LeafField * leafField);
 extern PGDLLEXPORT DataFileStats * CreateDataFileStatsForDataFile(char *dataFilePath,
 																  int64 rowCount, int64 deletedRowCount);

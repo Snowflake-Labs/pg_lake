@@ -30,6 +30,7 @@ namespace duckdb {
 
 extern const string MANAGED_STORAGE_BUCKET_SETTING;
 extern const string MANAGED_STORAGE_KEY_ID_SETTING;
+extern const string NO_OVERWRITE_PREFIX_SETTING;
 
 
 /*
@@ -81,6 +82,7 @@ public:
 	                                                      string http_params = "");
 
 	/* Overrides that are not in S3FileSystem */
+	void FileSync(FileHandle &handle) override;
 	void RemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
 	bool TryRemoveFile(const string &filename, optional_ptr<FileOpener> opener = nullptr) override;
 
@@ -132,6 +134,14 @@ public:
 	{
 		context = std::move(context_p);
 	}
+
+	void Close() override;
+
+	/* finishes the upload, and gives it up for good if that fails */
+	void FinalizeOrAbandonUpload();
+
+private:
+	bool upload_abandoned = false;
 };
 
 } // namespace duckdb
