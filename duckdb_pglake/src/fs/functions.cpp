@@ -956,6 +956,9 @@ PgLakeFileSystemFunctions::RegisterFunctions(ExtensionLoader &loader)
 	config.AddExtensionOption(PG_LAKE_REGION_SETTING, "The region of the server", LogicalType::VARCHAR);
 	config.AddExtensionOption(MANAGED_STORAGE_BUCKET_SETTING, "PgLake managed storage bucket location", LogicalType::VARCHAR);
 	config.AddExtensionOption(MANAGED_STORAGE_KEY_ID_SETTING, "PgLake managed storage customer key ID", LogicalType::VARCHAR);
+	config.AddExtensionOption(CREATE_ONLY_PREFIX_SETTING,
+								"S3 path under which objects are only written if they do not exist yet",
+								LogicalType::VARCHAR, Value(""));
 }
 
 } // namespace duckdb

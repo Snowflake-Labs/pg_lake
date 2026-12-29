@@ -891,3 +891,131 @@ def test_batch_delete_does_not_share_one_secret_across_scopes(
             pgduck_conn,
         )
         pgduck_conn.rollback()
+
+
+@pytest.fixture
+def applied_but_failed_proxy(s3, pgduck_conn):
+    bucket = "createonlybucket"
+    if bucket not in [b["Name"] for b in s3.list_buckets()["Buckets"]]:
+        s3.create_bucket(
+            Bucket=bucket,
+            CreateBucketConfiguration={"LocationConstraint": TEST_AWS_REGION},
+        )
+    s3.put_bucket_versioning(
+        Bucket=bucket, VersioningConfiguration={"Status": "Enabled"}
+    )
+    proxy = AppliedButFailedS3Proxy()
+    proxy.bucket = bucket
+
+    try:
+        perform_query(
+            f"""
+            CREATE OR REPLACE SECRET create_only_proxy (
+                TYPE S3, KEY_ID 'testing', SECRET 'testing',
+                ENDPOINT '127.0.0.1:{proxy.port}',
+                SCOPE 's3://{bucket}', URL_STYLE 'path', USE_SSL false
+            );
+            """,
+            pgduck_conn,
+        )
+        pgduck_conn.commit()
+        yield proxy
+    finally:
+        proxy.close()
+        perform_query("DROP SECRET IF EXISTS create_only_proxy", pgduck_conn)
+        perform_query("RESET pg_lake_create_only_prefix", pgduck_conn)
+        pgduck_conn.commit()
+
+
+def _versions(s3, bucket, key):
+    response = s3.list_object_versions(Bucket=bucket, Prefix=key)
+    return [v["ETag"] for v in response.get("Versions", []) if v["Key"] == key]
+
+
+def test_create_only_write_survives_retry_and_rejects_late_replay(
+    s3, pgduck_conn, applied_but_failed_proxy
+):
+    """A file written under pg_lake_create_only_prefix is sent with
+    If-None-Match: *. When the first attempt is applied but answered with a
+    503, httpfs's retry finds the key taken, sees that it holds our bytes and
+    succeeds. A late copy of the first attempt is then refused, so the
+    committed object is never replaced."""
+    proxy = applied_but_failed_proxy
+    bucket = proxy.bucket
+    key = "fresh/0c8a6e1e/data_0.parquet"
+
+    perform_query(
+        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
+        pgduck_conn,
+    )
+    perform_query(
+        f"COPY (SELECT * FROM range(100)) TO 's3://{bucket}/{key}'", pgduck_conn
+    )
+    pgduck_conn.commit()
+
+    assert all(h.get("If-None-Match") == "*" for h in proxy.put_headers)
+    assert len(proxy.put_headers) >= 2, "the 503 should have caused a retry"
+    assert len(_versions(s3, bucket, key)) == 1
+
+    # the abandoned first attempt arrives after the write has finished
+    assert proxy.replay_first_put(f"/{bucket}/{key}") == 412
+    assert len(_versions(s3, bucket, key)) == 1
+
+    result = run_query(f"SELECT count(*) AS n FROM 's3://{bucket}/{key}'", pgduck_conn)
+    assert result[0]["n"] == 100
+
+
+def test_write_outside_create_only_prefix_can_be_replaced(
+    s3, pgduck_conn, applied_but_failed_proxy
+):
+    """Writes that are not under pg_lake_create_only_prefix, such as a user's
+    COPY ... TO, keep overwriting, which is also what lets a late copy of an
+    earlier attempt replace the object."""
+    proxy = applied_but_failed_proxy
+    bucket = proxy.bucket
+    key = "user/data.parquet"
+
+    perform_query(
+        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/0c8a6e1e'",
+        pgduck_conn,
+    )
+    perform_query(
+        f"COPY (SELECT * FROM range(100)) TO 's3://{bucket}/{key}'", pgduck_conn
+    )
+    pgduck_conn.commit()
+
+    assert all("If-None-Match" not in h for h in proxy.put_headers)
+    versions_before = len(_versions(s3, bucket, key))
+
+    assert proxy.replay_first_put(f"/{bucket}/{key}") == 200
+    assert len(_versions(s3, bucket, key)) == versions_before + 1
+
+
+def test_create_only_write_refuses_a_different_object(
+    s3, pgduck_conn, applied_but_failed_proxy
+):
+    """A create-only write to a key that holds some other object fails rather
+    than replacing it."""
+    proxy = applied_but_failed_proxy
+    bucket = proxy.bucket
+    key = "fresh/7d41b2c9/data_0.parquet"
+    original = s3.put_object(Bucket=bucket, Key=key, Body=b"not ours")["ETag"]
+
+    # no injected failure for this key
+    proxy.first_puts[f"/{bucket}/{key}"] = None
+
+    perform_query(
+        f"SET pg_lake_create_only_prefix TO 's3://{bucket}/fresh/7d41b2c9'",
+        pgduck_conn,
+    )
+    error = run_command(
+        f"COPY (SELECT * FROM range(100)) TO 's3://{bucket}/{key}'",
+        pgduck_conn,
+        raise_error=False,
+    )
+    pgduck_conn.rollback()
+    assert "Precondition Failed" in str(error), error
+
+    # DuckDB removes the output of a failed COPY, but nothing replaced it
+    assert all(h.get("If-None-Match") == "*" for h in proxy.put_headers)
+    assert _versions(s3, bucket, key) == [original]

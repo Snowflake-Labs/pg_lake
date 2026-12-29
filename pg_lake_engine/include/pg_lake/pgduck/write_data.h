@@ -53,7 +53,8 @@ extern PGDLLEXPORT StatsCollector * ConvertCSVFileTo(char *csvFilePath,
 													 CopyDataCompression destinationCompression,
 													 List *formatOptions,
 													 DataFileSchema * schema,
-													 List *leafFields);
+													 List *leafFields,
+													 bool createOnly);
 extern PGDLLEXPORT StatsCollector * WriteQueryResultTo(char *query,
 													   char *destinationPath,
 													   CopyDataFormat destinationFormat,
@@ -67,7 +68,8 @@ extern PGDLLEXPORT StatsCollector * WriteQueryResultTo(char *query,
 													   IcebergCompatibilityMode compatibilityMode,
 													   bool wrapNativeTypes,
 													   List *partitionByExprs,
-													   bool useSessionTimeZone);
+													   bool useSessionTimeZone,
+													   bool createOnly);
 extern PGDLLEXPORT void AppendFields(StringInfo map, DataFileSchema * schema);
 extern PGDLLEXPORT char *TupleDescToColumnMapForWrite(TupleDesc tupleDesc,
 													  CopyDataFormat destinationFormat,
