@@ -22,6 +22,7 @@
 
 #include "storage/latch.h"
 #include "utils/memutils.h"
+#include "utils/timestamp.h"
 #include "utils/wait_event.h"
 
 #include "pg_lake/pgduck/client.h"
@@ -64,6 +65,9 @@ typedef struct CommandExecutionState
 	PGDuckConnection *pgDuckConnection;
 	CommandExecutionStateMachineState state;
 	char	   *errorMessage;
+
+	/* when the command started, or its socket last had an event */
+	TimestampTz lastActivityTime;
 }			CommandExecutionState;
 
 /*
@@ -188,6 +192,9 @@ RunNonBlockingCommandExecutions(MultiCommandExecutionState * multiState,
  *
  * For FLUSHING state: waits for write-ready OR read-ready
  * For WAITING state: waits for read-ready
+ *
+ * Throws an error if the wait exceeds the timeout of GetPGDuckWaitTimeout for
+ * one of the uploads.
  */
 static void
 WaitForSocketEvents(MultiCommandExecutionState * multiState)
@@ -200,6 +207,9 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 	WaitEventSet *waitSet = CreateWaitEventSet(WaitEventSetTracker, waitingExecutionsCount + 1);
 
 	AddWaitEventToSet(waitSet, WL_LATCH_SET, PGINVALID_SOCKET, MyLatch, NULL);
+
+	/* the upload that times out first */
+	CommandExecutionState *leastRecentlyActive = NULL;
 
 	/* add socket events for uploads in FLUSHING or WAITING state */
 	for (int32 i = 0; i < multiState->executionCount; i++)
@@ -234,13 +244,26 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 			/* WAITING state only needs read-ready */
 			AddWaitEventToSet(waitSet, WL_SOCKET_READABLE, sock, NULL, state);
 		}
+
+		if (leastRecentlyActive == NULL ||
+			state->lastActivityTime < leastRecentlyActive->lastActivityTime)
+			leastRecentlyActive = state;
 	}
+
+	long		waitTimeout = leastRecentlyActive != NULL ?
+		GetPGDuckWaitTimeout(leastRecentlyActive->lastActivityTime) : -1;
 
 	WaitEvent  *events = palloc(sizeof(WaitEvent) * (waitingExecutionsCount + 1));
 
-	int32		nevents = WaitEventSetWait(waitSet, -1,
+	int32		nevents = WaitEventSetWait(waitSet, waitTimeout,
 										   events, waitingExecutionsCount + 1,
 										   PG_WAIT_EXTENSION);
+
+	if (nevents == 0)
+	{
+		FreeWaitEventSet(waitSet);
+		ThrowPGDuckQueryTimeout(leastRecentlyActive->pgDuckConnection);
+	}
 
 	for (int32 eventIndex = 0; eventIndex < nevents; eventIndex++)
 	{
@@ -251,6 +274,8 @@ WaitForSocketEvents(MultiCommandExecutionState * multiState)
 		}
 
 		CommandExecutionState *state = (CommandExecutionState *) events[eventIndex].user_data;
+
+		state->lastActivityTime = GetCurrentTimestamp();
 
 		/*
 		 * Handle socket events based on current state and event type. Per
@@ -346,6 +371,7 @@ AdvanceCommandExecutionStateMachine(MultiCommandExecutionState * multiState,
 					return true;
 				}
 
+				state->lastActivityTime = GetCurrentTimestamp();
 				state->state = COMMAND_EXECUTION_STATE_FLUSHING;
 				return true;
 			}

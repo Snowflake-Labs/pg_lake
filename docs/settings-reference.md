@@ -33,6 +33,23 @@ The query engine itself, pgduck_server, is configured with command-line options;
 | `pg_lake_engine.cache_manager_interval`<span class="pglake-meta">Default `10s`, set by superuser</span> | Delay between cache manager runs. |
 | `pg_lake_engine.max_parallel_file_uploads`<span class="pglake-meta">Default `12`, set by user</span> | Maximum number of concurrent file uploads to object storage per write. |
 | `pg_lake_engine.log_engine_errors`<span class="pglake-meta">Default `on`, set by user</span> | Log a short classification of query engine errors in the PostgreSQL log. |
+| `pg_lake_engine.background_worker_query_timeout`<span class="pglake-meta">Default `1d`, set by user</span> | Cancel a query of a background worker when the query engine sends nothing for this long. `0` disables. See [below](#query-timeout-in-background-workers). |
+
+### Query timeout in background workers
+{: .no_toc }
+
+Background workers, such as the cache manager and Iceberg autovacuum, usually run without a
+`statement_timeout`. If pgduck_server stops answering but keeps the connection open,
+`pg_lake_engine.background_worker_query_timeout` cancels the query and raises an error. A worker that
+exits because of the error is restarted.
+
+The timeout is the time since the query engine last sent anything, not the total run time of the
+query. A query that writes files, such as a compaction, sends nothing until it is done, so keep the
+timeout above the duration of the longest such query.
+
+The timeout does not cover `COPY` commands that load rows into a table through PostgreSQL, nor opening
+a connection. To also limit the latter, add `connect_timeout` to `pg_lake_engine.host`, for example
+`host=/tmp port=5332 connect_timeout=10`.
 
 ## Iceberg tables
 

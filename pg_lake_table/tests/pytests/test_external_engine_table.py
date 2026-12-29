@@ -1512,6 +1512,124 @@ def test_cancellation(superuser_conn, pg_conn, engine_server, full_pushdown):
     pg_conn.rollback()
 
 
+def run_in_background_worker(command, conn, raise_error=True):
+    return run_command(
+        f"SELECT * FROM extension_base.run_attached($${command}$$)",
+        conn,
+        raise_error=raise_error,
+    )
+
+
+def test_background_worker_query_timeout(superuser_conn, engine_server):
+    settings = "SET pg_lake_engine.background_worker_query_timeout TO '1s';"
+
+    # the engine sends nothing until it has read all rows, which takes minutes
+    start = time.monotonic()
+    error = run_in_background_worker(
+        settings + "SELECT sum(x) FROM ext_engine.slow",
+        superuser_conn,
+        raise_error=False,
+    )
+    superuser_conn.rollback()
+    assert "the query engine sent nothing for 1000 ms" in error
+
+    # the engine took the cancel request
+    assert time.monotonic() - start < 15
+
+    # a query that keeps receiving rows can take longer than the timeout
+    start = time.monotonic()
+    run_in_background_worker(
+        settings + "SELECT x, pg_sleep(0.3) FROM ext_engine.slow LIMIT 5",
+        superuser_conn,
+    )
+    superuser_conn.rollback()
+    assert time.monotonic() - start > 1
+
+
+def test_background_worker_query_timeout_in_a_session(pg_conn, engine_server):
+    run_command(
+        """
+        SET pg_lake_engine.background_worker_query_timeout TO '100ms';
+        SET statement_timeout TO '1s';
+    """,
+        pg_conn,
+    )
+
+    # only the statement_timeout applies
+    error = run_command(
+        "SELECT sum(x) FROM ext_engine.slow", pg_conn, raise_error=False
+    )
+    pg_conn.rollback()
+    assert "canceling statement due to statement timeout" in error
+
+
+def test_background_worker_query_timeout_with_a_frozen_engine(
+    superuser_conn, engine_server
+):
+    # an engine that accepts connections and queries, but answers neither
+    # queries nor cancel requests
+    listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    port = listener.getsockname()[1]
+    clients = []
+
+    def serve():
+        while True:
+            try:
+                client, _ = listener.accept()
+                clients.append(client)
+                length = int.from_bytes(recv_exactly(client, 4), "big")
+                startup = recv_exactly(client, length - 4)
+
+                if startup[:4] != (80877102).to_bytes(4, "big"):
+                    client.sendall(
+                        b"R\0\0\0\x08\0\0\0\0"  # AuthenticationOk
+                        b"K\0\0\0\x0c\0\0\0\x01\0\0\0\x01"  # BackendKeyData
+                        b"Z\0\0\0\x05I"  # ReadyForQuery
+                    )
+            except OSError:
+                return
+
+    threading.Thread(target=serve, daemon=True).start()
+
+    try:
+        run_command(
+            f"""
+            CREATE SERVER ext_engine_frozen FOREIGN DATA WRAPPER pg_lake_remote
+                OPTIONS (conninfo 'host=127.0.0.1 port={port} sslmode=disable gssencmode=disable');
+            CREATE FOREIGN TABLE ext_engine.frozen (id int)
+                SERVER ext_engine_frozen OPTIONS (table_name 'frozen');
+        """,
+            superuser_conn,
+        )
+        superuser_conn.commit()
+
+        # a worker that hangs anyway fails the test instead of blocking it
+        run_command("SET statement_timeout TO '90s'", superuser_conn)
+
+        # from PostgreSQL 17, the one cancel request gives up after 30 seconds
+        start = time.monotonic()
+        error = run_in_background_worker(
+            """
+            SET pg_lake_engine.background_worker_query_timeout TO '1s';
+            SELECT * FROM ext_engine.frozen
+            """,
+            superuser_conn,
+            raise_error=False,
+        )
+        assert "the query engine sent nothing for 1000 ms" in error
+        assert time.monotonic() - start < 50
+    finally:
+        superuser_conn.rollback()
+        listener.close()
+        for client in clients:
+            client.close()
+        run_command("RESET statement_timeout", superuser_conn)
+        run_command("DROP SERVER ext_engine_frozen CASCADE", superuser_conn)
+        superuser_conn.commit()
+
+
 def test_connecting_can_be_interrupted(
     superuser_conn, pg_conn, engine_server, app_user
 ):

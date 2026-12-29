@@ -29,9 +29,12 @@
 #define DEFAULT_DUCKDB_CSV_BUFFER_SIZE (32000000)
 #define PGLAKE_CSV_BUFFER_LINE_MULTIPLE (4)
 
+#define BACKGROUND_WORKER_QUERY_TIMEOUT_MS_DEFAULT (24 * 60 * 60 * 1000)
+
 /* settings */
 extern char *PgduckServerConninfo;
 extern bool LogPGDuckEngineErrors;
+extern int	BackgroundWorkerQueryTimeoutMs;
 
 typedef struct PGDuckConnection
 {
@@ -52,6 +55,12 @@ typedef struct PGDuckConnection
 	 * first command may find that it broke while it was idle
 	 */
 	bool		kept;
+
+	/*
+	 * whether a query on this or another connection to the same engine timed
+	 * out, so that the connection is closed without a cancel request
+	 */
+	bool		engineTimedOut;
 
 }			PGDuckConnection;
 
@@ -99,6 +108,8 @@ extern PGDLLEXPORT PGresult *ExecuteQueryOnPGDuckConnection(PGDuckConnection * p
 															const char *query);
 extern PGDLLEXPORT PGresult *WaitForResult(PGDuckConnection * conn);
 extern PGDLLEXPORT PGresult *WaitForLastResult(PGDuckConnection * conn);
+extern PGDLLEXPORT long GetPGDuckWaitTimeout(TimestampTz lastActivityTime);
+extern PGDLLEXPORT void ThrowPGDuckQueryTimeout(PGDuckConnection * conn);
 extern PGDLLEXPORT void SendQueryToPGDuck(PGDuckConnection * conn, char *query);
 extern PGDLLEXPORT bool PGDuckResultHasError(PGresult *result);
 extern PGDLLEXPORT void CheckPGDuckResult(PGDuckConnection * conn, PGresult *result);

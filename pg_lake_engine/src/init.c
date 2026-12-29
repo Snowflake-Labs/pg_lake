@@ -193,6 +193,17 @@ _PG_init(void)
 							 0,
 							 NULL, NULL, NULL);
 
+	DefineCustomIntVariable(
+							"pg_lake_engine.background_worker_query_timeout",
+							gettext_noop("Cancels a query of a background worker when the "
+										 "query engine sends nothing for this long."),
+							gettext_noop("A value of 0 turns off the timeout."),
+							&BackgroundWorkerQueryTimeoutMs,
+							BACKGROUND_WORKER_QUERY_TIMEOUT_MS_DEFAULT, 0, INT_MAX,
+							PGC_USERSET,
+							GUC_UNIT_MS,
+							NULL, NULL, NULL);
+
 	DefineCustomBoolVariable(
 							 "pg_lake_engine.enable_heavy_asserts",
 							 gettext_noop("Computationally heavy asserts for the pg_lake. "

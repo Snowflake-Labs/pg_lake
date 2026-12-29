@@ -28,6 +28,7 @@
 #include "foreign/foreign.h"
 #include "pg_lake/pgduck/client.h"
 #include "pgtime.h"
+#include "postmaster/bgworker.h"
 #include "storage/latch.h"
 #include "utils/builtins.h"
 #include "utils/inval.h"
@@ -93,6 +94,7 @@ static void RememberPGDuckTimeZone(Oid serverId, const char *sessionZoneName,
 /* query engine settings */
 char	   *PgduckServerConninfo = DEFAULT_PGDUCK_SERVER_CONNINFO;
 bool		LogPGDuckEngineErrors = true;
+int			BackgroundWorkerQueryTimeoutMs = BACKGROUND_WORKER_QUERY_TIMEOUT_MS_DEFAULT;
 
 /* monotonically increasing key */
 static uint32 ConnectionId = 0;
@@ -765,6 +767,7 @@ TrackPGDuckConnection(PGconn *connection, const char *serverName,
 			MemoryContextStrdup(PgDuckConnectionMemoryContext, serverName) : NULL;
 		entry->pgDuckConnection.timeZoneName = NULL;
 		entry->pgDuckConnection.kept = false;
+		entry->pgDuckConnection.engineTimedOut = false;
 		entry->cacheKey.serverId = InvalidOid;
 		entry->cacheKey.userId = InvalidOid;
 		entry->cacheGeneration = 0;
@@ -1329,10 +1332,15 @@ PGresult *
 WaitForResult(PGDuckConnection * pgDuckConnection)
 {
 	PGconn	   *conn = pgDuckConnection->conn;
+	TimestampTz lastInputTime = 0;
 
 	while (PQisBusy(conn))
 	{
 		int			wc;
+
+		/* most results are already here, so only get the time when we wait */
+		if (lastInputTime == 0)
+			lastInputTime = GetCurrentTimestamp();
 
 		/*
 		 * Injection point used by tests to pause the worker here so the test
@@ -1341,15 +1349,21 @@ WaitForResult(PGDuckConnection * pgDuckConnection)
 		 */
 		INJECTION_POINT_COMPAT("pgduck-wait-for-result");
 
+		long		waitTimeout = GetPGDuckWaitTimeout(lastInputTime);
+
 		/* Sleep until there's something to do */
 		wc = WaitLatchOrSocket(MyLatch,
 							   WL_LATCH_SET | WL_SOCKET_READABLE |
-							   WL_EXIT_ON_PM_DEATH,
+							   WL_EXIT_ON_PM_DEATH |
+							   (waitTimeout >= 0 ? WL_TIMEOUT : 0),
 							   PQsocket(conn),
-							   -1L, PG_WAIT_EXTENSION);
+							   waitTimeout, PG_WAIT_EXTENSION);
 		ResetLatch(MyLatch);
 
 		CHECK_FOR_INTERRUPTS();
+
+		if (wc & WL_TIMEOUT)
+			ThrowPGDuckQueryTimeout(pgDuckConnection);
 
 		/* Data available in socket? */
 		if (wc & WL_SOCKET_READABLE)
@@ -1369,10 +1383,79 @@ WaitForResult(PGDuckConnection * pgDuckConnection)
 				LogPGDuckErrorClass("lost_connection");
 				ereport(ERROR, (errmsg("lost connection to query engine")));
 			}
+
+			lastInputTime = GetCurrentTimestamp();
 		}
 	}
 
 	return PQgetResult(conn);
+}
+
+
+/*
+ * GetPGDuckWaitTimeout returns how many milliseconds to wait for a query
+ * engine that was last active at the given time before calling
+ * ThrowPGDuckQueryTimeout, or -1 to wait without a timeout.
+ *
+ * Only background workers have a timeout, since they usually run without a
+ * statement_timeout.
+ */
+long
+GetPGDuckWaitTimeout(TimestampTz lastActivityTime)
+{
+	if (MyBgworkerEntry == NULL || BackgroundWorkerQueryTimeoutMs == 0)
+		return -1;
+
+	TimestampTz endtime = TimestampTzPlusMilliseconds(lastActivityTime,
+													  BackgroundWorkerQueryTimeoutMs);
+
+	return TimestampDifferenceMilliseconds(GetCurrentTimestamp(), endtime);
+}
+
+
+/*
+ * ThrowPGDuckQueryTimeout cancels the query on a connection whose query engine
+ * was silent for pg_lake_engine.background_worker_query_timeout, and throws an
+ * error.
+ *
+ * The cancel request is sent here because some callers close the connection
+ * on error without cancelling. The engine may not answer it either, so the
+ * abort does not send more of them. Before PostgreSQL 17, PQcancel can then
+ * block forever, so there the connection is only closed.
+ */
+void
+ThrowPGDuckQueryTimeout(PGDuckConnection * pgDuckConnection)
+{
+	HASH_SEQ_STATUS status;
+	PgDuckServerConnectionHashEntry *entry = NULL;
+
+	hash_seq_init(&status, PgDuckConnectionHash);
+	while ((entry = hash_seq_search(&status)) != NULL)
+	{
+		const char *serverName = entry->pgDuckConnection.serverName;
+		bool		sameEngine = serverName == pgDuckConnection->serverName;
+
+		if (serverName != NULL && pgDuckConnection->serverName != NULL)
+			sameEngine = strcmp(serverName, pgDuckConnection->serverName) == 0;
+
+		if (sameEngine)
+			entry->pgDuckConnection.engineTimedOut = true;
+	}
+
+	LogPGDuckErrorClass("timeout");
+
+#if PG_VERSION_NUM >= 170000
+	StartCancelQuery(pgDuckConnection->conn,
+					 TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+												 CONNECTION_CLEANUP_TIMEOUT));
+#endif
+
+	ereport(ERROR,
+			(errcode(ERRCODE_QUERY_CANCELED),
+			 errmsg("canceling query because the query engine sent nothing for %d ms",
+					BackgroundWorkerQueryTimeoutMs),
+			 errhint("If the query needs more time, increase "
+					 "pg_lake_engine.background_worker_query_timeout.")));
 }
 
 
@@ -1600,8 +1683,12 @@ ReleaseAllPGDuckConnections(SubTransactionId subTransactionId)
 		if (subTransactionId == InvalidSubTransactionId ||
 			entry->subTransactionId == subTransactionId)
 		{
-			/* cancel any running command on the connection */
-			CancelRunningCommandOnConnection(entry->pgDuckConnection.conn);
+			/*
+			 * Cancel any running command on the connection, unless the engine
+			 * may not answer the cancel request.
+			 */
+			if (!entry->pgDuckConnection.engineTimedOut)
+				CancelRunningCommandOnConnection(entry->pgDuckConnection.conn);
 
 			/* a connection the caller did not release is in an unknown state */
 			ReleasePGDuckConnectionToCache(&entry->pgDuckConnection, false);
